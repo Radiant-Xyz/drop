@@ -60,6 +60,7 @@ use url::Url;
 use utils::app_emit;
 
 mod client;
+mod client_events;
 mod collections;
 mod download_manager;
 mod downloads;
@@ -176,6 +177,10 @@ async fn setup(handle: AppHandle) -> AppState {
     // Sync autostart state
     if let Err(e) = sync_autostart_on_startup(&handle) {
         warn!("failed to sync autostart state: {e}");
+    }
+
+    if app_status == AppStatus::SignedIn {
+        crate::client_events::spawn_client_event_listener(handle.clone());
     }
 
     AppState {
