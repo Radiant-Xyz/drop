@@ -19,14 +19,18 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    let mut config = Config::read();
     match cli.command {
         Commands::Connect { name, option } => {
+            let mut config = Config::read();
             manage_configuration(&mut config, name, option).await?
         }
         Commands::Upload { info, name } => {
+            let config = Config::read();
             let info = info.interactive_configure();
             upload::interface::upload(&info, config, &name).await?;
+        }
+        Commands::Cas { command } => {
+            crate::commands::cas::run_cas_command(command)?;
         }
     };
 

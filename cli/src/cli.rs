@@ -1,6 +1,9 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::{commands::connect::config_option::ConfigOptionCli, interactive_variable};
+use crate::{
+    commands::{cas::CasCommands, connect::config_option::ConfigOptionCli},
+    interactive_variable,
+};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -29,6 +32,11 @@ pub enum Commands {
         #[arg(short, long)]
         /// Alias of a given connection
         name: Option<String>,
+    },
+    /// Content-addressed storage (CAS v3) ingest, cross-patching, and maintenance
+    Cas {
+        #[command(subcommand)]
+        command: CasCommands,
     },
 }
 

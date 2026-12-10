@@ -1,0 +1,349 @@
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+use clap::Subcommand;
+use droplet_rs::cas::{
+    IngestConfig, LocalCasStore, cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot,
+    rebuild_refs_from_trees,
+};
+use indicatif::{ProgressBar, ProgressStyle};
+
+#[derive(Subcommand)]
+pub enum CasCommands {
+    /// Ingest a game directory or .zip archive into the CAS
+    Ingest {
+        /// Path to game folder or .zip archive
+        source: PathBuf,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+        /// Optional release track / branch name to advance (e.g. main, beta, cn-beta)
+        #[arg(long)]
+        track: Option<String>,
+        /// Optional tag(s) or version string(s) to attach (may be repeated)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+    /// Checkout or cross-patch a directory to any snapshot, track, or tag
+    #[command(alias = "checkout")]
+    Patch {
+        /// Target tag, track name, or permanent tree hash (or unique prefix)
+        reference: String,
+        /// Destination game directory
+        dest: PathBuf,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// List all tracks, tags, and snapshots in the CAS
+    List {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// Attach or move a tag to an existing snapshot
+    Tag {
+        /// Tag name (e.g. v3.4.5)
+        name: String,
+        /// Existing tag, track, or tree hash
+        reference: String,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// Create or move a release track (branch) head to an existing snapshot
+    Track {
+        /// Track name (e.g. main, beta)
+        name: String,
+        /// Existing tag, track, or tree hash
+        reference: String,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// Verify BLAKE3 integrity of all trees, recipes, objects, and delta chains
+    #[command(alias = "fsck")]
+    Verify {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+        /// Deep scrub: also reconstruct every Delta file end-to-end and verify its BLAKE3
+        #[arg(long)]
+        deep: bool,
+        /// Rebuild refs.json snapshot entries from immutable trees on disk
+        #[arg(long)]
+        rebuild_refs: bool,
+    },
+    /// Run safe reference-counted garbage collection
+    Gc {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// Show CAS storage efficiency and recipe breakdown
+    Stats {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+}
+
+fn fmt_bytes(b: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let f = b as f64;
+    if f >= GIB {
+        format!("{:.2} GiB", f / GIB)
+    } else if f >= MIB {
+        format!("{:.2} MiB", f / MIB)
+    } else if f >= KIB {
+        format!("{:.2} KiB", f / KIB)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn make_progress_bar(verb: &str) -> ProgressBar {
+    let pb = ProgressBar::new(0);
+    pb.set_style(
+        ProgressStyle::with_template(&format!(
+            "{{spinner:.green}} {verb} [{{pos}}/{{len}}] {{wide_msg}}"
+        ))
+        .unwrap_or_else(|_| ProgressStyle::default_bar()),
+    );
+    pb
+}
+
+pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
+    match cmd {
+        CasCommands::Ingest {
+            source,
+            store: store_path,
+            track,
+            tags,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let pb = make_progress_bar("Ingesting");
+            let (_tree, stats) = ingest_snapshot(
+                &store,
+                &source,
+                &IngestConfig::default(),
+                track.as_deref(),
+                &tags,
+                |idx, total, rel| {
+                    pb.set_length(total as u64);
+                    pb.set_position(idx as u64);
+                    pb.set_message(rel.to_string());
+                },
+            )?;
+            pb.finish_and_clear();
+
+            let pct = if stats.total_raw_bytes > 0 {
+                stats.total_new_stored_bytes as f64 / stats.total_raw_bytes as f64 * 100.0
+            } else {
+                0.0
+            };
+            println!("Ingested snapshot (tree): {}", stats.tree_hash);
+            if let Some(t) = track {
+                println!("  Track updated : {t}");
+            }
+            if !tags.is_empty() {
+                println!("  Tags attached : {}", tags.join(", "));
+            }
+            println!(
+                "  Files / Raw   : {} files ({})",
+                stats.total_files,
+                fmt_bytes(stats.total_raw_bytes)
+            );
+            println!(
+                "  Exact reused  : {} files ({})",
+                stats.exact_reused_files,
+                fmt_bytes(stats.exact_reused_bytes)
+            );
+            println!(
+                "  Whole stored  : {} files ({} new)",
+                stats.whole_files,
+                fmt_bytes(stats.whole_new_stored_bytes)
+            );
+            println!(
+                "  FastCDC chunks: {} files ({} reused, {} new)",
+                stats.chunked_files,
+                fmt_bytes(stats.chunked_reused_raw_bytes),
+                fmt_bytes(stats.chunked_new_stored_bytes)
+            );
+            println!(
+                "  Binary deltas : {} files ({} renamed-base matches, {} raw -> {} stored)",
+                stats.delta_files,
+                stats.delta_renamed_matches,
+                fmt_bytes(stats.delta_raw_bytes),
+                fmt_bytes(stats.delta_stored_bytes)
+            );
+            println!(
+                "  New CAS bytes : {} ({:.1}% of snapshot raw size)",
+                fmt_bytes(stats.total_new_stored_bytes),
+                pct
+            );
+        }
+        CasCommands::Patch {
+            reference,
+            dest,
+            store: store_path,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let thash = store.resolve_ref(&reference)?;
+            let tree = store.get_tree(&thash)?;
+            let pb = make_progress_bar("Patching ");
+            let stats = checkout_or_patch(&store, &tree, &dest, |idx, total, rel| {
+                pb.set_length(total as u64);
+                pb.set_position(idx as u64);
+                pb.set_message(rel.to_string());
+            })?;
+            pb.finish_and_clear();
+
+            println!(
+                "Checked out / patched '{}' ({}) -> {}",
+                reference,
+                &thash[..12],
+                dest.display()
+            );
+            println!(
+                "  Unchanged     : {} files ({})",
+                stats.files_unchanged,
+                fmt_bytes(stats.unchanged_bytes)
+            );
+            println!(
+                "  Local reused  : {} moved/copied, {} local chunk/base bytes",
+                stats.files_moved_or_copied_locally,
+                fmt_bytes(stats.reused_local_bytes)
+            );
+            println!(
+                "  Written       : {} files (transferred {})",
+                stats.files_patched_or_written,
+                fmt_bytes(stats.transferred_stored_bytes)
+            );
+            println!("  Removed stale : {} files", stats.files_removed);
+        }
+        CasCommands::List { store: store_path } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let refs = store.load_refs()?;
+            println!("Tracks ({}):", refs.tracks.len());
+            for (name, h) in &refs.tracks {
+                println!("  {name:<20} -> {}", &h[..12]);
+            }
+            println!("\nTags ({}):", refs.tags.len());
+            for (name, h) in &refs.tags {
+                println!("  {name:<20} -> {}", &h[..12]);
+            }
+            println!("\nSnapshots ({}):", refs.snapshots.len());
+            for (h, meta) in &refs.snapshots {
+                println!(
+                    "  {}  {:>6} files  {:>10}  source={}",
+                    &h[..12],
+                    meta.file_count,
+                    fmt_bytes(meta.total_size),
+                    meta.source_name.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        CasCommands::Tag {
+            name,
+            reference,
+            store: store_path,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let thash = store.resolve_ref(&reference)?;
+            let mut refs = store.load_refs()?;
+            refs.tags.insert(name.clone(), thash.clone());
+            store.save_refs(&refs)?;
+            println!("Tagged '{}' -> {}", name, &thash[..12]);
+        }
+        CasCommands::Track {
+            name,
+            reference,
+            store: store_path,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let thash = store.resolve_ref(&reference)?;
+            let mut refs = store.load_refs()?;
+            refs.tracks.insert(name.clone(), thash.clone());
+            store.save_refs(&refs)?;
+            println!("Track '{}' -> {}", name, &thash[..12]);
+        }
+        CasCommands::Verify {
+            store: store_path,
+            deep,
+            rebuild_refs,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            if rebuild_refs {
+                let refs = rebuild_refs_from_trees(&store)?;
+                println!(
+                    "Rebuilt refs.json from trees ({} snapshots).",
+                    refs.snapshots.len()
+                );
+            }
+            let report = fsck(&store, deep)?;
+            println!(
+                "Verified {} trees, {} recipes, {} objects, {} delta chains ({} deep-reconstructed).",
+                report.trees_checked,
+                report.recipes_checked,
+                report.objects_checked,
+                report.delta_chains_checked,
+                report.deltas_reconstructed
+            );
+            if report.is_ok() {
+                println!("CAS integrity: OK");
+            } else {
+                for err in &report.errors {
+                    eprintln!("  ERROR: {err}");
+                }
+                bail!(
+                    "CAS verification failed with {} error(s)",
+                    report.errors.len()
+                );
+            }
+        }
+        CasCommands::Gc { store: store_path } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let report = gc(&store)?;
+            println!(
+                "GC complete: {} live trees, {} live recipes, {} live objects; removed {} recipes and {} objects ({} reclaimed).",
+                report.live_trees,
+                report.live_recipes,
+                report.live_objects,
+                report.removed_recipes,
+                report.removed_objects,
+                fmt_bytes(report.reclaimed_bytes)
+            );
+        }
+        CasCommands::Stats { store: store_path } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let s = cas_stats(&store)?;
+            let ratio = if s.total_logical_raw_bytes > 0 {
+                s.total_stored_object_bytes as f64 / s.total_logical_raw_bytes as f64 * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "Snapshots: {} | Tracks: {} | Tags: {}",
+                s.snapshot_count, s.track_count, s.tag_count
+            );
+            println!(
+                "Logical raw total : {}",
+                fmt_bytes(s.total_logical_raw_bytes)
+            );
+            println!(
+                "Stored CAS objects: {} ({} objects, {:.1}% of logical raw)",
+                fmt_bytes(s.total_stored_object_bytes),
+                s.object_count,
+                ratio
+            );
+            println!(
+                "Unique recipes    : {} ({} whole, {} chunked, {} delta)",
+                s.recipe_count, s.whole_recipes, s.chunked_recipes, s.delta_recipes
+            );
+        }
+    }
+    Ok(())
+}
