@@ -4,16 +4,26 @@ use async_trait::async_trait;
 use client::{app_state::AppState, app_status::AppStatus};
 use database::{
     GameDownloadStatus, GameVersion, borrow_db_checked, borrow_db_mut_checked,
+    models::data::ApplicationTransientStatus,
 };
 use log::warn;
 use process::PROCESS_MANAGER;
 use remote::utils::DROP_APP_HANDLE;
-use tauri::Manager;
+use serde::Serialize;
+use tauri::{Emitter, Manager};
 
 use crate::{
     games::{VersionDownloadOption, fetch_game_version_options},
     scheduler::ScheduleTask,
 };
+
+#[derive(Clone, Serialize)]
+struct UpdateStatusEventPayload {
+    status: (
+        Option<GameDownloadStatus>,
+        Option<ApplicationTransientStatus>,
+    ),
+}
 
 pub struct GameUpdater {
     no_internet: bool,
@@ -102,18 +112,40 @@ impl ScheduleTask for GameUpdater {
                     continue;
                 }
             };
-            let mut db_lock = borrow_db_mut_checked();
-            let game_status = db_lock
-                .applications
-                .game_statuses
-                .get_mut(&version.game_id)
-                .ok_or(anyhow::anyhow!(""))?;
+            let updated_status = {
+                let mut db_lock = borrow_db_mut_checked();
+                let game_status = db_lock
+                    .applications
+                    .game_statuses
+                    .get_mut(&version.game_id)
+                    .ok_or(anyhow::anyhow!(""))?;
 
-            if let GameDownloadStatus::Installed {
+                let mut changed = false;
+                if let GameDownloadStatus::Installed {
                     update_available, ..
-                } = game_status {
-                *update_available = latest.version_id != version.version_id;
+                } = game_status
+                {
+                    let next = latest.version_id != version.version_id;
+                    if *update_available != next {
+                        *update_available = next;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    Some(game_status.clone())
+                } else {
+                    None
+                }
             };
+
+            if let Some(status) = updated_status {
+                let _ = app_handle.emit(
+                    &format!("update_game/{}", version.game_id),
+                    UpdateStatusEventPayload {
+                        status: (Some(status), None),
+                    },
+                );
+            }
         }
 
         Ok(())
