@@ -22,6 +22,7 @@ import { GameType, type Platform } from "~/prisma/client/enums";
 import { castManifest } from "./manifest/utils";
 import { Shescape } from "shescape";
 import type { Prisma } from "~/prisma/client/client";
+import { getCasGameIdsWithSnapshots } from "~/server/internal/cas/db";
 
 export function createGameImportTaskId(libraryId: string, libraryPath: string) {
   return createHash("md5")
@@ -233,6 +234,10 @@ class LibraryManager {
       },
     });
 
+    const casGamesWithSnapshots = await getCasGameIdsWithSnapshots(
+      games.map((g) => g.id),
+    );
+
     return await Promise.all(
       games.map(async (e) => {
         const unimportedVersions = await this.fetchUnimportedGameVersions(
@@ -250,7 +255,8 @@ class LibraryManager {
           game: e,
           status: unimportedVersions
             ? {
-                noVersions: e.versions.length == 0,
+                noVersions:
+                  e.versions.length == 0 && !casGamesWithSnapshots.has(e.id),
                 unimportedVersions: unimportedVersions,
               }
             : ("offline" as const),

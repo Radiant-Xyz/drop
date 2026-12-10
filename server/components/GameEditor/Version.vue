@@ -1,27 +1,10 @@
 <!-- eslint-disable vue/no-v-html -->
 <template>
   <div v-if="game && unimportedVersions" class="space-y-6 pb-10">
-    <GameEditorCasVersions v-model="game" />
+    <!-- Mutually exclusive per game: legacy v2 games show only Legacy UI; CAS / new games show only CAS UI -->
+    <GameEditorCasVersions v-if="game.versions.length === 0" v-model="game" />
 
-    <div class="px-6 max-w-6xl w-full mx-auto">
-      <details
-        :open="game.versions.length > 0"
-        class="rounded-lg bg-zinc-950 border border-zinc-800"
-      >
-        <summary
-          class="cursor-pointer select-none px-5 py-4 flex items-center justify-between text-sm font-semibold text-zinc-300 hover:text-white"
-        >
-          <span>
-            Legacy Versions (v2)
-            <span class="ml-2 text-xs font-normal text-zinc-500">
-              ({{ game.versions.length }})
-            </span>
-          </span>
-          <span class="text-xs font-normal text-zinc-500">
-            Upstream folder-based versions
-          </span>
-        </summary>
-        <div class="px-5 pb-6 pt-2 border-t border-zinc-800">
+    <div v-else class="px-4 sm:px-6 lg:px-8 py-8">
           <div class="sm:flex sm:items-center">
             <div class="sm:flex-auto">
               <h1 class="text-base font-semibold text-white">
@@ -178,8 +161,6 @@
               </div>
             </div>
           </div>
-        </div>
-      </details>
     </div>
   </div>
   <div v-else class="grow w-full flex items-center justify-center">

@@ -9,7 +9,15 @@
           {{ $t("library.admin.subheader") }}
         </p>
       </div>
-      <div class="mt-4 sm:ml-16 sm:mt-0 sm:flex-none">
+      <div class="mt-4 sm:ml-16 sm:mt-0 sm:flex-none flex items-center gap-2">
+        <button
+          v-if="casLibraries.length > 0"
+          type="button"
+          class="block rounded-md bg-zinc-800 px-3 py-2 text-center text-sm font-semibold text-zinc-100 shadow-sm ring-1 ring-inset ring-zinc-700 transition-all duration-200 hover:bg-zinc-700 active:scale-95"
+          @click="addCasGameOpen = true"
+        >
+          + Add Game
+        </button>
         <NuxtLink
           to="/admin/library/sources"
           class="block rounded-md bg-blue-600 px-3 py-2 text-center text-sm font-semibold text-white shadow-sm transition-all duration-200 hover:bg-blue-500 hover:scale-105 hover:shadow-lg hover:shadow-blue-500/25 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
@@ -26,6 +34,11 @@
         </NuxtLink>
       </div>
     </div>
+    <ModalAddCasGame
+      v-model="addCasGameOpen"
+      :cas-libraries="casLibraries"
+      @created="handleCasGameCreated"
+    />
     <div class="flex flex-row justify-between gap-x-5">
       <div v-if="toImport" class="rounded-md bg-zinc-600/10 p-3">
         <div class="flex">
@@ -553,6 +566,7 @@ import {
 } from "@heroicons/vue/20/solid";
 import { MagnifyingGlassIcon } from "@heroicons/vue/24/outline";
 import type { AdminLibraryGame } from "~/server/api/v1/admin/library/index.get";
+import type { WorkingLibrarySource } from "~/server/api/v1/admin/library/sources/index.get";
 import {
   Disclosure,
   DisclosureButton,
@@ -576,6 +590,33 @@ useHead({
 const { unimportedGames, hasLibraries } = await $dropFetch(
   "/api/v1/admin/library/libraries",
 );
+
+const allSources = await $dropFetch<WorkingLibrarySource[]>(
+  "/api/v1/admin/library/sources",
+).catch(() => [] as WorkingLibrarySource[]);
+const casLibraries = computed(() =>
+  allSources.filter(
+    (s) =>
+      s.working &&
+      (s.backend === "ContentAddressableStorage" ||
+        s.backend === "SharedContentAddressableStorage"),
+  ),
+);
+const addCasGameOpen = ref(false);
+
+async function handleCasGameCreated(payload: {
+  taskId: string;
+  withMetadata: boolean;
+}) {
+  if (payload.withMetadata) {
+    await navigateTo(`/admin/tasks/${payload.taskId}`);
+    return;
+  }
+  // Manual game creation finishes almost immediately; refresh the list so the new card appears.
+  setTimeout(() => {
+    fetchPage();
+  }, 500);
+}
 
 const route = useRoute();
 const router = useRouter();

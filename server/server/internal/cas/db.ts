@@ -265,18 +265,24 @@ export async function recordStagedUpload(input: {
   filename: string;
   stagedPath: string;
   sizeBytes: number;
+  status?: "uploading" | "ready";
 }): Promise<void> {
   await ensureCasSchema();
+  const status = input.status ?? "ready";
   await prisma.$executeRawUnsafe(
     `
     INSERT INTO drop_cas.staged_uploads (upload_id, game_id, filename, staged_path, size_bytes, status)
-    VALUES ($1, $2, $3, $4, $5, 'ready')
+    VALUES ($1, $2, $3, $4, $5, $6)
+    ON CONFLICT (upload_id) DO UPDATE SET
+      size_bytes = EXCLUDED.size_bytes,
+      status     = EXCLUDED.status
     `,
     input.uploadId,
     input.gameId,
     input.filename,
     input.stagedPath,
     input.sizeBytes,
+    status,
   );
 }
 
@@ -414,4 +420,22 @@ export async function listExpiredStagedUploads(
      WHERE created_at < now() - ($1 || ' hours')::interval`,
     String(ttlHours),
   );
+}
+
+/**
+ * Return the subset of `gameIds` that have at least one CAS snapshot recorded.
+ * Used by LibraryManager to avoid showing a false "No versions" warning for CAS games.
+ */
+export async function getCasGameIdsWithSnapshots(
+  gameIds: string[],
+): Promise<Set<string>> {
+  if (gameIds.length === 0) return new Set();
+  await ensureCasSchema();
+  const rows = await prisma.$queryRawUnsafe<{ game_id: string }[]>(
+    `SELECT DISTINCT game_id
+     FROM drop_cas.snapshots
+     WHERE game_id = ANY($1::text[])`,
+    gameIds,
+  );
+  return new Set(rows.map((r) => r.game_id));
 }
