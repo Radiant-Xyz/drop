@@ -196,9 +196,17 @@ pub fn rebuild_refs_from_trees(store: &LocalCasStore) -> Result<CasRefs> {
     let mut refs = store.load_refs().unwrap_or_default();
     for thash in store.list_tree_hashes()? {
         if let Ok(tree) = store.get_tree(&thash) {
+            let mtime_ms = store
+                .tree_path(&thash)
+                .ok()
+                .and_then(|p| fs::metadata(p).ok())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
             refs.snapshots.entry(thash.clone()).or_insert(SnapshotMeta {
                 tree_hash: thash,
-                created_at: tree.created_at,
+                created_at: mtime_ms,
                 source_name: None,
                 total_size: tree.total_size,
                 file_count: tree.files.len(),

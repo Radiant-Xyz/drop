@@ -117,7 +117,7 @@ where
     let mut files = Vec::new();
 
     if source.is_dir() {
-        let mut entries: Vec<(String, std::path::PathBuf, u64, u32)> = Vec::new();
+        let mut entries: Vec<(String, std::path::PathBuf, u64, bool)> = Vec::new();
         for entry in WalkDir::new(source).follow_links(false) {
             let entry = entry?;
             if !entry.file_type().is_file() {
@@ -130,18 +130,18 @@ where
             let norm = normalize_rel_path(&rel.to_string_lossy())?;
             let meta = entry.metadata()?;
             #[cfg(unix)]
-            let perms = {
+            let executable = {
                 use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode() & 0o777
+                (meta.permissions().mode() & 0o111) != 0
             };
             #[cfg(not(unix))]
-            let perms = 0o644;
-            entries.push((norm, entry.into_path(), meta.len(), perms));
+            let executable = false;
+            entries.push((norm, entry.into_path(), meta.len(), executable));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
         let total = entries.len();
-        for (idx, (rel_path, full_path, size, perms)) in entries.into_iter().enumerate() {
+        for (idx, (rel_path, full_path, size, executable)) in entries.into_iter().enumerate() {
             on_progress(idx + 1, total, &rel_path);
             let tree_entry = if size <= config.max_delta_file_size {
                 let data = fs::read(&full_path)
@@ -150,7 +150,7 @@ where
                     store,
                     &mut index,
                     &rel_path,
-                    perms,
+                    executable,
                     &data,
                     config,
                     &mut stats,
@@ -163,7 +163,7 @@ where
                     &mut index,
                     &rel_path,
                     size,
-                    perms,
+                    executable,
                     file,
                     config,
                     &mut stats,
@@ -181,20 +181,20 @@ where
         let mut archive = zip::ZipArchive::new(file)
             .with_context(|| format!("failed to parse zip archive {}", source.display()))?;
 
-        let mut zip_entries: Vec<(String, usize, u64, u32)> = Vec::new();
+        let mut zip_entries: Vec<(String, usize, u64, bool)> = Vec::new();
         for i in 0..archive.len() {
             let entry = archive.by_index(i)?;
             if entry.is_dir() {
                 continue;
             }
             let norm = normalize_rel_path(entry.name())?;
-            let perms = entry.unix_mode().map(|m| m & 0o777).unwrap_or(0o644);
-            zip_entries.push((norm, i, entry.size(), perms));
+            let executable = entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
+            zip_entries.push((norm, i, entry.size(), executable));
         }
         zip_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
         let total = zip_entries.len();
-        for (idx, (rel_path, zip_idx, size, perms)) in zip_entries.into_iter().enumerate() {
+        for (idx, (rel_path, zip_idx, size, executable)) in zip_entries.into_iter().enumerate() {
             on_progress(idx + 1, total, &rel_path);
             let mut entry = archive.by_index(zip_idx)?;
             let tree_entry = if size <= config.max_delta_file_size {
@@ -204,7 +204,7 @@ where
                     store,
                     &mut index,
                     &rel_path,
-                    perms,
+                    executable,
                     &data,
                     config,
                     &mut stats,
@@ -215,7 +215,7 @@ where
                     &mut index,
                     &rel_path,
                     size,
-                    perms,
+                    executable,
                     entry,
                     config,
                     &mut stats,
@@ -238,7 +238,6 @@ where
 
     let tree = TreeManifest {
         version: MANIFEST_V3_VERSION,
-        created_at,
         total_size,
         files,
     };
@@ -247,7 +246,7 @@ where
     let source_name = source
         .file_name()
         .map(|n| n.to_string_lossy().to_string());
-    store.register_snapshot(&tree_hash, &tree, source_name, track, tags)?;
+    store.register_snapshot(&tree_hash, &tree, created_at, source_name, track, tags)?;
 
     stats.tree_hash = tree_hash;
     stats.total_files = tree.files.len();
@@ -263,7 +262,7 @@ fn ingest_file_bytes(
     store: &LocalCasStore,
     index: &mut CasFileIndex,
     rel_path: &str,
-    permissions: u32,
+    executable: bool,
     data: &[u8],
     config: &IngestConfig,
     stats: &mut IngestStats,
@@ -279,7 +278,7 @@ fn ingest_file_bytes(
         return Ok(TreeFileEntry {
             path: rel_path.to_string(),
             size,
-            permissions,
+            executable,
             file_hash,
         });
     }
@@ -312,7 +311,7 @@ fn ingest_file_bytes(
         return Ok(TreeFileEntry {
             path: rel_path.to_string(),
             size,
-            permissions,
+            executable,
             file_hash,
         });
     }
@@ -455,7 +454,7 @@ fn ingest_file_bytes(
             return Ok(TreeFileEntry {
                 path: rel_path.to_string(),
                 size,
-                permissions,
+                executable,
                 file_hash,
             });
         }
@@ -491,7 +490,7 @@ fn ingest_file_bytes(
     Ok(TreeFileEntry {
         path: rel_path.to_string(),
         size,
-        permissions,
+        executable,
         file_hash,
     })
 }
@@ -513,7 +512,7 @@ fn ingest_large_stream<R: Read>(
     index: &mut CasFileIndex,
     rel_path: &str,
     expected_size: u64,
-    permissions: u32,
+    executable: bool,
     reader: R,
     config: &IngestConfig,
     stats: &mut IngestStats,
@@ -569,7 +568,7 @@ fn ingest_large_stream<R: Read>(
     Ok(TreeFileEntry {
         path: rel_path.to_string(),
         size: actual_size,
-        permissions,
+        executable,
         file_hash,
     })
 }

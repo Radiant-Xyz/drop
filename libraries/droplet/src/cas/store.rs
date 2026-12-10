@@ -447,6 +447,7 @@ impl LocalCasStore {
         &self,
         tree_hash: &str,
         tree: &TreeManifest,
+        created_at: i64,
         source_name: Option<String>,
         track: Option<&str>,
         tags: &[String],
@@ -456,7 +457,7 @@ impl LocalCasStore {
             tree_hash.to_string(),
             SnapshotMeta {
                 tree_hash: tree_hash.to_string(),
-                created_at: tree.created_at,
+                created_at,
                 source_name,
                 total_size: tree.total_size,
                 file_count: tree.files.len(),
@@ -487,16 +488,22 @@ impl LocalCasStore {
             }
         }
 
+        let refs = self.load_refs().unwrap_or_default();
         let mut by_path_ts: BTreeMap<String, (i64, String)> = BTreeMap::new();
         for thash in self.list_tree_hashes()? {
             if let Ok(tree) = self.get_tree(&thash) {
+                let ts = refs
+                    .snapshots
+                    .get(&thash)
+                    .map(|m| m.created_at)
+                    .unwrap_or(0);
                 for entry in tree.files {
                     let replace = match by_path_ts.get(&entry.path) {
                         None => true,
-                        Some((ts, _)) => tree.created_at >= *ts,
+                        Some((prev_ts, _)) => ts >= *prev_ts,
                     };
                     if replace {
-                        by_path_ts.insert(entry.path, (tree.created_at, entry.file_hash));
+                        by_path_ts.insert(entry.path, (ts, entry.file_hash));
                     }
                 }
             }

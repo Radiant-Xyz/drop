@@ -431,4 +431,48 @@ fn test_bounded_delta_chain_depth() {
         }
         prev_hashes.push(fhash);
     }
+    assert_eq!(prev_hashes.len(), 4);
+}
+
+#[test]
+fn test_tree_hash_is_deterministic_across_dir_zip_and_time() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = IngestConfig::default();
+
+    let dir = tmp.path().join("game_dir");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    let bin_bytes = prng_bytes(321, 120_000);
+    let txt_bytes = b"deterministic snapshot test\n";
+    fs::write(dir.join("sub/data.pak"), &bin_bytes).unwrap();
+    fs::write(dir.join("readme.txt"), txt_bytes).unwrap();
+
+    // Server A ingests from directory
+    let store_a = LocalCasStore::open(tmp.path().join("cas_a")).unwrap();
+    let (_, stats_a) =
+        ingest_snapshot(&store_a, &dir, &cfg, Some("main"), &["v1".into()], |_, _, _| {}).unwrap();
+
+    // Wait briefly so timestamps differ, then pack the exact same files into a .zip
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let zip_path = tmp.path().join("game.zip");
+    {
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+        // Deliberately write in reverse order to also test canonical sorting!
+        zw.start_file("sub/data.pak", opts).unwrap();
+        zw.write_all(&bin_bytes).unwrap();
+        zw.start_file("readme.txt", opts).unwrap();
+        zw.write_all(txt_bytes).unwrap();
+        zw.finish().unwrap();
+    }
+
+    // Server B ingests from .zip into a completely separate CAS store
+    let store_b = LocalCasStore::open(tmp.path().join("cas_b")).unwrap();
+    let (_, stats_b) =
+        ingest_snapshot(&store_b, &zip_path, &cfg, None, &[], |_, _, _| {}).unwrap();
+
+    assert_eq!(
+        stats_a.tree_hash, stats_b.tree_hash,
+        "independent servers ingesting identical files from dir vs zip must produce the exact same tree_hash"
+    );
 }

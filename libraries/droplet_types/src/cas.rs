@@ -72,28 +72,28 @@ pub struct FileRecipeRecord {
 
 /// A single logical file entry inside an immutable [`TreeManifest`].
 ///
-/// Deliberately excludes storage/compression recipes so snapshot IDs remain
-/// permanent across future repacks and algorithm upgrades.
+/// Deliberately excludes timestamps, raw umask bits, and storage/compression recipes
+/// so `tree_hash` is 100% deterministic across hosts, archives, and future repacks.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TreeFileEntry {
     /// Normalized forward-slash relative path (no leading `/`, no `..`).
     pub path: String,
     /// Uncompressed file size in bytes.
     pub size: u64,
-    /// POSIX permission bits (e.g. `0o644` or `0o755`).
-    pub permissions: u32,
+    /// Executable bit (Git-style `0o755` vs `0o644` normalization for cross-OS determinism).
+    pub executable: bool,
     /// Lowercase 64-char hex BLAKE3 hash of the full uncompressed file (ground truth).
     pub file_hash: String,
 }
 
-/// Immutable logical snapshot tree (v3) describing a complete game directory.
+/// Immutable, deterministic logical snapshot tree (v3) describing a complete game directory.
 ///
-/// Its BLAKE3 hash (`tree_hash`) is a permanent snapshot ID that never changes
-/// when underlying storage recipes are repacked or upgraded.
+/// Its BLAKE3 hash (`tree_hash`) is a universal, permanent snapshot ID: two independent
+/// Drop servers ingesting the same game files (from any archive or directory) always
+/// produce the exact same `tree_hash`, regardless of timestamp or compression recipe.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TreeManifest {
     pub version: u32,
-    pub created_at: i64,
     pub total_size: u64,
     pub files: Vec<TreeFileEntry>,
 }

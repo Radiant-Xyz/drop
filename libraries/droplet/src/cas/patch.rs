@@ -128,7 +128,7 @@ where
     };
 
     // Phase 1: Reconstruct every new/modified file into staging_dir and verify its BLAKE3 hash.
-    let mut staged_swaps: Vec<(PathBuf, PathBuf, u32)> = Vec::new();
+    let mut staged_swaps: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     let total = target_tree.files.len();
 
     for (idx, file) in target_tree.files.iter().enumerate() {
@@ -157,7 +157,7 @@ where
                 fs::copy(existing_path, &staged_path)?;
                 stats.files_moved_or_copied_locally += 1;
                 stats.reused_local_bytes += file.size;
-                staged_swaps.push((staged_path, target_path, file.permissions));
+                staged_swaps.push((staged_path, target_path, file.executable));
                 continue;
             }
         }
@@ -262,21 +262,22 @@ where
         }
 
         stats.files_patched_or_written += 1;
-        staged_swaps.push((staged_path, target_path, file.permissions));
+        staged_swaps.push((staged_path, target_path, file.executable));
     }
 
     // Phase 2: Atomically swap all verified staged files into place.
-    for (staged_path, target_path, perms) in staged_swaps {
+    for (staged_path, target_path, executable) in staged_swaps {
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)?;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&staged_path, fs::Permissions::from_mode(perms));
+            let mode = if executable { 0o755 } else { 0o644 };
+            let _ = fs::set_permissions(&staged_path, fs::Permissions::from_mode(mode));
         }
         #[cfg(not(unix))]
-        let _ = perms;
+        let _ = executable;
 
         if target_path.exists() {
             fs::remove_file(&target_path)?;
