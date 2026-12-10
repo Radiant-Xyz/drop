@@ -685,9 +685,9 @@ const id = route.params.id.toString();
 
 const { game, status, version } = await useGame(id);
 
-const bannerUrl = await useObject(game.mBannerObjectId);
+const bannerUrl = computed(() => useObject(game.mBannerObjectId));
 
-const htmlDescription = micromark(game.mDescription);
+const htmlDescription = computed(() => micromark(game.mDescription));
 
 function formatPlaytime(seconds: number): string {
   return `${(seconds / 3600).toFixed(1)}h`;
