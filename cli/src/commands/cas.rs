@@ -1,4 +1,6 @@
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
@@ -17,7 +19,7 @@ pub enum CasCommands {
         /// Path to the CAS store directory
         #[arg(short, long)]
         store: PathBuf,
-        /// Optional release track / branch name to advance (e.g. main, beta, cn-beta)
+        /// Optional release track / branch name to advance (e.g. main, beta, nightly)
         #[arg(long)]
         track: Option<String>,
         /// Optional tag(s) or version string(s) to attach (may be repeated)
@@ -77,6 +79,14 @@ pub enum CasCommands {
         #[arg(long)]
         rebuild_refs: bool,
     },
+    /// Explicitly delete a snapshot (and any tracks/tags pointing to it)
+    DeleteSnapshot {
+        /// Snapshot tree hash to delete
+        tree_hash: String,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
     /// Run safe reference-counted garbage collection
     Gc {
         /// Path to the CAS store directory
@@ -107,15 +117,39 @@ fn fmt_bytes(b: u64) -> String {
     }
 }
 
-fn make_progress_bar(verb: &str) -> ProgressBar {
-    let pb = ProgressBar::new(0);
-    pb.set_style(
-        ProgressStyle::with_template(&format!(
-            "{{spinner:.green}} {verb} [{{pos}}/{{len}}] {{wide_msg}}"
-        ))
-        .unwrap_or_else(|_| ProgressStyle::default_bar()),
-    );
-    pb
+fn make_progress_reporter(verb: &'static str) -> Box<dyn FnMut(usize, usize, &str) + Send> {
+    if std::io::stdout().is_terminal() {
+        let pb = ProgressBar::new(0);
+        pb.set_style(
+            ProgressStyle::with_template(&format!(
+                "{{spinner:.green}} {verb} [{{pos}}/{{len}}] {{wide_msg}}"
+            ))
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        Box::new(move |done, total, msg| {
+            pb.set_length(total as u64);
+            pb.set_position(done as u64);
+            pb.set_message(msg.to_string());
+            if done >= total && total > 0 {
+                pb.finish_and_clear();
+            }
+        })
+    } else {
+        // Non-TTY (piped to Drop server TaskHandler): emit throttled plain progress lines.
+        let mut last_emit = Instant::now() - std::time::Duration::from_secs(10);
+        let mut last_pct: usize = usize::MAX;
+        Box::new(move |done, total, msg| {
+            let pct = if total > 0 { (done * 100) / total } else { 0 };
+            let now = Instant::now();
+            if done == total || pct != last_pct && now.duration_since(last_emit).as_millis() >= 400
+            {
+                last_emit = now;
+                last_pct = pct;
+                println!("{verb} [{done}/{total}] {msg}");
+                let _ = std::io::stdout().flush();
+            }
+        })
+    }
 }
 
 pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
@@ -128,7 +162,7 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
             skip_space_check,
         } => {
             let store = LocalCasStore::open(&store_path)?;
-            let pb = make_progress_bar("Ingesting");
+            let mut report_progress = make_progress_reporter("Ingesting");
             let config = IngestConfig {
                 check_disk_space: !skip_space_check,
                 ..Default::default()
@@ -139,13 +173,8 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                 &config,
                 track.as_deref(),
                 &tags,
-                |idx, total, rel| {
-                    pb.set_length(total as u64);
-                    pb.set_position(idx as u64);
-                    pb.set_message(rel.to_string());
-                },
+                |idx, total, rel| report_progress(idx, total, rel),
             )?;
-            pb.finish_and_clear();
 
             let pct = if stats.total_raw_bytes > 0 {
                 stats.total_new_stored_bytes as f64 / stats.total_raw_bytes as f64 * 100.0
@@ -201,13 +230,10 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
             let store = LocalCasStore::open(&store_path)?;
             let thash = store.resolve_ref(&reference)?;
             let tree = store.get_tree(&thash)?;
-            let pb = make_progress_bar("Patching ");
+            let mut report_progress = make_progress_reporter("Patching");
             let stats = checkout_or_patch(&store, &tree, &dest, |idx, total, rel| {
-                pb.set_length(total as u64);
-                pb.set_position(idx as u64);
-                pb.set_message(rel.to_string());
+                report_progress(idx, total, rel);
             })?;
-            pb.finish_and_clear();
 
             println!(
                 "Checked out / patched '{}' ({}) -> {}",
@@ -291,13 +317,10 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                     refs.snapshots.len()
                 );
             }
-            let pb = make_progress_bar("Verifying");
+            let mut report_progress = make_progress_reporter("Verifying");
             let report = fsck_with_progress(&store, deep, |phase, done, total| {
-                pb.set_length(total as u64);
-                pb.set_position(done as u64);
-                pb.set_message(phase.to_string());
+                report_progress(done, total, phase);
             })?;
-            pb.finish_and_clear();
             println!(
                 "Verified {} trees, {} recipes, {} objects, {} delta chains ({} deep-reconstructed).",
                 report.trees_checked,
@@ -330,6 +353,18 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                 report.removed_objects,
                 fmt_bytes(report.reclaimed_bytes)
             );
+        }
+        CasCommands::DeleteSnapshot {
+            tree_hash,
+            store: store_path,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let removed = store.delete_snapshot(&tree_hash)?;
+            if removed {
+                println!("Deleted snapshot {tree_hash}");
+            } else {
+                println!("Snapshot {tree_hash} was not present in store");
+            }
         }
         CasCommands::Stats { store: store_path } => {
             let store = LocalCasStore::open(&store_path)?;

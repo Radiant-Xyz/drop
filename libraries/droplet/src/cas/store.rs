@@ -302,6 +302,27 @@ impl LocalCasStore {
         Ok(record)
     }
 
+    /// Explicitly delete a snapshot from `refs.json` (plus any tracks/tags pointing
+    /// to it) and remove its tree manifest file. Run [`gc`](crate::cas::gc) afterwards
+    /// to reclaim any chunks/recipes no longer referenced by remaining snapshots.
+    pub fn delete_snapshot(&self, tree_hash: &str) -> Result<bool> {
+        validate_hash(tree_hash)?;
+        let mut refs = self.load_refs()?;
+        let removed_meta = refs.snapshots.remove(tree_hash).is_some();
+        refs.tracks.retain(|_, v| v != tree_hash);
+        refs.tags.retain(|_, v| v != tree_hash);
+        self.save_refs(&refs)?;
+
+        let tree_path = self.tree_path(tree_hash)?;
+        let removed_tree = if tree_path.is_file() {
+            fs::remove_file(&tree_path)?;
+            true
+        } else {
+            false
+        };
+        Ok(removed_meta || removed_tree)
+    }
+
     /// Store an immutable [`TreeManifest`] and return its permanent BLAKE3 `tree_hash`.
     pub fn put_tree(&self, tree: &TreeManifest) -> Result<String> {
         let json = serde_json::to_vec(tree)?;
