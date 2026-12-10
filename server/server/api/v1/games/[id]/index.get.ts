@@ -1,4 +1,5 @@
 import aclManager from "~/server/internal/acls";
+import { listCasGameState } from "~/server/internal/cas/db";
 import prisma from "~/server/internal/db/database";
 import gameSizeManager from "~/server/internal/gamesize";
 import { getAgeRestrictionFilter } from "~/server/internal/utils/ageRestrictions";
@@ -78,11 +79,46 @@ export default defineEventHandler(async (h3) => {
     },
   });
 
-  const sizes = await Promise.all(
+  let sizes = await Promise.all(
     game.versions!.map(
       async (v) => (await gameSizeManager.getVersionSize(v.versionId))!,
     ),
   );
+
+  if (sizes.length === 0) {
+    const cas = await listCasGameState(game.id);
+    if (cas.snapshots.length > 0) {
+      const snapByHash = new Map(cas.snapshots.map((s) => [s.treeHash, s]));
+      const seen = new Set<string>();
+      const casSizes: Array<{
+        versionId: string;
+        installSize: number;
+        downloadSize: number;
+      }> = [];
+
+      // Prefer snapshots pointed to by release tracks; fall back to latest snapshot.
+      for (const track of cas.tracks) {
+        const snap = snapByHash.get(track.headTreeHash);
+        if (snap && !seen.has(snap.treeHash)) {
+          seen.add(snap.treeHash);
+          casSizes.push({
+            versionId: snap.treeHash,
+            installSize: snap.totalSize,
+            downloadSize: snap.totalSize,
+          });
+        }
+      }
+      if (casSizes.length === 0) {
+        const latest = cas.snapshots[0];
+        casSizes.push({
+          versionId: latest.treeHash,
+          installSize: latest.totalSize,
+          downloadSize: latest.totalSize,
+        });
+      }
+      sizes = casSizes;
+    }
+  }
 
   const platforms = new Set(
     game
