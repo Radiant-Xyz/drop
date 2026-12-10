@@ -1,0 +1,528 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use droplet_types::{CasRefs, FileRecipe, FileRecipeRecord, SnapshotMeta, TreeManifest};
+use tempfile::NamedTempFile;
+
+use crate::cas::similarity::SketchIndex;
+
+const OBJECT_MAGIC: &[u8; 4] = b"DCAS";
+const OBJECT_VERSION: u8 = 1;
+const ENCODING_RAW: u8 = 0;
+const ENCODING_ZSTD: u8 = 1;
+const HEADER_LEN: usize = 8;
+
+/// Validate that a hash string is a 64-char lowercase hex BLAKE3 digest.
+pub fn validate_hash(hash: &str) -> Result<()> {
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        bail!("invalid BLAKE3 hex hash: {hash}");
+    }
+    Ok(())
+}
+
+/// Compute lowercase hex BLAKE3 hash of a byte slice.
+pub fn blake3_hex(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+
+/// Result of storing an object in the CAS.
+#[derive(Debug, Clone)]
+pub struct StoredObject {
+    pub hash: String,
+    pub stored_size: u64,
+    pub compressed: bool,
+    pub already_existed: bool,
+}
+
+/// Local filesystem Content-Addressed Store rooted at a directory.
+///
+/// Layout:
+/// - `objects/<h0h1>/<h2h3>/<hash>` — immutable framed blobs (raw or zstd)
+/// - `recipes/<h0h1>/<file_hash>.json.zst` — upgradeable per-file storage recipes + similarity sketches
+/// - `trees/<h0h1>/<tree_hash>.json.zst` — immutable logical snapshot trees (permanent snapshot IDs)
+/// - `refs.json` — mutable tracks, tags, and snapshot metadata
+#[derive(Debug, Clone)]
+pub struct LocalCasStore {
+    root: PathBuf,
+}
+
+impl LocalCasStore {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        for sub in ["objects", "recipes", "trees"] {
+            fs::create_dir_all(root.join(sub)).with_context(|| {
+                format!("failed to create CAS {sub} dir under {}", root.display())
+            })?;
+        }
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn object_path(&self, hash: &str) -> Result<PathBuf> {
+        validate_hash(hash)?;
+        Ok(self
+            .root
+            .join("objects")
+            .join(&hash[0..2])
+            .join(&hash[2..4])
+            .join(hash))
+    }
+
+    pub fn recipe_path(&self, file_hash: &str) -> Result<PathBuf> {
+        validate_hash(file_hash)?;
+        Ok(self
+            .root
+            .join("recipes")
+            .join(&file_hash[0..2])
+            .join(format!("{file_hash}.json.zst")))
+    }
+
+    pub fn tree_path(&self, tree_hash: &str) -> Result<PathBuf> {
+        validate_hash(tree_hash)?;
+        Ok(self
+            .root
+            .join("trees")
+            .join(&tree_hash[0..2])
+            .join(format!("{tree_hash}.json.zst")))
+    }
+
+    pub fn refs_path(&self) -> PathBuf {
+        self.root.join("refs.json")
+    }
+
+    pub fn has_object(&self, hash: &str) -> Result<bool> {
+        Ok(self.object_path(hash)?.is_file())
+    }
+
+    /// Inspect stored object size and compression flag without reading the full payload.
+    pub fn stat_object(&self, hash: &str) -> Result<Option<(u64, bool)>> {
+        let path = self.object_path(hash)?;
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut f = File::open(&path)?;
+        let mut hdr = [0u8; HEADER_LEN];
+        f.read_exact(&mut hdr)?;
+        if &hdr[0..4] != OBJECT_MAGIC || hdr[4] != OBJECT_VERSION {
+            bail!("corrupt CAS object header at {}", path.display());
+        }
+        let compressed = match hdr[5] {
+            ENCODING_RAW => false,
+            ENCODING_ZSTD => true,
+            other => bail!("unknown CAS encoding byte {other} at {}", path.display()),
+        };
+        Ok(Some((meta.len(), compressed)))
+    }
+
+    /// Store raw bytes as an immutable CAS object keyed by its BLAKE3 hash.
+    ///
+    /// If `zstd_level` is `Some(lvl)`, zstd is used only when it shrinks
+    /// the payload by at least 5%; otherwise the bytes are stored raw.
+    pub fn put_object(&self, raw: &[u8], zstd_level: Option<i32>) -> Result<StoredObject> {
+        let hash = blake3_hex(raw);
+        self.put_object_with_hash(&hash, raw, zstd_level)
+    }
+
+    /// Store raw bytes using a precomputed BLAKE3 hash (idempotent & crash-safe).
+    pub fn put_object_with_hash(
+        &self,
+        hash: &str,
+        raw: &[u8],
+        zstd_level: Option<i32>,
+    ) -> Result<StoredObject> {
+        if let Some((stored_size, compressed)) = self.stat_object(hash)? {
+            return Ok(StoredObject {
+                hash: hash.to_string(),
+                stored_size,
+                compressed,
+                already_existed: true,
+            });
+        }
+
+        let (payload, compressed) = if let Some(level) = zstd_level {
+            if raw.len() >= 128 {
+                let z = zstd::bulk::compress(raw, level)?;
+                if z.len() * 100 < raw.len() * 95 {
+                    (z, true)
+                } else {
+                    (raw.to_vec(), false)
+                }
+            } else {
+                (raw.to_vec(), false)
+            }
+        } else {
+            (raw.to_vec(), false)
+        };
+
+        let path = self.object_path(hash)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow!("object path missing parent"))?;
+        fs::create_dir_all(parent)?;
+
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        let mut header = [0u8; HEADER_LEN];
+        header[0..4].copy_from_slice(OBJECT_MAGIC);
+        header[4] = OBJECT_VERSION;
+        header[5] = if compressed {
+            ENCODING_ZSTD
+        } else {
+            ENCODING_RAW
+        };
+        tmp.write_all(&header)?;
+        tmp.write_all(&payload)?;
+        tmp.as_file().sync_all()?;
+
+        let stored_size = (HEADER_LEN + payload.len()) as u64;
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => Ok(StoredObject {
+                hash: hash.to_string(),
+                stored_size,
+                compressed,
+                already_existed: false,
+            }),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let (existing_size, existing_comp) = self
+                    .stat_object(hash)?
+                    .ok_or_else(|| anyhow!("object disappeared after AlreadyExists: {hash}"))?;
+                Ok(StoredObject {
+                    hash: hash.to_string(),
+                    stored_size: existing_size,
+                    compressed: existing_comp,
+                    already_existed: true,
+                })
+            }
+            Err(err) => Err(err.error.into()),
+        }
+    }
+
+    /// Read and BLAKE3-verify a CAS object. Never returns corrupted bytes.
+    pub fn get_object(&self, hash: &str) -> Result<Vec<u8>> {
+        let path = self.object_path(hash)?;
+        let mut f = File::open(&path)
+            .with_context(|| format!("missing CAS object {hash} at {}", path.display()))?;
+        let mut hdr = [0u8; HEADER_LEN];
+        f.read_exact(&mut hdr)
+            .with_context(|| format!("truncated CAS object header for {hash}"))?;
+        if &hdr[0..4] != OBJECT_MAGIC || hdr[4] != OBJECT_VERSION {
+            bail!("invalid CAS object header for {hash}");
+        }
+        let mut payload = Vec::new();
+        f.read_to_end(&mut payload)?;
+
+        let raw = match hdr[5] {
+            ENCODING_RAW => payload,
+            ENCODING_ZSTD => zstd::stream::decode_all(payload.as_slice())
+                .with_context(|| format!("zstd decompression failed for CAS object {hash}"))?,
+            other => bail!("unknown CAS object encoding {other} for {hash}"),
+        };
+
+        let actual = blake3_hex(&raw);
+        if actual != hash {
+            bail!("CAS object corruption detected for {hash}: actual BLAKE3 is {actual}");
+        }
+        Ok(raw)
+    }
+
+    /// Atomically write or upgrade a [`FileRecipeRecord`] for `record.file_hash`.
+    ///
+    /// Because recipes live outside `TreeManifest`, upgrading a recipe (e.g. repacking
+    /// with a newer diff/compression algorithm) never alters any snapshot's `tree_hash`.
+    pub fn put_recipe(&self, record: &FileRecipeRecord) -> Result<()> {
+        validate_hash(&record.file_hash)?;
+        let path = self.recipe_path(&record.file_hash)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow!("recipe path missing parent"))?;
+        fs::create_dir_all(parent)?;
+
+        let json = serde_json::to_vec(record)?;
+        let compressed = zstd::bulk::compress(&json, 3)?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(&compressed)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    /// Load a [`FileRecipeRecord`] for `file_hash`.
+    pub fn get_recipe(&self, file_hash: &str) -> Result<FileRecipeRecord> {
+        let path = self.recipe_path(file_hash)?;
+        let compressed = fs::read(&path)
+            .with_context(|| format!("missing recipe for {file_hash} at {}", path.display()))?;
+        let json = zstd::stream::decode_all(compressed.as_slice())
+            .with_context(|| format!("failed to decompress recipe for {file_hash}"))?;
+        let record: FileRecipeRecord = serde_json::from_slice(&json)
+            .with_context(|| format!("failed to deserialize recipe for {file_hash}"))?;
+        if record.file_hash != file_hash {
+            bail!(
+                "recipe file_hash mismatch: expected {file_hash}, got {}",
+                record.file_hash
+            );
+        }
+        Ok(record)
+    }
+
+    /// Store an immutable [`TreeManifest`] and return its permanent BLAKE3 `tree_hash`.
+    pub fn put_tree(&self, tree: &TreeManifest) -> Result<String> {
+        let json = serde_json::to_vec(tree)?;
+        let hash = blake3_hex(&json);
+        let path = self.tree_path(&hash)?;
+        if path.is_file() {
+            return Ok(hash);
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| anyhow!("tree path missing parent"))?;
+        fs::create_dir_all(parent)?;
+
+        let compressed = zstd::bulk::compress(&json, 3)?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(&compressed)?;
+        tmp.as_file().sync_all()?;
+
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => Ok(hash),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(hash),
+            Err(err) => Err(err.error.into()),
+        }
+    }
+
+    /// Load and BLAKE3-verify a [`TreeManifest`].
+    pub fn get_tree(&self, tree_hash: &str) -> Result<TreeManifest> {
+        let path = self.tree_path(tree_hash)?;
+        let compressed = fs::read(&path)
+            .with_context(|| format!("missing tree {tree_hash} at {}", path.display()))?;
+        let json = zstd::stream::decode_all(compressed.as_slice())
+            .with_context(|| format!("failed to decompress tree {tree_hash}"))?;
+        let actual = blake3_hex(&json);
+        if actual != tree_hash {
+            bail!("tree corruption detected for {tree_hash}: actual BLAKE3 is {actual}");
+        }
+        let tree: TreeManifest = serde_json::from_slice(&json)
+            .with_context(|| format!("failed to deserialize tree {tree_hash}"))?;
+        Ok(tree)
+    }
+
+    /// List all tree hashes present on disk under `trees/`.
+    pub fn list_tree_hashes(&self) -> Result<Vec<String>> {
+        let mut hashes = Vec::new();
+        let trees_dir = self.root.join("trees");
+        if !trees_dir.is_dir() {
+            return Ok(hashes);
+        }
+        for entry in walkdir::WalkDir::new(trees_dir)
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(stem) = name.strip_suffix(".json.zst") {
+                    if validate_hash(stem).is_ok() {
+                        hashes.push(stem.to_string());
+                    }
+                }
+            }
+        }
+        hashes.sort();
+        Ok(hashes)
+    }
+
+    /// List all recipe file hashes present on disk under `recipes/`.
+    pub fn list_recipe_hashes(&self) -> Result<Vec<(String, PathBuf, u64)>> {
+        let mut out = Vec::new();
+        let recipes_dir = self.root.join("recipes");
+        if !recipes_dir.is_dir() {
+            return Ok(out);
+        }
+        for entry in walkdir::WalkDir::new(recipes_dir)
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(stem) = name.strip_suffix(".json.zst") {
+                    if validate_hash(stem).is_ok() {
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        out.push((stem.to_string(), entry.into_path(), size));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// List all object hashes present on disk under `objects/`.
+    pub fn list_object_hashes(&self) -> Result<Vec<(String, PathBuf, u64)>> {
+        let mut out = Vec::new();
+        let objects_dir = self.root.join("objects");
+        if !objects_dir.is_dir() {
+            return Ok(out);
+        }
+        for entry in walkdir::WalkDir::new(objects_dir)
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if validate_hash(name).is_ok() {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push((name.to_string(), entry.into_path(), size));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Read `refs.json` (returns empty `CasRefs` if it does not exist yet).
+    pub fn load_refs(&self) -> Result<CasRefs> {
+        let path = self.refs_path();
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CasRefs::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Atomically persist `refs.json`.
+    pub fn save_refs(&self, refs: &CasRefs) -> Result<()> {
+        let path = self.refs_path();
+        let bytes = serde_json::to_vec_pretty(refs)?;
+        let mut tmp = NamedTempFile::new_in(&self.root)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    /// Resolve a user-supplied reference (tag name, track name, full tree hash,
+    /// or unique hash prefix) to a permanent `tree_hash`.
+    pub fn resolve_ref(&self, reference: &str) -> Result<String> {
+        let refs = self.load_refs()?;
+        if let Some(h) = refs.tags.get(reference) {
+            return Ok(h.clone());
+        }
+        if let Some(h) = refs.tracks.get(reference) {
+            return Ok(h.clone());
+        }
+        if validate_hash(reference).is_ok() && self.tree_path(reference)?.is_file() {
+            return Ok(reference.to_string());
+        }
+        let mut candidates: HashSet<String> = refs
+            .snapshots
+            .keys()
+            .filter(|h| h.starts_with(reference))
+            .cloned()
+            .collect();
+        for h in self.list_tree_hashes()? {
+            if h.starts_with(reference) {
+                candidates.insert(h);
+            }
+        }
+        match candidates.len() {
+            0 => bail!("unknown snapshot ref, tag, track, or tree hash: '{reference}'"),
+            1 => Ok(candidates.into_iter().next().unwrap()),
+            n => bail!("ambiguous tree prefix '{reference}' ({n} matches)"),
+        }
+    }
+
+    /// Record a newly ingested snapshot in `refs.json` with optional track and tags.
+    pub fn register_snapshot(
+        &self,
+        tree_hash: &str,
+        tree: &TreeManifest,
+        source_name: Option<String>,
+        track: Option<&str>,
+        tags: &[String],
+    ) -> Result<()> {
+        let mut refs = self.load_refs()?;
+        refs.snapshots.insert(
+            tree_hash.to_string(),
+            SnapshotMeta {
+                tree_hash: tree_hash.to_string(),
+                created_at: tree.created_at,
+                source_name,
+                total_size: tree.total_size,
+                file_count: tree.files.len(),
+            },
+        );
+        if let Some(t) = track {
+            refs.tracks
+                .insert(t.to_string(), tree_hash.to_string());
+        }
+        for tag in tags {
+            refs.tags.insert(tag.clone(), tree_hash.to_string());
+        }
+        self.save_refs(&refs)
+    }
+
+    /// Build an in-memory lookup index of all known recipes, latest path mappings,
+    /// and MinHash similarity sketches across the CAS.
+    pub fn build_file_index(&self) -> Result<CasFileIndex> {
+        let mut by_file_hash: HashMap<String, FileRecipeRecord> = HashMap::new();
+        let mut sketch_index = SketchIndex::default();
+
+        for (file_hash, _, _) in self.list_recipe_hashes()? {
+            if let Ok(rec) = self.get_recipe(&file_hash) {
+                if let Some(sketch) = &rec.sketch {
+                    sketch_index.insert(&rec.file_hash, sketch);
+                }
+                by_file_hash.insert(rec.file_hash.clone(), rec);
+            }
+        }
+
+        let mut by_path_ts: BTreeMap<String, (i64, String)> = BTreeMap::new();
+        for thash in self.list_tree_hashes()? {
+            if let Ok(tree) = self.get_tree(&thash) {
+                for entry in tree.files {
+                    let replace = match by_path_ts.get(&entry.path) {
+                        None => true,
+                        Some((ts, _)) => tree.created_at >= *ts,
+                    };
+                    if replace {
+                        by_path_ts.insert(entry.path, (tree.created_at, entry.file_hash));
+                    }
+                }
+            }
+        }
+
+        Ok(CasFileIndex {
+            by_file_hash,
+            by_path: by_path_ts.into_iter().map(|(k, (_, h))| (k, h)).collect(),
+            sketch_index,
+        })
+    }
+}
+
+pub fn recipe_depth(recipe: &FileRecipe) -> u8 {
+    match recipe {
+        FileRecipe::Whole { .. } | FileRecipe::Chunked { .. } => 0,
+        FileRecipe::Delta { chain_depth, .. } => *chain_depth,
+    }
+}
+
+/// In-memory index of existing recipes, path mappings, and similarity sketches.
+#[derive(Debug, Default)]
+pub struct CasFileIndex {
+    pub by_file_hash: HashMap<String, FileRecipeRecord>,
+    /// Most recent `file_hash` observed at each relative path.
+    pub by_path: BTreeMap<String, String>,
+    /// Inverted MinHash index for path-independent renamed-file similarity lookup.
+    pub sketch_index: SketchIndex,
+}

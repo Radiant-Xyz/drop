@@ -33,6 +33,12 @@ getrandom = "0.3.4"
 libarchive-drop = { version = "*", path = "../libarchive" }
 speedometer = "0.2.2"
 test-generator = "0.3.1"
+blake3 = "1.8"
+fastcdc = "3.2"
+zstd = "0.13"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+walkdir = "2.5"
+tempfile = "3.19"
 
 [dependencies.x509-parser]
 version = "0.17.0"

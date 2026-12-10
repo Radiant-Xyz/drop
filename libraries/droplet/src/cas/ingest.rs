@@ -1,0 +1,575 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use droplet_types::{
+    ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, MANIFEST_V3_VERSION, TreeFileEntry,
+    TreeManifest,
+};
+use fastcdc::v2020::{FastCDC, StreamCDC};
+use walkdir::WalkDir;
+
+use crate::cas::delta::{decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes};
+use crate::cas::similarity::{compute_sketch, probe_compression};
+use crate::cas::store::{CasFileIndex, LocalCasStore, blake3_hex, recipe_depth};
+
+/// Configuration for adaptive CAS ingestion.
+#[derive(Debug, Clone)]
+pub struct IngestConfig {
+    /// Files smaller than this are stored as `Whole` without chunking.
+    pub whole_threshold_bytes: u64,
+    /// FastCDC minimum chunk size in bytes.
+    pub cdc_min_size: u32,
+    /// FastCDC average chunk size in bytes.
+    pub cdc_avg_size: u32,
+    /// FastCDC maximum chunk size in bytes.
+    pub cdc_max_size: u32,
+    /// Maximum delta chain depth before forcing a fresh keyframe.
+    pub max_delta_depth: u8,
+    /// Maximum file size eligible for in-memory binary delta encoding (bytes).
+    pub max_delta_file_size: u64,
+    /// Zstd compression level for `zstd-patch` delta encoding.
+    pub delta_zstd_level: i32,
+    /// Minimum chunk reuse ratio (0.0..=1.0) below which binary delta is attempted.
+    pub delta_trigger_reuse_ratio: f64,
+    /// Maximum ratio of `delta_size / min(standalone_compressed, new_cdc_bytes)`
+    /// required to accept a `Delta` recipe.
+    pub delta_accept_ratio: f64,
+    /// Minimum MinHash sketch feature overlap (out of 8) to consider a renamed
+    /// file as a candidate delta base.
+    pub min_sketch_matches: usize,
+}
+
+impl Default for IngestConfig {
+    fn default() -> Self {
+        Self {
+            whole_threshold_bytes: 64 * 1024,
+            cdc_min_size: 16 * 1024,
+            cdc_avg_size: 64 * 1024,
+            cdc_max_size: 256 * 1024,
+            max_delta_depth: 6,
+            max_delta_file_size: 1024 * 1024 * 1024, // 1 GiB
+            delta_zstd_level: 3,
+            delta_trigger_reuse_ratio: 0.50,
+            delta_accept_ratio: 0.70,
+            min_sketch_matches: 2,
+        }
+    }
+}
+
+/// Detailed statistics returned after ingesting a snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct IngestStats {
+    pub tree_hash: String,
+    pub total_files: usize,
+    pub total_raw_bytes: u64,
+    pub exact_reused_files: usize,
+    pub exact_reused_bytes: u64,
+    pub whole_files: usize,
+    pub whole_new_stored_bytes: u64,
+    pub chunked_files: usize,
+    pub chunked_reused_raw_bytes: u64,
+    pub chunked_new_stored_bytes: u64,
+    pub delta_files: usize,
+    pub delta_renamed_matches: usize,
+    pub delta_raw_bytes: u64,
+    pub delta_stored_bytes: u64,
+    pub total_new_stored_bytes: u64,
+}
+
+/// Normalize a relative path to forward slashes and reject traversal attempts.
+pub fn normalize_rel_path(raw: &str) -> Result<String> {
+    let replaced = raw.replace('\\', "/");
+    let trimmed = replaced.trim_start_matches('/');
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => bail!("invalid relative path containing '..': {raw}"),
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        bail!("empty relative path: {raw}");
+    }
+    Ok(parts.join("/"))
+}
+
+/// Ingest a directory or `.zip` archive into the CAS as an immutable `TreeManifest`
+/// (with separate upgradeable `FileRecipeRecord`s), optionally updating a release
+/// track and attaching tags.
+pub fn ingest_snapshot<F>(
+    store: &LocalCasStore,
+    source: &Path,
+    config: &IngestConfig,
+    track: Option<&str>,
+    tags: &[String],
+    mut on_progress: F,
+) -> Result<(TreeManifest, IngestStats)>
+where
+    F: FnMut(usize, usize, &str),
+{
+    let mut index = store.build_file_index()?;
+    let mut stats = IngestStats::default();
+    let mut files = Vec::new();
+
+    if source.is_dir() {
+        let mut entries: Vec<(String, std::path::PathBuf, u64, u32)> = Vec::new();
+        for entry in WalkDir::new(source).follow_links(false) {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(source)
+                .context("failed to strip source prefix")?;
+            let norm = normalize_rel_path(&rel.to_string_lossy())?;
+            let meta = entry.metadata()?;
+            #[cfg(unix)]
+            let perms = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o777
+            };
+            #[cfg(not(unix))]
+            let perms = 0o644;
+            entries.push((norm, entry.into_path(), meta.len(), perms));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let total = entries.len();
+        for (idx, (rel_path, full_path, size, perms)) in entries.into_iter().enumerate() {
+            on_progress(idx + 1, total, &rel_path);
+            let tree_entry = if size <= config.max_delta_file_size {
+                let data = fs::read(&full_path)
+                    .with_context(|| format!("failed to read {}", full_path.display()))?;
+                ingest_file_bytes(
+                    store,
+                    &mut index,
+                    &rel_path,
+                    perms,
+                    &data,
+                    config,
+                    &mut stats,
+                )?
+            } else {
+                let file = File::open(&full_path)
+                    .with_context(|| format!("failed to open {}", full_path.display()))?;
+                ingest_large_stream(
+                    store,
+                    &mut index,
+                    &rel_path,
+                    size,
+                    perms,
+                    file,
+                    config,
+                    &mut stats,
+                )?
+            };
+            files.push(tree_entry);
+        }
+    } else if source
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        let file = File::open(source)
+            .with_context(|| format!("failed to open zip archive {}", source.display()))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .with_context(|| format!("failed to parse zip archive {}", source.display()))?;
+
+        let mut zip_entries: Vec<(String, usize, u64, u32)> = Vec::new();
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let norm = normalize_rel_path(entry.name())?;
+            let perms = entry.unix_mode().map(|m| m & 0o777).unwrap_or(0o644);
+            zip_entries.push((norm, i, entry.size(), perms));
+        }
+        zip_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let total = zip_entries.len();
+        for (idx, (rel_path, zip_idx, size, perms)) in zip_entries.into_iter().enumerate() {
+            on_progress(idx + 1, total, &rel_path);
+            let mut entry = archive.by_index(zip_idx)?;
+            let tree_entry = if size <= config.max_delta_file_size {
+                let mut data = Vec::with_capacity(size as usize);
+                entry.read_to_end(&mut data)?;
+                ingest_file_bytes(
+                    store,
+                    &mut index,
+                    &rel_path,
+                    perms,
+                    &data,
+                    config,
+                    &mut stats,
+                )?
+            } else {
+                ingest_large_stream(
+                    store,
+                    &mut index,
+                    &rel_path,
+                    size,
+                    perms,
+                    entry,
+                    config,
+                    &mut stats,
+                )?
+            };
+            files.push(tree_entry);
+        }
+    } else {
+        bail!(
+            "unsupported snapshot source '{}': expected a directory or .zip archive",
+            source.display()
+        );
+    }
+
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let total_size = files.iter().map(|f| f.size).sum();
+
+    let tree = TreeManifest {
+        version: MANIFEST_V3_VERSION,
+        created_at,
+        total_size,
+        files,
+    };
+
+    let tree_hash = store.put_tree(&tree)?;
+    let source_name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string());
+    store.register_snapshot(&tree_hash, &tree, source_name, track, tags)?;
+
+    stats.tree_hash = tree_hash;
+    stats.total_files = tree.files.len();
+    stats.total_raw_bytes = total_size;
+    stats.total_new_stored_bytes =
+        stats.whole_new_stored_bytes + stats.chunked_new_stored_bytes + stats.delta_stored_bytes;
+
+    Ok((tree, stats))
+}
+
+/// Adaptive per-file ingest for files that fit in memory (up to `max_delta_file_size`).
+fn ingest_file_bytes(
+    store: &LocalCasStore,
+    index: &mut CasFileIndex,
+    rel_path: &str,
+    permissions: u32,
+    data: &[u8],
+    config: &IngestConfig,
+    stats: &mut IngestStats,
+) -> Result<TreeFileEntry> {
+    let size = data.len() as u64;
+    let file_hash = blake3_hex(data);
+
+    // Step 0: Exact content match in CAS -> zero storage, zero CPU.
+    if index.by_file_hash.contains_key(&file_hash) {
+        stats.exact_reused_files += 1;
+        stats.exact_reused_bytes += size;
+        index.by_path.insert(rel_path.to_string(), file_hash.clone());
+        return Ok(TreeFileEntry {
+            path: rel_path.to_string(),
+            size,
+            permissions,
+            file_hash,
+        });
+    }
+
+    // Stratified 16-stripe multi-level compression probe across 0%..100% of the file.
+    let probe = probe_compression(data);
+    let sketch = compute_sketch(data);
+
+    // Step 1: Tiny files (< whole_threshold_bytes) are stored directly as `Whole`.
+    // Larger files participate in FastCDC (with per-chunk conditional compression) so that
+    // incompressible containers like Wwise .pck or Unreal .pak still deduplicate on future updates.
+    if size < config.whole_threshold_bytes {
+        let stored = store.put_object_with_hash(&file_hash, data, probe.zstd_level)?;
+        stats.whole_files += 1;
+        if !stored.already_existed {
+            stats.whole_new_stored_bytes += stored.stored_size;
+        }
+        let record = FileRecipeRecord {
+            file_hash: file_hash.clone(),
+            size,
+            recipe: FileRecipe::Whole {
+                object: stored.hash,
+                stored_size: stored.stored_size,
+                compressed: stored.compressed,
+            },
+            sketch,
+        };
+        store.put_recipe(&record)?;
+        register_in_index(index, rel_path, record);
+        return Ok(TreeFileEntry {
+            path: rel_path.to_string(),
+            size,
+            permissions,
+            file_hash,
+        });
+    }
+
+    // Step 2: FastCDC chunking + measure reuse against existing CAS objects.
+    let cdc = FastCDC::new(
+        data,
+        config.cdc_min_size,
+        config.cdc_avg_size,
+        config.cdc_max_size,
+    );
+    let mut chunk_slices: Vec<(usize, usize, String)> = Vec::new();
+    let mut reused_raw: u64 = 0;
+    let mut new_raw: u64 = 0;
+
+    for chunk in cdc {
+        let slice = &data[chunk.offset..chunk.offset + chunk.length];
+        let chash = blake3_hex(slice);
+        if store.has_object(&chash)? {
+            reused_raw += chunk.length as u64;
+        } else {
+            new_raw += chunk.length as u64;
+        }
+        chunk_slices.push((chunk.offset, chunk.length, chash));
+    }
+
+    let reuse_ratio = if size > 0 {
+        reused_raw as f64 / size as f64
+    } else {
+        1.0
+    };
+
+    // Step 3: If CDC reuse is low, look for candidate delta bases:
+    //   1) Exact same relative path from an earlier snapshot
+    //   2) Top path-independent MinHash sketch neighbors (handles renamed + modified files!)
+    if reuse_ratio < config.delta_trigger_reuse_ratio {
+        let mut candidates: Vec<(String, bool)> = Vec::new(); // (base_file_hash, is_renamed_match)
+        let mut seen_cand: HashSet<String> = HashSet::new();
+
+        if let Some(prev_hash) = index.by_path.get(rel_path) {
+            if seen_cand.insert(prev_hash.clone()) {
+                candidates.push((prev_hash.clone(), false));
+            }
+        }
+
+        if let Some(sk) = &sketch {
+            for (cand_hash, _overlap) in index.sketch_index.query(sk, config.min_sketch_matches, 3)
+            {
+                if seen_cand.insert(cand_hash.clone()) {
+                    candidates.push((cand_hash, true));
+                }
+            }
+        }
+
+        // Estimate standalone compressed size once for fair threshold comparison.
+        let standalone_est = if let Some(lvl) = probe.zstd_level {
+            zstd::bulk::compress(data, lvl)
+                .map(|c| c.len() as u64)
+                .unwrap_or(size)
+        } else {
+            size
+        };
+        let baseline = standalone_est.min(new_raw.max(1));
+        let threshold = (baseline as f64 * config.delta_accept_ratio) as u64;
+
+        let mut best_delta: Option<(String, u8, Vec<u8>, bool)> = None;
+
+        for (base_hash, is_renamed) in candidates {
+            let base_rec = match index.by_file_hash.get(&base_hash) {
+                Some(r) => r.clone(),
+                None => continue,
+            };
+            if base_rec.size == 0 || base_rec.size > config.max_delta_file_size {
+                continue;
+            }
+            // For renamed candidates, require plausible size proximity (0.25x .. 4.0x).
+            if is_renamed && (base_rec.size * 4 < size || size * 4 < base_rec.size) {
+                continue;
+            }
+            let base_depth = recipe_depth(&base_rec.recipe);
+            if base_depth >= config.max_delta_depth {
+                continue;
+            }
+
+            if let Ok(base_bytes) = reconstruct_file_bytes(store, index, &base_rec) {
+                if let Ok(delta_bytes) =
+                    encode_zstd_patch(&base_bytes, data, config.delta_zstd_level)
+                {
+                    let delta_len = delta_bytes.len() as u64;
+                    if delta_len < threshold {
+                        // Verify-before-commit failsafe: prove exact roundtrip before accepting!
+                        if let Ok(rebuilt) = decode_zstd_patch(&base_bytes, &delta_bytes) {
+                            if rebuilt.len() as u64 == size && blake3_hex(&rebuilt) == file_hash {
+                                let is_better = match &best_delta {
+                                    None => true,
+                                    Some((_, _, prev_bytes, _)) => {
+                                        delta_bytes.len() < prev_bytes.len()
+                                    }
+                                };
+                                if is_better {
+                                    best_delta = Some((
+                                        base_rec.file_hash,
+                                        base_depth + 1,
+                                        delta_bytes,
+                                        is_renamed,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((base_file_hash, chain_depth, delta_bytes, is_renamed)) = best_delta {
+            // Delta payload is already zstd-compressed, so store raw inside the CAS frame.
+            let stored_delta = store.put_object(&delta_bytes, None)?;
+            stats.delta_files += 1;
+            if is_renamed {
+                stats.delta_renamed_matches += 1;
+            }
+            stats.delta_raw_bytes += size;
+            if !stored_delta.already_existed {
+                stats.delta_stored_bytes += stored_delta.stored_size;
+            }
+            let record = FileRecipeRecord {
+                file_hash: file_hash.clone(),
+                size,
+                recipe: FileRecipe::Delta {
+                    algo: DeltaAlgo::ZstdPatch,
+                    base_file_hash,
+                    delta_object: stored_delta.hash,
+                    delta_stored_size: stored_delta.stored_size,
+                    chain_depth,
+                },
+                sketch,
+            };
+            store.put_recipe(&record)?;
+            register_in_index(index, rel_path, record);
+            return Ok(TreeFileEntry {
+                path: rel_path.to_string(),
+                size,
+                permissions,
+                file_hash,
+            });
+        }
+    }
+
+    // Commit FastCDC chunks into CAS using the stratified probe's recommended zstd level.
+    let mut chunk_refs = Vec::with_capacity(chunk_slices.len());
+    for (offset, length, chash) in chunk_slices {
+        let slice = &data[offset..offset + length];
+        let stored = store.put_object_with_hash(&chash, slice, probe.zstd_level)?;
+        if !stored.already_existed {
+            stats.chunked_new_stored_bytes += stored.stored_size;
+        }
+        chunk_refs.push(ChunkRef {
+            object: stored.hash,
+            raw_size: length as u32,
+            stored_size: stored.stored_size as u32,
+            compressed: stored.compressed,
+        });
+    }
+
+    stats.chunked_files += 1;
+    stats.chunked_reused_raw_bytes += reused_raw;
+
+    let record = FileRecipeRecord {
+        file_hash: file_hash.clone(),
+        size,
+        recipe: FileRecipe::Chunked { chunks: chunk_refs },
+        sketch,
+    };
+    store.put_recipe(&record)?;
+    register_in_index(index, rel_path, record);
+    Ok(TreeFileEntry {
+        path: rel_path.to_string(),
+        size,
+        permissions,
+        file_hash,
+    })
+}
+
+fn register_in_index(index: &mut CasFileIndex, rel_path: &str, record: FileRecipeRecord) {
+    if let Some(sk) = &record.sketch {
+        index.sketch_index.insert(&record.file_hash, sk);
+    }
+    index
+        .by_path
+        .insert(rel_path.to_string(), record.file_hash.clone());
+    index.by_file_hash.insert(record.file_hash.clone(), record);
+}
+
+/// Streaming FastCDC ingest for very large files (> `max_delta_file_size`) so RAM stays bounded.
+#[allow(clippy::too_many_arguments)]
+fn ingest_large_stream<R: Read>(
+    store: &LocalCasStore,
+    index: &mut CasFileIndex,
+    rel_path: &str,
+    expected_size: u64,
+    permissions: u32,
+    reader: R,
+    config: &IngestConfig,
+    stats: &mut IngestStats,
+) -> Result<TreeFileEntry> {
+    let mut file_hasher = blake3::Hasher::new();
+    let mut actual_size: u64 = 0;
+    let mut chunk_refs = Vec::new();
+    let mut reused_raw: u64 = 0;
+
+    let stream = StreamCDC::new(
+        reader,
+        config.cdc_min_size,
+        config.cdc_avg_size,
+        config.cdc_max_size,
+    );
+
+    for chunk_res in stream {
+        let chunk = chunk_res?;
+        file_hasher.update(&chunk.data);
+        actual_size += chunk.length as u64;
+
+        let chash = blake3_hex(&chunk.data);
+        let stored = store.put_object_with_hash(&chash, &chunk.data, Some(3))?;
+        if stored.already_existed {
+            reused_raw += chunk.length as u64;
+        } else {
+            stats.chunked_new_stored_bytes += stored.stored_size;
+        }
+        chunk_refs.push(ChunkRef {
+            object: stored.hash,
+            raw_size: chunk.length as u32,
+            stored_size: stored.stored_size as u32,
+            compressed: stored.compressed,
+        });
+    }
+
+    if actual_size != expected_size {
+        bail!("streamed size mismatch for {rel_path}: expected {expected_size}, got {actual_size}");
+    }
+
+    let file_hash = file_hasher.finalize().to_hex().to_string();
+    stats.chunked_files += 1;
+    stats.chunked_reused_raw_bytes += reused_raw;
+
+    let record = FileRecipeRecord {
+        file_hash: file_hash.clone(),
+        size: actual_size,
+        recipe: FileRecipe::Chunked { chunks: chunk_refs },
+        sketch: None,
+    };
+    store.put_recipe(&record)?;
+    register_in_index(index, rel_path, record);
+    Ok(TreeFileEntry {
+        path: rel_path.to_string(),
+        size: actual_size,
+        permissions,
+        file_hash,
+    })
+}

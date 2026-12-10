@@ -2,6 +2,12 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+pub mod cas;
+pub use cas::{
+    CasRefs, ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, MANIFEST_V3_VERSION, SnapshotMeta,
+    TreeFileEntry, TreeManifest,
+};
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct FileEntry {
     pub filename: String,
