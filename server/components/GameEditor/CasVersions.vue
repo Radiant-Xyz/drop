@@ -191,33 +191,55 @@
 
     <!-- Pending / Interrupted Staged Uploads Banner -->
     <div
-      v-if="casState && casState.stagedUploads.length > 0"
+      v-if="visibleStagedUploads.length > 0"
       class="rounded-lg border border-amber-600/80 bg-amber-950/40 p-4 space-y-3"
     >
       <div>
         <h3 class="text-sm font-semibold text-amber-200">
-          Pending Staged Archives ({{ casState.stagedUploads.length }})
+          Pending &amp; Incomplete Archives ({{ visibleStagedUploads.length }})
         </h3>
         <p class="text-xs text-amber-200/80 mt-0.5">
-          These uploaded archives have not finished ingesting yet and are kept
-          safe until you resume or explicitly discard them.
+          These staged archives have not finished uploading or ingesting yet and
+          are kept until you resume or explicitly discard them.
         </p>
       </div>
       <div class="space-y-2">
         <div
-          v-for="u in casState.stagedUploads"
+          v-for="u in visibleStagedUploads"
           :key="u.uploadId"
           class="flex flex-wrap items-center justify-between gap-3 rounded bg-zinc-950/80 border border-amber-800/50 px-3 py-2 text-sm"
         >
-          <div>
+          <div class="flex flex-wrap items-center gap-2">
             <span class="font-semibold text-zinc-100">{{ u.filename }}</span>
-            <span class="ml-2 text-xs text-zinc-400">
-              {{ formatBytes(u.sizeBytes) }} &middot; uploaded
+            <span
+              v-if="u.status === 'uploading'"
+              class="inline-flex items-center rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-medium text-red-300 ring-1 ring-inset ring-red-500/30"
+            >
+              Incomplete upload
+            </span>
+            <span
+              v-else
+              class="inline-flex items-center rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300 ring-1 ring-inset ring-amber-500/30"
+            >
+              Ready to ingest
+            </span>
+            <span class="text-xs text-zinc-400">
+              {{ formatBytes(u.sizeBytes) }} &middot;
               {{ new Date(u.createdAt).toLocaleString() }}
             </span>
           </div>
           <div class="flex gap-2">
             <button
+              v-if="u.status === 'uploading'"
+              type="button"
+              class="rounded bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+              :disabled="busy || Boolean(activeGameUpload)"
+              @click="triggerResumeUpload(u)"
+            >
+              Resume Upload
+            </button>
+            <button
+              v-else
               type="button"
               class="rounded bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
               :disabled="busy"
@@ -236,6 +258,13 @@
           </div>
         </div>
       </div>
+      <input
+        ref="resumeFileInputRef"
+        type="file"
+        accept=".zip"
+        class="hidden"
+        @change="onResumeFileSelected"
+      />
     </div>
 
     <!-- Loading Indicator (initial fetch) -->
@@ -353,15 +382,18 @@
           class="block w-full text-sm text-zinc-300 file:mr-4 file:rounded-md file:border-0 file:bg-zinc-800 file:px-3 file:py-2 file:text-sm file:font-semibold file:text-zinc-100 hover:file:bg-zinc-700"
           @change="onFileSelected"
         />
-        <div v-if="uploadProgress !== null" class="space-y-1">
+        <div v-if="activeGameUpload" class="space-y-1">
           <div class="flex justify-between text-xs text-zinc-400">
-            <span>Uploading archive to staging&hellip;</span>
-            <span>{{ uploadProgress.toFixed(1) }}%</span>
+            <span>
+              Uploading {{ activeGameUpload.filename }} to staging (you can
+              safely navigate within the admin panel)&hellip;
+            </span>
+            <span>{{ activeGameUpload.progress.toFixed(1) }}%</span>
           </div>
           <div class="w-full h-2 rounded bg-zinc-800 overflow-hidden">
             <div
               class="h-full bg-blue-500 transition-all"
-              :style="{ width: `${uploadProgress}%` }"
+              :style="{ width: `${activeGameUpload.progress}%` }"
             />
           </div>
         </div>
@@ -829,10 +861,91 @@ watch(
   },
 );
 
+const { jobs: casUploadJobs, startArchiveUpload } = useCasUploads();
+const activeGameUpload = computed(() =>
+  casUploadJobs.value.find(
+    (j) => j.gameId === game.value.id && j.status === "uploading",
+  ),
+);
+
+const visibleStagedUploads = computed(() => {
+  const uploads = casState.value?.stagedUploads ?? [];
+  const activeIds = new Set(
+    casUploadJobs.value
+      .filter((j) => j.status === "uploading" && j.serverUploadId)
+      .map((j) => j.serverUploadId),
+  );
+  return uploads.filter((u) => !activeIds.has(u.uploadId));
+});
+
+const resumeFileInputRef = ref<HTMLInputElement | null>(null);
+const pendingResumeTarget = ref<{
+  uploadId: string;
+  filename: string;
+  sizeBytes: number;
+} | null>(null);
+
+function triggerResumeUpload(u: {
+  uploadId: string;
+  filename: string;
+  sizeBytes: number;
+}) {
+  pendingResumeTarget.value = u;
+  if (resumeFileInputRef.value) {
+    resumeFileInputRef.value.value = "";
+    resumeFileInputRef.value.click();
+  }
+}
+
+function onResumeFileSelected(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  const target = pendingResumeTarget.value;
+  pendingResumeTarget.value = null;
+  if (!file || !target) return;
+
+  if (file.size < target.sizeBytes) {
+    errorMessage.value = `Selected file (${formatBytes(file.size)}) is smaller than the partial upload on disk (${formatBytes(target.sizeBytes)}). Please select the original '${target.filename}'.`;
+    return;
+  }
+  if (file.name !== target.filename) {
+    const proceed = window.confirm(
+      `Selected file is named "${file.name}", while the partial upload is "${target.filename}". Continue resuming anyway? (The server will still verify the file matches.)`,
+    );
+    if (!proceed) return;
+  }
+
+  errorMessage.value = null;
+  const resumeJob = startArchiveUpload({
+    gameId: game.value.id,
+    gameName: game.value.mName,
+    file,
+    resumeUploadId: target.uploadId,
+    resumeOffset: target.sizeBytes,
+    getTrack: () => ingestTrack.value,
+    getTags: () =>
+      ingestTags.value
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    onIngestStarted: (taskId) => {
+      attachTask(taskId, "CAS ingest task");
+      void refreshState();
+    },
+  });
+  watch(
+    () => resumeJob.status,
+    (st) => {
+      if (st === "error" && resumeJob.error) {
+        errorMessage.value = resumeJob.error;
+      }
+    },
+  );
+}
+
 const ingestMode = ref<"path" | "upload">("upload");
 const sourcePath = ref("");
 const selectedFile = ref<File | null>(null);
-const uploadProgress = ref<number | null>(null);
 const ingestTrack = ref("");
 const ingestTags = ref("");
 
@@ -1001,125 +1114,29 @@ function onFileSelected(ev: Event) {
   selectedFile.value = input.files?.[0] ?? null;
 }
 
-const UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024; // 64 MiB per request (stays well under HTTP timeouts & proxy limits)
-
-let activeUploadXhr: XMLHttpRequest | null = null;
-let uploadAborted = false;
-
-function handleBeforeUnload(e: BeforeUnloadEvent) {
-  if (uploadProgress.value !== null) {
-    e.preventDefault();
-    e.returnValue = "";
-  }
-}
-
-onBeforeRouteLeave(() => {
-  if (uploadProgress.value === null) return true;
-  const leave = window.confirm(
-    "An archive upload is currently in progress. Leaving this page will cancel the upload. Continue?",
-  );
-  if (leave) {
-    uploadAborted = true;
-    activeUploadXhr?.abort();
-  }
-  return leave;
-});
-
-function uploadChunkWithProgress(
-  chunk: Blob,
-  filename: string,
-  totalSize: number,
-  offset: number,
-  isFinal: boolean,
-  uploadId?: string,
-): Promise<{ uploadId: string }> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    activeUploadXhr = xhr;
-    xhr.open(
-      "POST",
-      `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/upload`,
-    );
-    xhr.setRequestHeader("x-file-name", encodeURIComponent(filename));
-    xhr.setRequestHeader("x-chunk-offset", String(offset));
-    xhr.setRequestHeader("x-total-size", String(totalSize));
-    xhr.setRequestHeader("x-is-final", isFinal ? "1" : "0");
-    if (uploadId) {
-      xhr.setRequestHeader("x-upload-id", uploadId);
-    }
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && totalSize > 0) {
-        uploadProgress.value = Math.min(
-          100,
-          ((offset + e.loaded) / totalSize) * 100,
-        );
-      }
-    };
-    xhr.onload = () => {
-      activeUploadXhr = null;
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(JSON.parse(xhr.responseText));
-      } else {
-        reject(new Error(`Upload failed (${xhr.status}): ${xhr.responseText}`));
-      }
-    };
-    xhr.onerror = () => {
-      activeUploadXhr = null;
-      reject(new Error("Network error during upload"));
-    };
-    xhr.onabort = () => {
-      activeUploadXhr = null;
-      reject(new Error("Upload cancelled"));
-    };
-    xhr.send(chunk);
-  });
-}
-
-async function uploadArchiveWithProgress(
-  file: File,
-): Promise<{ uploadId: string }> {
-  uploadAborted = false;
-  const totalSize = file.size;
-  let offset = 0;
-  let uploadId: string | undefined;
-
-  while (offset < totalSize || totalSize === 0) {
-    if (uploadAborted) {
-      throw new Error("Upload cancelled");
-    }
-    const end = Math.min(totalSize, offset + UPLOAD_CHUNK_BYTES);
-    const isFinal = end >= totalSize;
-    const chunk = file.slice(offset, end);
-    const res = await uploadChunkWithProgress(
-      chunk,
-      file.name,
-      totalSize,
-      offset,
-      isFinal,
-      uploadId,
-    );
-    uploadId = res.uploadId;
-    offset = end;
-    uploadProgress.value = totalSize > 0 ? (offset / totalSize) * 100 : 100;
-    if (isFinal) break;
-  }
-
-  return { uploadId: uploadId! };
-}
-
 async function startIngest() {
-  busy.value = true;
   errorMessage.value = null;
-  try {
-    let uploadId: string | undefined;
-    if (ingestMode.value === "upload") {
-      if (!selectedFile.value) return;
-      uploadProgress.value = 0;
-      const res = await uploadArchiveWithProgress(selectedFile.value);
-      uploadId = res.uploadId;
-      uploadProgress.value = null;
-    }
+  if (ingestMode.value === "upload") {
+    if (!selectedFile.value) return;
+    startArchiveUpload({
+      gameId: game.value.id,
+      gameName: game.value.mName,
+      file: selectedFile.value,
+      getTrack: () => ingestTrack.value,
+      getTags: () =>
+        ingestTags.value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      onIngestStarted: (taskId) => {
+        attachTask(taskId, "CAS ingest task");
+      },
+    });
+    return;
+  }
 
+  busy.value = true;
+  try {
     const tags = ingestTags.value
       .split(",")
       .map((s) => s.trim())
@@ -1130,9 +1147,7 @@ async function startIngest() {
       {
         method: "POST",
         body: {
-          sourcePath:
-            ingestMode.value === "path" ? sourcePath.value.trim() : undefined,
-          uploadId,
+          sourcePath: sourcePath.value.trim(),
           track: ingestTrack.value.trim() || undefined,
           tags,
         },
@@ -1141,7 +1156,6 @@ async function startIngest() {
     attachTask(taskId, "CAS ingest task");
   } catch (err: unknown) {
     errorMessage.value = String(err);
-    uploadProgress.value = null;
   } finally {
     busy.value = false;
   }
@@ -1374,7 +1388,6 @@ async function discardStagedUpload(uploadId: string, filename: string) {
 }
 
 onMounted(() => {
-  window.addEventListener("beforeunload", handleBeforeUnload);
   void refreshState();
   try {
     const raw = sessionStorage.getItem(taskStorageKey());
@@ -1386,14 +1399,6 @@ onMounted(() => {
     }
   } catch {
     // ignore invalid sessionStorage entry
-  }
-});
-
-onUnmounted(() => {
-  window.removeEventListener("beforeunload", handleBeforeUnload);
-  if (uploadProgress.value !== null) {
-    uploadAborted = true;
-    activeUploadXhr?.abort();
   }
 });
 </script>

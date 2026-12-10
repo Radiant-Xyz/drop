@@ -180,6 +180,7 @@
         <NuxtPage />
       </div>
     </main>
+    <CasUploadTray />
   </div>
 </template>
 

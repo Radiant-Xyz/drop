@@ -5,7 +5,10 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import sanitizeFilename from "sanitize-filename";
 import aclManager from "~/server/internal/acls";
-import { recordStagedUpload } from "~/server/internal/cas/db";
+import {
+  deleteStagedUploadRow,
+  recordStagedUpload,
+} from "~/server/internal/cas/db";
 import {
   getAvailableDiskBytes,
   getStagingRootDir,
@@ -13,7 +16,26 @@ import {
 } from "~/server/internal/cas/store";
 
 const MIN_STAGING_HEADROOM_BYTES = 512 * 1024 * 1024; // 512 MiB
+const RESUME_SAMPLE_BYTES = 1024 * 1024; // 1 MiB head/tail integrity sample
 const UUID_RE = /^[0-9a-f-]{36}$/i;
+
+async function sha256Slice(
+  filePath: string,
+  start: number,
+  length: number,
+): Promise<string> {
+  const fh = await fsp.open(filePath, "r");
+  try {
+    const buf = Buffer.alloc(length);
+    const { bytesRead } = await fh.read(buf, 0, length, start);
+    return crypto
+      .createHash("sha256")
+      .update(buf.subarray(0, bytesRead))
+      .digest("hex");
+  } finally {
+    await fh.close();
+  }
+}
 
 /**
  * Stream a game archive (either in a single request or in resumable chunks via
@@ -77,6 +99,36 @@ export default defineEventHandler(async (h3) => {
           message: `Chunk offset mismatch: expected ${existing?.size ?? 0}, got ${chunkOffset}`,
         });
       }
+
+      const expectedHead = getHeader(h3, "x-resume-head-sha256")?.trim().toLowerCase();
+      const expectedTail = getHeader(h3, "x-resume-tail-sha256")?.trim().toLowerCase();
+      if (expectedHead || expectedTail) {
+        const sampleLen = Math.min(RESUME_SAMPLE_BYTES, existing.size);
+        if (expectedHead) {
+          const actualHead = await sha256Slice(stagedPath, 0, sampleLen);
+          if (actualHead !== expectedHead) {
+            throw createError({
+              statusCode: 409,
+              message:
+                "Selected file does not match the partial upload on disk (header mismatch).",
+            });
+          }
+        }
+        if (expectedTail) {
+          const actualTail = await sha256Slice(
+            stagedPath,
+            existing.size - sampleLen,
+            sampleLen,
+          );
+          if (actualTail !== expectedTail) {
+            throw createError({
+              statusCode: 409,
+              message:
+                "Selected file does not match the partial upload on disk (tail mismatch).",
+            });
+          }
+        }
+      }
     }
 
     await pipeline(
@@ -85,15 +137,14 @@ export default defineEventHandler(async (h3) => {
     );
     const stat = await fsp.stat(stagedPath);
 
-    if (isFinal) {
-      await recordStagedUpload({
-        uploadId,
-        gameId,
-        filename,
-        stagedPath,
-        sizeBytes: stat.size,
-      });
-    }
+    await recordStagedUpload({
+      uploadId,
+      gameId,
+      filename,
+      stagedPath,
+      sizeBytes: stat.size,
+      status: isFinal ? "ready" : "uploading",
+    });
 
     return {
       uploadId,
@@ -104,6 +155,7 @@ export default defineEventHandler(async (h3) => {
   } catch (err) {
     if (chunkOffset === 0) {
       await fsp.rm(uploadDir, { recursive: true, force: true }).catch(() => {});
+      await deleteStagedUploadRow(uploadId).catch(() => {});
     }
     throw err;
   }
