@@ -8,7 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use database::{
-    DownloadType, DownloadableMetadata, borrow_db_checked, db::DATA_ROOT_DIR, platform::Platform,
+    DownloadType, DownloadableMetadata, GameDownloadStatus, borrow_db_checked,
+    borrow_db_mut_checked,
+    db::DATA_ROOT_DIR,
+    models::data::{ApplicationTransientStatus, InstalledGameType},
+    platform::Platform,
 };
 use droplet_types::{CAS_TREE_FORMAT, DeltaAlgo, FileRecipe, FileRecipeRecord, TreeManifest};
 use remote::{
@@ -272,6 +276,91 @@ fn emit_cas_queue(app: &AppHandle, speed: f64, eta_secs: f64) {
     }
 }
 
+#[derive(Clone, Serialize)]
+struct GameStatusEventPayload {
+    status: (
+        Option<GameDownloadStatus>,
+        Option<ApplicationTransientStatus>,
+    ),
+}
+
+fn sync_cas_game_status(app: &AppHandle, game_id: &str, status: GameDownloadStatus) {
+    {
+        let mut db = borrow_db_mut_checked();
+        db.applications
+            .game_statuses
+            .insert(game_id.to_string(), status.clone());
+    }
+    let _ = app.emit(
+        &format!("update_game/{game_id}"),
+        GameStatusEventPayload {
+            status: (Some(status), None),
+        },
+    );
+}
+
+fn emit_cas_transient_status(
+    app: &AppHandle,
+    game_id: &str,
+    transient: ApplicationTransientStatus,
+) {
+    let _ = app.emit(
+        &format!("update_game/{game_id}"),
+        GameStatusEventPayload {
+            status: (None, Some(transient)),
+        },
+    );
+}
+
+fn restore_persisted_cas_status(app: &AppHandle, game_id: &str) {
+    let installs = load_cas_installs();
+    let status = match installs.get(game_id) {
+        Some(rec) if Path::new(&rec.install_dir).exists() => GameDownloadStatus::Installed {
+            install_type: InstalledGameType::Installed,
+            version_id: rec.tree_hash.clone(),
+            install_dir: rec.install_dir.clone(),
+            update_available: false,
+        },
+        _ => GameDownloadStatus::Remote {},
+    };
+    sync_cas_game_status(app, game_id, status);
+}
+
+/// Sync all CAS-installed games from `cas_installs.json` into Drop's main
+/// `applications.game_statuses` map on startup so the sidebar game list,
+/// offline mode, and collections recognize them as Installed.
+pub fn sync_all_cas_statuses_on_startup() {
+    let mut installs = load_cas_installs();
+    let mut dirty = false;
+    let mut db = borrow_db_mut_checked();
+
+    installs.retain(|game_id, rec| {
+        if Path::new(&rec.install_dir).exists() {
+            db.applications.game_statuses.insert(
+                game_id.clone(),
+                GameDownloadStatus::Installed {
+                    install_type: InstalledGameType::Installed,
+                    version_id: rec.tree_hash.clone(),
+                    install_dir: rec.install_dir.clone(),
+                    update_available: false,
+                },
+            );
+            true
+        } else {
+            db.applications
+                .game_statuses
+                .insert(game_id.clone(), GameDownloadStatus::Remote {});
+            dirty = true;
+            false
+        }
+    });
+    drop(db);
+
+    if dirty {
+        let _ = save_cas_installs(&installs);
+    }
+}
+
 fn emit_cas_game_state(app: &AppHandle, game_id: &str) {
     let state = build_cas_game_state(game_id);
     let _ = app.emit(&format!("cas/state/{game_id}"), state);
@@ -443,6 +532,23 @@ fn spawn_cas_download(
     emit_cas_queue(&app_handle, 0.0, 0.0);
     emit_cas_game_state(&app_handle, &game_id);
 
+    let was_installed = load_cas_installs()
+        .get(&game_id)
+        .is_some_and(|r| Path::new(&r.install_dir).exists());
+    emit_cas_transient_status(
+        &app_handle,
+        &game_id,
+        if was_installed {
+            ApplicationTransientStatus::Updating {
+                version_id: tree_hash.clone(),
+            }
+        } else {
+            ApplicationTransientStatus::Downloading {
+                version_id: tree_hash.clone(),
+            }
+        },
+    );
+
     tokio::spawn(async move {
         let res = cas_patch_game_inner(
             &app_handle,
@@ -471,7 +577,7 @@ fn spawn_cas_download(
                 installs.insert(
                     game_id.clone(),
                     CasInstalledRecord {
-                        install_dir: dest_str,
+                        install_dir: dest_str.clone(),
                         tree_hash: tree_hash.clone(),
                         ref_kind,
                         ref_name,
@@ -479,6 +585,16 @@ fn spawn_cas_download(
                     },
                 );
                 let _ = save_cas_installs(&installs);
+                sync_cas_game_status(
+                    &app_handle,
+                    &game_id,
+                    GameDownloadStatus::Installed {
+                        install_type: InstalledGameType::Installed,
+                        version_id: tree_hash.clone(),
+                        install_dir: dest_str,
+                        update_available: false,
+                    },
+                );
             }
             Err(err) => {
                 if cancel.load(Ordering::Relaxed) {
@@ -491,6 +607,7 @@ fn spawn_cas_download(
                     let mut errs = CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
                     errs.insert(game_id.clone(), format!("{err:#}"));
                 }
+                restore_persisted_cas_status(&app_handle, &game_id);
             }
         }
 
@@ -511,6 +628,7 @@ pub async fn uninstall_cas_game(app_handle: AppHandle, game_id: String) -> Resul
         }
         save_cas_installs(&installs).map_err(|e| e.to_string())?;
     }
+    sync_cas_game_status(&app_handle, &game_id, GameDownloadStatus::Remote {});
     emit_cas_game_state(&app_handle, &game_id);
     Ok(())
 }

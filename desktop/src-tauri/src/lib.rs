@@ -173,6 +173,8 @@ async fn setup(handle: AppHandle) -> AppState {
 
     drop(db_handle);
 
+    crate::cas::sync_all_cas_statuses_on_startup();
+
     debug!("finished setup!");
 
     // Sync autostart state

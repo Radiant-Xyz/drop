@@ -89,7 +89,9 @@
             @queue="() => queue()"
             @uninstall="() => uninstall()"
             @kill="() => kill()"
-            @options="() => (configureModalOpen = true)"
+            @options="
+              () => (isCasGame ? installFlow() : (configureModalOpen = true))
+            "
             @resume="() => resumeDownload()"
             :status="effectiveStatus"
           />
@@ -719,6 +721,8 @@
   -->
   <GameOptionsModal
     v-if="
+      !isCasGame &&
+      version &&
       status.type === 'Installed' &&
       (status.install_type.type == InstalledType.Installed ||
         status.install_type.type == InstalledType.SetupRequired)
