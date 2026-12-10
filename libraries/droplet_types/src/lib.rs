@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod cas;
 pub use cas::{
-    CasRefs, ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, MANIFEST_V3_VERSION, SnapshotMeta,
+    CAS_TREE_FORMAT, CasRefs, ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, SnapshotMeta,
     TreeFileEntry, TreeManifest,
 };
 

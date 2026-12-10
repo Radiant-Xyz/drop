@@ -4,7 +4,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use droplet_types::{CasRefs, FileRecipe, FileRecipeRecord, SnapshotMeta, TreeManifest};
+use droplet_types::{
+    CAS_TREE_FORMAT, CasRefs, FileRecipe, FileRecipeRecord, SnapshotMeta, TreeManifest,
+};
 use tempfile::NamedTempFile;
 
 use crate::cas::similarity::SketchIndex;
@@ -309,6 +311,12 @@ impl LocalCasStore {
         }
         let tree: TreeManifest = serde_json::from_slice(&json)
             .with_context(|| format!("failed to deserialize tree {tree_hash}"))?;
+        if tree.format != CAS_TREE_FORMAT {
+            bail!(
+                "unsupported CAS tree format '{}' in {tree_hash} (expected '{CAS_TREE_FORMAT}')",
+                tree.format
+            );
+        }
         Ok(tree)
     }
 

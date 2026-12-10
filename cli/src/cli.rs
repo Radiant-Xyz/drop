@@ -33,7 +33,7 @@ pub enum Commands {
         /// Alias of a given connection
         name: Option<String>,
     },
-    /// Content-addressed storage (CAS v3) ingest, cross-patching, and maintenance
+    /// Content-addressed storage (CAS) ingest, cross-patching, and maintenance
     Cas {
         #[command(subcommand)]
         command: CasCommands,

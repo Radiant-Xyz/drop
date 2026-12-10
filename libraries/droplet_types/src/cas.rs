@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const MANIFEST_V3_VERSION: u32 = 3;
+pub const CAS_TREE_FORMAT: &str = "drop-cas/1";
 
 /// Supported binary delta algorithms for [`FileRecipe::Delta`].
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,14 +86,15 @@ pub struct TreeFileEntry {
     pub file_hash: String,
 }
 
-/// Immutable, deterministic logical snapshot tree (v3) describing a complete game directory.
+/// Immutable, deterministic logical snapshot tree describing a complete game directory.
 ///
 /// Its BLAKE3 hash (`tree_hash`) is a universal, permanent snapshot ID: two independent
 /// Drop servers ingesting the same game files (from any archive or directory) always
 /// produce the exact same `tree_hash`, regardless of timestamp or compression recipe.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TreeManifest {
-    pub version: u32,
+    /// Namespaced format identifier (e.g. `"drop-cas/1"`), decoupled from upstream Drop's manifest versions.
+    pub format: String,
     pub total_size: u64,
     pub files: Vec<TreeFileEntry>,
 }

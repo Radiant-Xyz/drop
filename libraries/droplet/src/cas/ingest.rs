@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use droplet_types::{
-    ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, MANIFEST_V3_VERSION, TreeFileEntry,
+    CAS_TREE_FORMAT, ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, TreeFileEntry,
     TreeManifest,
 };
 use fastcdc::v2020::{FastCDC, StreamCDC};
@@ -237,7 +237,7 @@ where
     let total_size = files.iter().map(|f| f.size).sum();
 
     let tree = TreeManifest {
-        version: MANIFEST_V3_VERSION,
+        format: CAS_TREE_FORMAT.to_string(),
         total_size,
         files,
     };
