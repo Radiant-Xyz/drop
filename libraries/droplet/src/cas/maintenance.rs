@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use droplet_types::{CasRefs, FileRecipe, FileRecipeRecord, SnapshotMeta};
@@ -56,12 +58,28 @@ pub struct CasStats {
 /// When `deep` is `true`, every `Delta` file is additionally reconstructed end-to-end
 /// and verified against its ground-truth `file_hash` and `size`.
 pub fn fsck(store: &LocalCasStore, deep: bool) -> Result<FsckReport> {
+    fsck_with_progress(store, deep, |_, _, _| {})
+}
+
+/// Same as [`fsck`], with parallel object verification and a live progress callback
+/// `on_progress(phase_label, completed, total)` suitable for CLI bars or WebSocket UIs.
+pub fn fsck_with_progress<F>(
+    store: &LocalCasStore,
+    deep: bool,
+    on_progress: F,
+) -> Result<FsckReport>
+where
+    F: FnMut(&str, usize, usize) + Send,
+{
+    let progress_cb = Mutex::new(on_progress);
     let mut report = FsckReport::default();
     let mut required_file_hashes: HashSet<String> = HashSet::new();
     let mut required_objects: HashSet<String> = HashSet::new();
     let mut recipes_by_hash: HashMap<String, FileRecipeRecord> = HashMap::new();
 
-    for thash in store.list_tree_hashes()? {
+    let tree_hashes = store.list_tree_hashes()?;
+    let tree_total = tree_hashes.len();
+    for (idx, thash) in tree_hashes.into_iter().enumerate() {
         report.trees_checked += 1;
         match store.get_tree(&thash) {
             Ok(tree) => {
@@ -73,10 +91,15 @@ pub fn fsck(store: &LocalCasStore, deep: bool) -> Result<FsckReport> {
                 report.errors.push(format!("tree {thash}: {err}"));
             }
         }
+        if let Ok(mut cb) = progress_cb.lock() {
+            cb("trees", idx + 1, tree_total);
+        }
     }
 
     // Load and verify all recipes on disk.
-    for (rhash, _, _) in store.list_recipe_hashes()? {
+    let recipe_entries = store.list_recipe_hashes()?;
+    let recipe_total = recipe_entries.len();
+    for (idx, (rhash, _, _)) in recipe_entries.into_iter().enumerate() {
         report.recipes_checked += 1;
         match store.get_recipe(&rhash) {
             Ok(rec) => {
@@ -97,6 +120,11 @@ pub fn fsck(store: &LocalCasStore, deep: bool) -> Result<FsckReport> {
             }
             Err(err) => {
                 report.errors.push(format!("recipe {rhash}: {err}"));
+            }
+        }
+        if (idx + 1) % 256 == 0 || idx + 1 == recipe_total {
+            if let Ok(mut cb) = progress_cb.lock() {
+                cb("recipes", idx + 1, recipe_total);
             }
         }
     }
@@ -146,26 +174,64 @@ pub fn fsck(store: &LocalCasStore, deep: bool) -> Result<FsckReport> {
         }
     }
 
-    // Check every required object exists and passes BLAKE3 verification.
-    let mut verified_objects: HashSet<String> = HashSet::new();
-    for obj_hash in &required_objects {
-        report.objects_checked += 1;
-        verified_objects.insert(obj_hash.clone());
-        if let Err(err) = store.get_object(obj_hash) {
-            report.errors.push(format!("object {obj_hash}: {err}"));
+    // Collect all objects to verify (both required by recipes and any unreferenced objects on disk).
+    let mut all_objects: Vec<(String, bool)> = required_objects
+        .iter()
+        .map(|h| (h.clone(), true))
+        .collect();
+    for (obj_hash, _, _) in store.list_object_hashes()? {
+        if !required_objects.contains(&obj_hash) {
+            all_objects.push((obj_hash, false));
         }
     }
+    let obj_total = all_objects.len();
+    report.objects_checked = obj_total;
 
-    // Also verify any unreferenced objects currently sitting in objects/.
-    for (obj_hash, _, _) in store.list_object_hashes()? {
-        if verified_objects.insert(obj_hash.clone()) {
-            report.objects_checked += 1;
-            if let Err(err) = store.get_object(&obj_hash) {
-                report
-                    .errors
-                    .push(format!("unreferenced object {obj_hash}: {err}"));
+    // Parallel BLAKE3 verification of all objects across CPU cores.
+    if obj_total > 0 {
+        let next_idx = AtomicUsize::new(0);
+        let done_count = AtomicUsize::new(0);
+        let err_mu: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16)
+            .min(obj_total);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let mut local_errs = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= obj_total {
+                            break;
+                        }
+                        let (ref obj_hash, is_required) = all_objects[idx];
+                        if let Err(err) = store.get_object(obj_hash) {
+                            let prefix = if is_required {
+                                "object"
+                            } else {
+                                "unreferenced object"
+                            };
+                            local_errs.push(format!("{prefix} {obj_hash}: {err}"));
+                        }
+                        let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        if done % 1024 == 0 || done == obj_total {
+                            if let Ok(mut cb) = progress_cb.lock() {
+                                cb("objects", done, obj_total);
+                            }
+                        }
+                    }
+                    if !local_errs.is_empty() {
+                        if let Ok(mut g) = err_mu.lock() {
+                            g.extend(local_errs);
+                        }
+                    }
+                });
             }
-        }
+        });
+        report.errors.extend(err_mu.into_inner().unwrap());
     }
 
     // Deep scrub: reconstruct every Delta file end-to-end and verify its final BLAKE3.
@@ -174,15 +240,22 @@ pub fn fsck(store: &LocalCasStore, deep: bool) -> Result<FsckReport> {
             by_file_hash: recipes_by_hash,
             ..Default::default()
         };
-        for rec in index.by_file_hash.values() {
-            if let FileRecipe::Delta { .. } = &rec.recipe {
-                report.deltas_reconstructed += 1;
-                if let Err(err) = reconstruct_file_bytes(store, &index, rec) {
-                    report.errors.push(format!(
-                        "deep reconstruction failed for {}: {err}",
-                        rec.file_hash
-                    ));
-                }
+        let deltas: Vec<&FileRecipeRecord> = index
+            .by_file_hash
+            .values()
+            .filter(|r| matches!(r.recipe, FileRecipe::Delta { .. }))
+            .collect();
+        let delta_total = deltas.len();
+        for (idx, rec) in deltas.into_iter().enumerate() {
+            report.deltas_reconstructed += 1;
+            if let Err(err) = reconstruct_file_bytes(store, &index, rec) {
+                report.errors.push(format!(
+                    "deep reconstruction failed for {}: {err}",
+                    rec.file_hash
+                ));
+            }
+            if let Ok(mut cb) = progress_cb.lock() {
+                cb("deep deltas", idx + 1, delta_total);
             }
         }
     }
@@ -294,6 +367,30 @@ pub fn gc(store: &LocalCasStore) -> Result<GcReport> {
             fs::remove_file(&path)?;
             report.removed_objects += 1;
             report.reclaimed_bytes += size;
+        }
+    }
+
+    // Also sweep any leftover `.tmp*` files left behind by a crashed ingest.
+    for sub in ["objects", "recipes", "trees"] {
+        let dir = store.root().join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(dir)
+            .into_iter()
+            .filter_map(std::result::Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(".tmp") {
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(entry.path()).is_ok() {
+                        report.reclaimed_bytes += sz;
+                    }
+                }
+            }
         }
     }
 

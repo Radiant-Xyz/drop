@@ -11,7 +11,8 @@ mod tests;
 pub use delta::{apply_delta, decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes};
 pub use ingest::{IngestConfig, IngestStats, ingest_snapshot, normalize_rel_path};
 pub use maintenance::{
-    CasStats, FsckReport, GcReport, cas_stats, fsck, gc, rebuild_refs_from_trees,
+    CasStats, FsckReport, GcReport, cas_stats, fsck, fsck_with_progress, gc,
+    rebuild_refs_from_trees,
 };
 pub use patch::{PatchStats, checkout_or_patch, hash_file_streaming};
 pub use similarity::{CompressionProbe, SketchIndex, compute_sketch, probe_compression};

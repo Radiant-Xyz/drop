@@ -476,3 +476,36 @@ fn test_tree_hash_is_deterministic_across_dir_zip_and_time() {
         "independent servers ingesting identical files from dir vs zip must produce the exact same tree_hash"
     );
 }
+
+#[test]
+fn test_preflight_disk_check_and_gc_temp_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.bin"), prng_bytes(7, 100_000)).unwrap();
+
+    // Impossible headroom requirement must fail fast before writing anything!
+    let impossible_cfg = IngestConfig {
+        check_disk_space: true,
+        min_free_headroom_bytes: u64::MAX / 2,
+        ..Default::default()
+    };
+    let err = ingest_snapshot(&store, &src, &impossible_cfg, None, &[], |_, _, _| {});
+    assert!(err.is_err(), "preflight disk check must reject impossible space requirement");
+    assert!(
+        store.list_object_hashes().unwrap().is_empty(),
+        "failed preflight must not write any objects"
+    );
+
+    // Normal ingest succeeds
+    ingest_snapshot(&store, &src, &IngestConfig::default(), None, &[], |_, _, _| {}).unwrap();
+
+    // Simulate a leftover `.tmp` file from a crashed ingest and verify `gc` sweeps it!
+    let leftover = store.root().join("objects/.tmp_crashed_write");
+    fs::write(&leftover, b"half-written chunk").unwrap();
+    assert!(leftover.is_file());
+    let gc_report = gc(&store).unwrap();
+    assert!(!leftover.exists(), "gc must sweep leftover .tmp files");
+    assert!(gc_report.reclaimed_bytes >= 18);
+}

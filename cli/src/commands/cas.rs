@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use droplet_rs::cas::{
-    IngestConfig, LocalCasStore, cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot,
-    rebuild_refs_from_trees,
+    IngestConfig, LocalCasStore, cas_stats, checkout_or_patch, fsck_with_progress, gc,
+    ingest_snapshot, rebuild_refs_from_trees,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 
@@ -23,6 +23,9 @@ pub enum CasCommands {
         /// Optional tag(s) or version string(s) to attach (may be repeated)
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// Skip the pre-flight free disk space check
+        #[arg(long)]
+        skip_space_check: bool,
     },
     /// Checkout or cross-patch a directory to any snapshot, track, or tag
     #[command(alias = "checkout")]
@@ -122,13 +125,18 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
             store: store_path,
             track,
             tags,
+            skip_space_check,
         } => {
             let store = LocalCasStore::open(&store_path)?;
             let pb = make_progress_bar("Ingesting");
+            let config = IngestConfig {
+                check_disk_space: !skip_space_check,
+                ..Default::default()
+            };
             let (_tree, stats) = ingest_snapshot(
                 &store,
                 &source,
-                &IngestConfig::default(),
+                &config,
                 track.as_deref(),
                 &tags,
                 |idx, total, rel| {
@@ -283,7 +291,13 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                     refs.snapshots.len()
                 );
             }
-            let report = fsck(&store, deep)?;
+            let pb = make_progress_bar("Verifying");
+            let report = fsck_with_progress(&store, deep, |phase, done, total| {
+                pb.set_length(total as u64);
+                pb.set_position(done as u64);
+                pb.set_message(phase.to_string());
+            })?;
+            pb.finish_and_clear();
             println!(
                 "Verified {} trees, {} recipes, {} objects, {} delta chains ({} deep-reconstructed).",
                 report.trees_checked,
