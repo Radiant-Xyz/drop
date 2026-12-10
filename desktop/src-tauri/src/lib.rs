@@ -59,6 +59,7 @@ use tauri_plugin_dialog::DialogExt;
 use url::Url;
 use utils::app_emit;
 
+mod cas;
 mod client;
 mod collections;
 mod download_manager;
@@ -70,6 +71,7 @@ mod scheduler;
 mod settings;
 mod updates;
 
+use cas::*;
 use client::*;
 use download_manager::*;
 use downloads::*;
@@ -178,6 +180,10 @@ async fn setup(handle: AppHandle) -> AppState {
         warn!("failed to sync autostart state: {e}");
     }
 
+    if app_status == AppStatus::SignedIn {
+        crate::cas::resume_pending_cas_downloads(handle.clone());
+    }
+
     AppState {
         status: app_status,
         user,
@@ -262,6 +268,14 @@ pub fn run() {
             resume_downloads,
             cancel_game,
             uninstall_game,
+            // CAS
+            fetch_cas_game_info,
+            cas_patch_game,
+            get_cas_install_state,
+            get_cas_queue,
+            start_cas_download,
+            uninstall_cas_game,
+            open_cas_install_dir,
             // Processes
             launch_game,
             kill_game,

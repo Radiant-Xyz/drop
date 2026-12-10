@@ -25,12 +25,26 @@
         <p v-if="game.playtime[0]" class="mt-2 text-sm text-zinc-300">
           Playtime: {{ formatPlaytime(game.playtime[0].seconds) }}
         </p>
-        <div class="relative" v-if="status.type === 'Installed' && status.install_type.type != InstalledType.PartiallyInstalled">
+        <div
+          class="relative"
+          v-if="
+            effectiveStatus.type === 'Installed' &&
+            effectiveStatus.install_type.type != InstalledType.PartiallyInstalled
+          "
+        >
           <div
-            v-if="!version?.userConfiguration?.enableUpdates"
+            v-if="
+              isCasGame
+                ? casState?.installed?.refKind !== 'track'
+                : !version?.userConfiguration?.enableUpdates
+            "
             class="absolute mt-1 inline-flex items-center gap-x-1 text-xs text-zinc-400"
           >
-            Version pinned
+            {{
+              isCasGame && casState?.installed
+                ? `Version pinned (${casState.installed.refName})`
+                : "Version pinned"
+            }}
             <svg
               class="size-3 text-blue-600"
               viewBox="0 0 24 24"
@@ -44,16 +58,26 @@
             </svg>
           </div>
           <div
-            v-else-if="!status.update_available"
+            v-else-if="!effectiveStatus.update_available"
             class="absolute mt-1 inline-flex items-center gap-x-1 text-xs text-zinc-400"
           >
-            Up to date <CheckCircleIcon class="size-3 text-green-600" />
+            {{
+              isCasGame && casState?.installed
+                ? `Up to date (${casState.installed.refName})`
+                : "Up to date"
+            }}
+            <CheckCircleIcon class="size-3 text-green-600" />
           </div>
           <div
-            v-else-if="status.update_available"
+            v-else-if="effectiveStatus.update_available"
             class="absolute mt-1 inline-flex items-center gap-x-1 text-xs text-zinc-400"
           >
-            Update available <ArrowDownTrayIcon class="size-3 text-blue-600" />
+            {{
+              isCasGame && casState?.installed
+                ? `Update available (${casState.installed.refName})`
+                : "Update available"
+            }}
+            <ArrowDownTrayIcon class="size-3 text-blue-600" />
           </div>
         </div>
 
@@ -67,12 +91,15 @@
             @kill="() => kill()"
             @options="() => (configureModalOpen = true)"
             @resume="() => resumeDownload()"
-            :status="status"
+            :status="effectiveStatus"
           />
           <button
-            v-if="status.type === 'Installed' && status.update_available"
+            v-if="
+              effectiveStatus.type === 'Installed' &&
+              effectiveStatus.update_available
+            "
             class="transition-transform duration-300 hover:scale-105 active:scale-95 inline-flex gap-x-2 items-center rounded-md bg-blue-600 px-6 font-semibold text-white shadow-xl backdrop-blur-sm hover:bg-blue-700 uppercase font-display"
-            @click="() => installFlow()"
+            @click="() => (isCasGame ? updateCasTrack() : installFlow())"
           >
             Update <ArrowDownTrayIcon class="size-5" />
           </button>
@@ -95,6 +122,12 @@
       <div class="mt-8 w-full bg-zinc-900 px-8">
         <div class="grid grid-cols-[2fr,1fr] gap-8">
           <div class="space-y-6">
+            <div
+              v-if="isCasGame && casState?.lastError"
+              class="rounded-xl border border-red-700/70 bg-red-950/40 px-4 py-3 text-sm text-red-200"
+            >
+              Last download error: {{ casState.lastError }}
+            </div>
             <div class="bg-zinc-800/50 rounded-xl p-6 backdrop-blur-sm">
               <div
                 v-html="htmlDescription"
@@ -218,7 +251,112 @@
       </div>
 
       <div class="space-y-6">
-        <div v-if="versionOptions && versionOptions.length > 0">
+        <!-- Unified CAS Version Selector (when game uses CAS) -->
+        <div v-if="isCasGame && casVersionOptions.length > 0">
+          <Listbox as="div" v-model="selectedCasOptionIdx">
+            <ListboxLabel class="block text-sm/6 font-medium text-zinc-100"
+              >Version / Release Track</ListboxLabel
+            >
+            <div class="relative mt-2">
+              <ListboxButton
+                class="relative w-full cursor-default rounded-md bg-zinc-800 py-1.5 pl-3 pr-10 text-left text-zinc-100 shadow-sm ring-1 ring-inset ring-zinc-700 focus:outline-none focus:ring-2 focus:ring-blue-600 sm:text-sm/6"
+              >
+                <span class="block truncate">{{
+                  casVersionOptions[selectedCasOptionIdx]?.label ?? "Select version"
+                }}</span>
+                <span
+                  class="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-2"
+                >
+                  <ChevronUpDownIcon
+                    class="h-5 w-5 text-gray-400"
+                    aria-hidden="true"
+                  />
+                </span>
+              </ListboxButton>
+
+              <div
+                class="mt-3 rounded-md bg-blue-500/10 p-2 outline outline-blue-500/20"
+              >
+                <div class="flex">
+                  <div class="shrink-0">
+                    <InformationCircleIcon
+                      class="size-4 text-blue-400"
+                      aria-hidden="true"
+                    />
+                  </div>
+                  <div class="ml-2 flex-1">
+                    <p class="text-xs text-blue-300">
+                      <template
+                        v-if="
+                          casVersionOptions[selectedCasOptionIdx]?.refKind ===
+                          'track'
+                        "
+                      >
+                        Following track "{{
+                          casVersionOptions[selectedCasOptionIdx]?.refName
+                        }}" will notify you when a new build is released on this
+                        track. Only changed chunks are downloaded.
+                      </template>
+                      <template v-else>
+                        This game will be pinned to "{{
+                          casVersionOptions[selectedCasOptionIdx]?.refName
+                        }}". You can switch versions or tracks at any time with
+                        incremental patching.
+                      </template>
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <transition
+                leave-active-class="transition ease-in duration-100"
+                leave-from-class="opacity-100"
+                leave-to-class="opacity-0"
+              >
+                <ListboxOptions
+                  class="absolute z-10 mt-1 max-h-60 w-full overflow-auto rounded-md bg-zinc-900 py-1 text-base shadow-lg ring-1 ring-black ring-opacity-5 focus:outline-none sm:text-sm"
+                >
+                  <ListboxOption
+                    as="template"
+                    v-for="(opt, idx) in casVersionOptions"
+                    :key="opt.key"
+                    :value="idx"
+                    v-slot="{ active, selected }"
+                  >
+                    <li
+                      :class="[
+                        active ? 'bg-blue-600 text-white' : 'text-zinc-300',
+                        'relative cursor-default select-none py-2 pl-3 pr-9',
+                      ]"
+                    >
+                      <span
+                        :class="[
+                          selected
+                            ? 'font-semibold text-zinc-100'
+                            : 'font-normal',
+                          'block truncate',
+                        ]"
+                        >{{ opt.label }}</span
+                      >
+                      <span
+                        v-if="selected"
+                        :class="[
+                          active ? 'text-white' : 'text-blue-600',
+                          'absolute inset-y-0 right-0 flex items-center pr-4',
+                        ]"
+                      >
+                        <CheckIcon class="h-5 w-5" aria-hidden="true" />
+                      </span>
+                    </li>
+                  </ListboxOption>
+                </ListboxOptions>
+              </transition>
+            </div>
+          </Listbox>
+        </div>
+
+        <!-- Legacy v2 Version Selector -->
+        <div v-else-if="!isCasGame && versionOptions && versionOptions.length > 0">
           <Listbox as="div" v-model="installVersionIndex">
             <ListboxLabel class="block text-sm/6 font-medium text-zinc-100"
               >Version</ListboxLabel
@@ -363,7 +501,10 @@
           </Listbox>
         </div>
         <div
-          v-else-if="versionOptions === null || versionOptions?.length == 0"
+          v-else-if="
+            !isCasGame &&
+            (versionOptions === null || versionOptions?.length == 0)
+          "
           class="mt-1 rounded-md bg-red-600/10 p-4"
         >
           <div class="flex">
@@ -399,7 +540,16 @@
             <span class="sr-only">Loading...</span>
           </div>
         </div>
-        <div v-if="installDirs">
+        <div
+          v-if="isCasGame && casState?.installed"
+          class="rounded-md bg-zinc-800/60 px-3 py-2 text-xs text-zinc-300"
+        >
+          Patching existing installation in
+          <span class="font-mono text-zinc-100">{{
+            casState.installed.installDir
+          }}</span>
+        </div>
+        <div v-else-if="installDirs">
           <InstallDirectorySelector
             :install-dirs="installDirs"
             v-model="installDir"
@@ -496,12 +646,16 @@
     <template #buttons>
       <LoadingButton
         @click="() => install()"
-        :disabled="!(versionOptions && versionOptions.length > 0)"
+        :disabled="
+          isCasGame
+            ? casVersionOptions.length === 0
+            : !(versionOptions && versionOptions.length > 0)
+        "
         :loading="installLoading"
         type="submit"
         class="ml-2 w-full sm:w-fit"
       >
-        Install
+        {{ isCasGame && casState?.installed ? "Switch / Patch" : "Install" }}
       </LoadingButton>
       <button
         type="button"
@@ -676,14 +830,161 @@ import {
   XCircleIcon,
 } from "@heroicons/vue/24/solid";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { micromark } from "micromark";
-import { InstalledType } from "~/types";
+import { InstalledType, type GameStatus } from "~/types";
+
+interface CasGameInfo {
+  snapshots: Array<{
+    treeHash: string;
+    sourceName: string | null;
+    totalSize: number;
+    fileCount: number;
+    createdAt: string;
+  }>;
+  tracks: Array<{ name: string; headTreeHash: string; updatedAt: string }>;
+  tags: Array<{ name: string; treeHash: string; createdAt: string }>;
+}
+
+interface CasInstalledRecord {
+  installDir: string;
+  treeHash: string;
+  refKind: "track" | "tag" | "snapshot";
+  refName: string;
+  updatedAt: number;
+}
+
+interface CasGameStateResponse {
+  installed: CasInstalledRecord | null;
+  active: unknown | null;
+  lastError: string | null;
+}
+
+interface CasSelectableVersion {
+  key: string;
+  label: string;
+  treeHash: string;
+  refKind: "track" | "tag" | "snapshot";
+  refName: string;
+}
 
 const route = useRoute();
 const router = useRouter();
 const id = route.params.id.toString();
 
 const { game, status, version } = await useGame(id);
+
+const casInfo = ref<CasGameInfo | null>(null);
+const casState = ref<CasGameStateResponse | null>(null);
+const selectedCasOptionIdx = ref(0);
+let unlistenCasState: UnlistenFn | null = null;
+
+async function loadCasData() {
+  try {
+    const [info, state] = await Promise.all([
+      invoke<CasGameInfo>("fetch_cas_game_info", { gameId: game.id }),
+      invoke<CasGameStateResponse>("get_cas_install_state", {
+        gameId: game.id,
+      }),
+    ]);
+    casInfo.value = info;
+    casState.value = state;
+  } catch {
+    casInfo.value = null;
+  }
+}
+
+onMounted(async () => {
+  await loadCasData();
+  unlistenCasState = await listen<CasGameStateResponse>(
+    `cas/state/${game.id}`,
+    (event) => {
+      casState.value = event.payload;
+    },
+  );
+});
+
+onUnmounted(() => {
+  if (unlistenCasState) unlistenCasState();
+});
+
+const isCasGame = computed(
+  () => !!casInfo.value && casInfo.value.snapshots.length > 0,
+);
+
+const casVersionOptions = computed<CasSelectableVersion[]>(() => {
+  if (!casInfo.value) return [];
+  const opts: CasSelectableVersion[] = [];
+  const sizeByHash = new Map(
+    casInfo.value.snapshots.map((s) => [s.treeHash, s.totalSize]),
+  );
+  const tagByHash = new Map<string, string>();
+  for (const tag of casInfo.value.tags) {
+    if (!tagByHash.has(tag.treeHash)) tagByHash.set(tag.treeHash, tag.name);
+  }
+  const fmtSize = (bytes: number) =>
+    `${formatKilobytes(bytes / 1000)}B`;
+
+  for (const t of casInfo.value.tracks) {
+    const sz = sizeByHash.get(t.headTreeHash) ?? 0;
+    const tagHint = tagByHash.get(t.headTreeHash);
+    opts.push({
+      key: `track:${t.name}`,
+      label: `Track: ${t.name}${tagHint ? ` (${tagHint})` : ""} — ${fmtSize(sz)}`,
+      treeHash: t.headTreeHash,
+      refKind: "track",
+      refName: t.name,
+    });
+  }
+  for (const tag of casInfo.value.tags) {
+    const sz = sizeByHash.get(tag.treeHash) ?? 0;
+    opts.push({
+      key: `tag:${tag.name}`,
+      label: `Tag: ${tag.name} — ${fmtSize(sz)}`,
+      treeHash: tag.treeHash,
+      refKind: "tag",
+      refName: tag.name,
+    });
+  }
+  for (const s of casInfo.value.snapshots) {
+    opts.push({
+      key: `snap:${s.treeHash}`,
+      label: `Snapshot: ${s.sourceName ?? s.treeHash.slice(0, 12)} — ${fmtSize(s.totalSize)}`,
+      treeHash: s.treeHash,
+      refKind: "snapshot",
+      refName: s.sourceName ?? s.treeHash.slice(0, 12),
+    });
+  }
+  return opts;
+});
+
+const casUpdateAvailable = computed(() => {
+  if (!isCasGame.value || !casState.value?.installed || !casInfo.value) {
+    return false;
+  }
+  if (casState.value.installed.refKind !== "track") return false;
+  const track = casInfo.value.tracks.find(
+    (t) => t.name === casState.value!.installed!.refName,
+  );
+  return !!track && track.headTreeHash !== casState.value.installed.treeHash;
+});
+
+const effectiveStatus = computed<GameStatus>(() => {
+  if (!isCasGame.value) return status.value;
+  if (casState.value?.active) {
+    return { type: "Downloading" };
+  }
+  if (casState.value?.installed) {
+    return {
+      type: "Installed",
+      install_type: { type: InstalledType.Installed },
+      version_id: casState.value.installed.treeHash,
+      install_dir: casState.value.installed.installDir,
+      update_available: casUpdateAvailable.value,
+    };
+  }
+  return { type: "Remote" };
+});
 
 const bannerUrl = await useObject(game.mBannerObjectId);
 
@@ -707,14 +1008,35 @@ async function installFlow() {
   installError.value = undefined;
 
   try {
-    versionOptions.value = await invoke("fetch_game_version_options", {
-      gameId: game.id,
-    });
     installDirs.value = await invoke("fetch_download_dir_stats");
+    if (isCasGame.value) {
+      await loadCasData();
+      selectedCasOptionIdx.value = 0;
+    } else {
+      versionOptions.value = await invoke("fetch_game_version_options", {
+        gameId: game.id,
+      });
+    }
   } catch (error) {
     installError.value = (error as string).toString();
     versionOptions.value = undefined;
   }
+}
+
+async function updateCasTrack() {
+  if (!casState.value?.installed || !casInfo.value) return;
+  const track = casInfo.value.tracks.find(
+    (t) => t.name === casState.value!.installed!.refName,
+  );
+  if (!track) return;
+  await invoke("start_cas_download", {
+    gameId: game.id,
+    gameName: game.mName,
+    treeHash: track.headTreeHash,
+    refKind: "track",
+    refName: track.name,
+    installDirIndex: null,
+  });
 }
 
 const installLoading = ref(false);
@@ -725,8 +1047,24 @@ const installDepsDisabled = ref<{ [key: string]: boolean }>({});
 
 async function install() {
   try {
-    if (!versionOptions.value) throw new Error("Versions have not been loaded");
     installLoading.value = true;
+    if (isCasGame.value) {
+      const opt = casVersionOptions.value[selectedCasOptionIdx.value];
+      if (!opt) throw new Error("Please select a version or track");
+      await invoke("start_cas_download", {
+        gameId: game.id,
+        gameName: game.mName,
+        treeHash: opt.treeHash,
+        refKind: opt.refKind,
+        refName: opt.refName,
+        installDirIndex: installDir.value,
+      });
+      installFlowOpen.value = false;
+      installLoading.value = false;
+      return;
+    }
+
+    if (!versionOptions.value) throw new Error("Versions have not been loaded");
     const versionOption =
       versionOptions.value[Math.max(installVersionIndex.value, 0)];
     const isLatest = installVersionIndex.value == -1;
@@ -782,6 +1120,22 @@ const launchOptions = ref<Array<{ name: string }> | undefined>(undefined);
 const launchOptionsOpen = computed(() => launchOptions.value !== undefined);
 
 async function launch() {
+  if (isCasGame.value) {
+    try {
+      await invoke("open_cas_install_dir", { gameId: game.id });
+    } catch (e) {
+      createModal(
+        ModalType.Notification,
+        {
+          title: `Couldn't open "${game.mName}"`,
+          description: `${e}`,
+          buttonText: "Close",
+        },
+        (e, c) => c(),
+      );
+    }
+    return;
+  }
   if (
     status.value.type == "Installed" &&
     status.value.install_type.type == InstalledType.SetupRequired
@@ -848,6 +1202,10 @@ async function queue() {
 }
 
 async function uninstall() {
+  if (isCasGame.value) {
+    await invoke("uninstall_cas_game", { gameId: game.id });
+    return;
+  }
   await invoke("uninstall_game", { gameId: game.id });
 }
 

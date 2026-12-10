@@ -1,17 +1,20 @@
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { DownloadableMetadata } from "~/types";
 
+export type QueueEntry = {
+  meta: DownloadableMetadata;
+  status: string;
+  dl_progress: number | null;
+  dl_current: number;
+  dl_max: number;
+  disk_progress: number | null;
+  disk_current: number;
+  disk_max: number;
+};
+
 export type QueueState = {
-  queue: Array<{
-    meta: DownloadableMetadata;
-    status: string;
-    dl_progress: number | null;
-    dl_current: number;
-    dl_max: number;
-    disk_progress: number | null;
-    disk_current: number;
-    disk_max: number;
-  }>;
+  queue: Array<QueueEntry>;
   status: string;
 };
 
@@ -26,10 +29,39 @@ export const useQueueState = () =>
 export const useStatsState = () =>
   useState<StatsState>("stats", () => ({ speed: 0, time: 0 }));
 
-listen("update_queue", (event) => {
+let legacyQueue: Array<QueueEntry> = [];
+let legacyStatus = "Unknown";
+let casQueue: Array<QueueEntry> = [];
+
+function syncMergedQueue() {
   const queue = useQueueState();
-  queue.value = event.payload as QueueState;
+  queue.value = {
+    queue: [...legacyQueue, ...casQueue],
+    status: casQueue.length > 0 ? "Downloading" : legacyStatus,
+  };
+}
+
+listen("update_queue", (event) => {
+  const payload = event.payload as QueueState;
+  legacyQueue = payload.queue ?? [];
+  legacyStatus = payload.status ?? "Unknown";
+  syncMergedQueue();
 });
+
+listen("cas/queue", (event) => {
+  casQueue = (event.payload as Array<QueueEntry>) ?? [];
+  syncMergedQueue();
+});
+
+// Hydrate any in-flight CAS downloads on load
+invoke<Array<QueueEntry>>("get_cas_queue")
+  .then((entries) => {
+    if (entries && entries.length > 0) {
+      casQueue = entries;
+      syncMergedQueue();
+    }
+  })
+  .catch(() => {});
 
 listen("update_stats", (event) => {
   const stats = useStatsState();
