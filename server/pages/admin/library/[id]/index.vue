@@ -103,11 +103,13 @@
         </NuxtLink>
       </div>
     </div>
-    <component
-      :is="components[currentMode].editor"
-      v-model="game"
-      :unimported-versions="unimportedVersions"
-    />
+    <KeepAlive>
+      <component
+        :is="components[currentMode].editor"
+        v-model="game"
+        :unimported-versions="unimportedVersions"
+      />
+    </KeepAlive>
   </div>
 </template>
 
@@ -119,7 +121,10 @@ import {
   ListboxOptions,
 } from "@headlessui/vue";
 import { ChevronUpDownIcon } from "@heroicons/vue/16/solid";
-import { GameEditorMetadata, GameEditorVersion } from "#components";
+import {
+  GameEditorMetadata,
+  GameEditorVersion,
+} from "#components";
 import {
   ArrowTopRightOnSquareIcon,
   DocumentIcon,

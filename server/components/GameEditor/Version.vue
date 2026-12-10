@@ -1,35 +1,60 @@
 <!-- eslint-disable vue/no-v-html -->
 <template>
-  <div v-if="game && unimportedVersions" class="px-4 sm:px-6 lg:px-8 py-8">
-    <div class="sm:flex sm:items-center">
-      <div class="sm:flex-auto">
-        <h1 class="text-base font-semibold text-white">
-          {{ $t("library.admin.version.title") }}
-        </h1>
-        <p class="mt-2 text-sm text-gray-300">
-          {{ $t("library.admin.version.description") }}
-        </p>
-      </div>
-      <div class="mt-4 sm:mt-0 sm:ml-16 sm:flex-none">
-        <NuxtLink
-          :href="canImport ? `/admin/library/${game.id}/import` : ''"
-          type="button"
-          :class="[
-            canImport ? 'bg-blue-600 hover:bg-blue-700' : 'bg-blue-800/50',
-            'inline-flex w-fit items-center gap-x-2 rounded-md  px-3 py-1 text-sm font-semibold font-display text-white shadow-sm  focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600',
-          ]"
+  <div v-if="game && unimportedVersions" class="space-y-6 pb-10">
+    <GameEditorCasVersions v-model="game" />
+
+    <div class="px-6 max-w-6xl w-full mx-auto">
+      <details
+        :open="game.versions.length > 0"
+        class="rounded-lg bg-zinc-950 border border-zinc-800"
+      >
+        <summary
+          class="cursor-pointer select-none px-5 py-4 flex items-center justify-between text-sm font-semibold text-zinc-300 hover:text-white"
         >
-          {{
-            canImport
-              ? $t("library.admin.import.version.import")
-              : $t("library.admin.import.version.noVersions")
-          }}
-        </NuxtLink>
-      </div>
-    </div>
-    <div class="mt-8 flow-root">
-      <div class="-mx-4 -my-2 overflow-x-auto sm:-mx-6 lg:-mx-8">
-        <div class="inline-block min-w-full py-2 align-middle sm:px-6 lg:px-8">
+          <span>
+            Legacy Versions (v2)
+            <span class="ml-2 text-xs font-normal text-zinc-500">
+              ({{ game.versions.length }})
+            </span>
+          </span>
+          <span class="text-xs font-normal text-zinc-500">
+            Upstream folder-based versions
+          </span>
+        </summary>
+        <div class="px-5 pb-6 pt-2 border-t border-zinc-800">
+          <div class="sm:flex sm:items-center">
+            <div class="sm:flex-auto">
+              <h1 class="text-base font-semibold text-white">
+                {{ $t("library.admin.version.title") }}
+              </h1>
+              <p class="mt-2 text-sm text-gray-300">
+                {{ $t("library.admin.version.description") }}
+              </p>
+            </div>
+            <div class="mt-4 sm:mt-0 sm:ml-16 sm:flex-none">
+              <NuxtLink
+                :href="canImport ? `/admin/library/${game.id}/import` : ''"
+                type="button"
+                :class="[
+                  canImport
+                    ? 'bg-blue-600 hover:bg-blue-700'
+                    : 'bg-blue-800/50',
+                  'inline-flex w-fit items-center gap-x-2 rounded-md  px-3 py-1 text-sm font-semibold font-display text-white shadow-sm  focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600',
+                ]"
+              >
+                {{
+                  canImport
+                    ? $t("library.admin.import.version.import")
+                    : $t("library.admin.import.version.noVersions")
+                }}
+              </NuxtLink>
+            </div>
+          </div>
+          <div class="mt-6 flow-root">
+            <div class="-mx-4 -my-2 overflow-x-auto sm:-mx-6 lg:-mx-8">
+              <div
+                class="inline-block min-w-full py-2 align-middle sm:px-6 lg:px-8"
+              >
           <table class="relative min-w-full divide-y divide-white/15">
             <thead>
               <tr>
@@ -149,9 +174,12 @@
                 </tr></template
               >
             </draggable>
-          </table>
+                </table>
+              </div>
+            </div>
+          </div>
         </div>
-      </div>
+      </details>
     </div>
   </div>
   <div v-else class="grow w-full flex items-center justify-center">
