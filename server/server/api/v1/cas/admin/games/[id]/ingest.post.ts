@@ -7,8 +7,8 @@ import {
   getStagedUpload,
 } from "~/server/internal/cas/db";
 import {
-  getGameCasDir,
   refreshGameCasStats,
+  resolveGameCasLocation,
   runDownpourCas,
   syncGameRefsToDb,
   validateGameId,
@@ -75,15 +75,20 @@ export default defineEventHandler(async (h3) => {
     });
   }
 
-  const casDir = getGameCasDir(gameId);
+  const loc = await resolveGameCasLocation(gameId);
+  const casDir = loc.storeDir;
   await fsp.mkdir(casDir, { recursive: true });
 
   const args = ["ingest", sourcePath, "--store", casDir];
-  if (track) {
-    args.push("--track", track);
-  }
-  for (const tag of tags) {
-    args.push("--tag", tag);
+  // In per-game stores, also write tracks/tags into refs.json; in shared stores,
+  // per-game tracks/tags are stored exclusively in drop_cas.* so games never collide.
+  if (loc.scope === "per-game") {
+    if (track) {
+      args.push("--track", track);
+    }
+    for (const tag of tags) {
+      args.push("--tag", tag);
+    }
   }
   if (body.skipSpaceCheck) {
     args.push("--skip-space-check");
@@ -100,10 +105,17 @@ export default defineEventHandler(async (h3) => {
       logger.info(`Starting CAS ingest for ${game.mName} from ${sourcePath}`);
       progress(2);
 
+      let ingestedTreeHash: string | undefined;
       await runDownpourCas(
         args,
         (line) => {
           logger.info(line);
+          const treeMatch = line.match(
+            /Ingested snapshot \(tree\):\s+([0-9a-f]{64})/,
+          );
+          if (treeMatch) {
+            ingestedTreeHash = treeMatch[1];
+          }
           const match = line.match(/\[(\d+)\/(\d+)\]/);
           if (match) {
             const done = Number(match[1]);
@@ -116,7 +128,7 @@ export default defineEventHandler(async (h3) => {
         { gameId, taskRef },
       );
 
-      await syncGameRefsToDb(gameId);
+      await syncGameRefsToDb(gameId, ingestedTreeHash, { track, tags });
       progress(97);
       await refreshGameCasStats(gameId);
 

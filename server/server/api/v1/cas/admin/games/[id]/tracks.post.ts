@@ -1,7 +1,7 @@
 import aclManager from "~/server/internal/acls";
 import { upsertCasTrack } from "~/server/internal/cas/db";
 import {
-  getGameCasDir,
+  resolveGameCasLocation,
   runDownpourCas,
   validateCasHash,
   validateGameId,
@@ -17,8 +17,11 @@ export default defineEventHandler(async (h3) => {
   const name = validateRefName(body?.name?.trim() ?? "");
   const treeHash = validateCasHash(body?.treeHash?.trim() ?? "");
 
+  const { storeDir, scope } = await resolveGameCasLocation(gameId);
+  const storeRefName = scope === "shared" ? `${gameId}__${name}` : name;
+
   await runDownpourCas(
-    ["track", name, treeHash, "--store", getGameCasDir(gameId)],
+    ["track", storeRefName, treeHash, "--store", storeDir],
     () => {},
   );
   await upsertCasTrack(gameId, name, treeHash);

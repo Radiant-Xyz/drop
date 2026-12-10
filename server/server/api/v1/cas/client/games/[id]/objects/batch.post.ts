@@ -31,7 +31,9 @@ export default defineClientEventHandler(async (h3, { fetchUser }) => {
   }
 
   const validated = hashes.map((h) => validateCasHash(h));
-  const paths = validated.map((h) => resolveCasObjectPath(gameId, h));
+  const paths = await Promise.all(
+    validated.map((h) => resolveCasObjectPath(gameId, h)),
+  );
 
   const buffers = await Promise.all(paths.map((p) => fsp.readFile(p)));
   let totalLen = 0;

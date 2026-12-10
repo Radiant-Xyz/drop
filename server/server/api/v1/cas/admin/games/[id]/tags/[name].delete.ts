@@ -4,7 +4,7 @@ import path from "node:path";
 import aclManager from "~/server/internal/acls";
 import { deleteCasTag } from "~/server/internal/cas/db";
 import {
-  getGameCasDir,
+  resolveGameCasLocation,
   validateGameId,
   validateRefName,
 } from "~/server/internal/cas/store";
@@ -16,13 +16,23 @@ export default defineEventHandler(async (h3) => {
   const gameId = validateGameId(getRouterParam(h3, "id") ?? "");
   const name = validateRefName(decodeURIComponent(getRouterParam(h3, "name") ?? ""));
 
-  const refsPath = path.join(getGameCasDir(gameId), "refs.json");
+  const { storeDir, scope } = await resolveGameCasLocation(gameId);
+  const storeRefName = scope === "shared" ? `${gameId}__${name}` : name;
+  const refsPath = path.join(storeDir, "refs.json");
   if (fs.existsSync(refsPath)) {
     const refs = JSON.parse(await fsp.readFile(refsPath, "utf8")) as {
       tags?: Record<string, string>;
     };
-    if (refs.tags && name in refs.tags) {
+    let changed = false;
+    if (refs.tags && storeRefName in refs.tags) {
+      delete refs.tags[storeRefName];
+      changed = true;
+    }
+    if (scope === "shared" && refs.tags && name in refs.tags) {
       delete refs.tags[name];
+      changed = true;
+    }
+    if (changed) {
       await fsp.writeFile(refsPath, JSON.stringify(refs, null, 2));
     }
   }

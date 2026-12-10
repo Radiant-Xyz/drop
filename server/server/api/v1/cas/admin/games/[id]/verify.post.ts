@@ -1,6 +1,6 @@
 import aclManager from "~/server/internal/acls";
 import {
-  getGameCasDir,
+  resolveGameCasDir,
   runDownpourCas,
   validateGameId,
 } from "~/server/internal/cas/store";
@@ -19,7 +19,8 @@ export default defineEventHandler(async (h3) => {
   if (!game) throw createError({ statusCode: 404, message: "Game not found" });
 
   const body = (await readBody<{ deep?: boolean }>(h3)) ?? {};
-  const args = ["verify", "--store", getGameCasDir(gameId)];
+  const casDir = await resolveGameCasDir(gameId);
+  const args = ["verify", "--store", casDir];
   if (body.deep) args.push("--deep");
 
   const taskRef: { id?: string } = {};

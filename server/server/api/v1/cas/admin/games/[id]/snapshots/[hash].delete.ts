@@ -1,7 +1,8 @@
 import aclManager from "~/server/internal/acls";
+import prisma from "~/server/internal/db/database";
 import {
-  getGameCasDir,
   refreshGameCasStats,
+  resolveGameCasLocation,
   runDownpourCas,
   syncGameRefsToDb,
   validateCasHash,
@@ -15,10 +16,34 @@ export default defineEventHandler(async (h3) => {
   const gameId = validateGameId(getRouterParam(h3, "id") ?? "");
   const treeHash = validateCasHash(getRouterParam(h3, "hash") ?? "");
 
-  await runDownpourCas(
-    ["delete-snapshot", treeHash, "--store", getGameCasDir(gameId)],
-    () => {},
+  const loc = await resolveGameCasLocation(gameId);
+  await prisma.$executeRawUnsafe(
+    `DELETE FROM drop_cas.tracks WHERE game_id = $1 AND head_tree_hash = $2`,
+    gameId,
+    treeHash,
   );
+  await prisma.$executeRawUnsafe(
+    `DELETE FROM drop_cas.tags WHERE game_id = $1 AND tree_hash = $2`,
+    gameId,
+    treeHash,
+  );
+  await prisma.$executeRawUnsafe(
+    `DELETE FROM drop_cas.snapshots WHERE game_id = $1 AND tree_hash = $2`,
+    gameId,
+    treeHash,
+  );
+
+  // Only delete the tree from disk if no other game in a shared pool still references it
+  const remaining = await prisma.$queryRawUnsafe<Array<{ cnt: string }>>(
+    `SELECT COUNT(*)::text AS cnt FROM drop_cas.snapshots WHERE tree_hash = $1`,
+    treeHash,
+  );
+  if (Number(remaining[0]?.cnt ?? "0") === 0) {
+    await runDownpourCas(
+      ["delete-snapshot", treeHash, "--store", loc.storeDir],
+      () => {},
+    );
+  }
   await syncGameRefsToDb(gameId);
   await refreshGameCasStats(gameId);
 

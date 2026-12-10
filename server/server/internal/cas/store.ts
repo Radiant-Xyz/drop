@@ -3,7 +3,14 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
+import { LibraryBackend } from "~/prisma/client/enums";
 import { systemConfig } from "../config/sys-conf";
+import prisma from "../db/database";
+import libraryManager from "../library";
+import {
+  CasLibraryProvider,
+  type CasLibraryScope,
+} from "../library/providers/cas";
 import { logger } from "../logging";
 import {
   deleteStagedUploadRow,
@@ -53,6 +60,66 @@ export function validateRefName(name: string): string {
 /** Root directory for CAS storage, completely outside upstream's LIBRARY scan path. */
 export function getCasRootDir(): string {
   return process.env.DROP_CAS_DIR ?? path.join(systemConfig.getDataFolder(), "cas");
+}
+
+export interface ResolvedCasLocation {
+  storeDir: string;
+  scope: CasLibraryScope;
+  libraryId: string | null;
+}
+
+/**
+ * Resolve the CAS store directory and deduplication scope for `gameId`.
+ *
+ * - `LibraryBackend.ContentAddressableStorage`       -> `<library.baseDir>/games/<gameId>` (per-game isolated pool)
+ * - `LibraryBackend.SharedContentAddressableStorage` -> `<library.baseDir>/shared` (shared library pool)
+ * - Otherwise (legacy library fallback): `<DROP_CAS_DIR>/games/<gameId>`
+ */
+export async function resolveGameCasLocation(
+  gameId: string,
+): Promise<ResolvedCasLocation> {
+  validateGameId(gameId);
+  const game = await prisma.game.findUnique({
+    where: { id: gameId },
+    select: {
+      libraryId: true,
+      library: { select: { id: true, backend: true, options: true } },
+    },
+  });
+
+  if (
+    game?.library?.backend === LibraryBackend.ContentAddressableStorage ||
+    game?.library?.backend === LibraryBackend.SharedContentAddressableStorage
+  ) {
+    const scope: CasLibraryScope =
+      game.library.backend === LibraryBackend.SharedContentAddressableStorage
+        ? "shared"
+        : "per-game";
+    const provider = libraryManager.getLibrary(game.library.id);
+    const baseDir =
+      provider instanceof CasLibraryProvider
+        ? provider.getBaseDir()
+        : (game.library.options as { baseDir?: string })?.baseDir;
+
+    if (baseDir) {
+      const storeDir =
+        scope === "shared"
+          ? path.join(baseDir, "shared")
+          : path.join(baseDir, "games", gameId);
+      return { storeDir, scope, libraryId: game.library.id };
+    }
+  }
+
+  return {
+    storeDir: path.join(getCasRootDir(), "games", gameId),
+    scope: "per-game",
+    libraryId: null,
+  };
+}
+
+export async function resolveGameCasDir(gameId: string): Promise<string> {
+  const loc = await resolveGameCasLocation(gameId);
+  return loc.storeDir;
 }
 
 export function getGameCasDir(gameId: string): string {
@@ -107,9 +174,9 @@ export async function getOrComputeGameCasStats(
   return await refreshGameCasStats(gameId);
 }
 
-/** Read summary stats for a per-game CAS directory directly from disk. */
+/** Read summary stats for a game's CAS directory directly from disk. */
 export async function readGameCasStats(gameId: string): Promise<CasDiskStats> {
-  const dir = getGameCasDir(gameId);
+  const dir = await resolveGameCasDir(gameId);
   const stats: CasDiskStats = {
     snapshotCount: 0,
     objectCount: 0,
@@ -192,7 +259,7 @@ export async function readCasTreeJson(
 ): Promise<Buffer> {
   validateCasHash(treeHash);
   const p = path.join(
-    getGameCasDir(gameId),
+    await resolveGameCasDir(gameId),
     "trees",
     treeHash.slice(0, 2),
     `${treeHash}.json.zst`,
@@ -211,7 +278,7 @@ export async function readCasRecipeJson(
 ): Promise<Buffer> {
   validateCasHash(fileHash);
   const p = path.join(
-    getGameCasDir(gameId),
+    await resolveGameCasDir(gameId),
     "recipes",
     fileHash.slice(0, 2),
     `${fileHash}.json.zst`,
@@ -224,13 +291,13 @@ export async function readCasRecipeJson(
 }
 
 /** Resolve path to an immutable framed CAS object on disk. */
-export function resolveCasObjectPath(
+export async function resolveCasObjectPath(
   gameId: string,
   objectHash: string,
-): string {
+): Promise<string> {
   validateCasHash(objectHash);
   const p = path.join(
-    getGameCasDir(gameId),
+    await resolveGameCasDir(gameId),
     "objects",
     objectHash.slice(0, 2),
     objectHash.slice(2, 4),
@@ -328,8 +395,13 @@ export function runDownpourCas(
 }
 
 /** Sync `refs.json` from a per-game CAS directory into `drop_cas.*` tables. */
-export async function syncGameRefsToDb(gameId: string): Promise<void> {
-  const refsPath = path.join(getGameCasDir(gameId), "refs.json");
+export async function syncGameRefsToDb(
+  gameId: string,
+  onlyTreeHash?: string,
+  extraRefs?: { track?: string; tags?: string[] },
+): Promise<void> {
+  const loc = await resolveGameCasLocation(gameId);
+  const refsPath = path.join(loc.storeDir, "refs.json");
   if (!fs.existsSync(refsPath)) return;
 
   const refs = JSON.parse(await fsp.readFile(refsPath, "utf8")) as {
@@ -345,6 +417,29 @@ export async function syncGameRefsToDb(gameId: string): Promise<void> {
     tracks?: Record<string, string>;
     tags?: Record<string, string>;
   };
+
+  if (loc.scope === "shared") {
+    // In a shared CAS pool, only sync the newly ingested snapshot + explicit refs for this game
+    if (onlyTreeHash) {
+      const snap = refs.snapshots?.[onlyTreeHash];
+      if (snap) {
+        await upsertCasSnapshot({
+          treeHash: snap.tree_hash,
+          gameId,
+          sourceName: snap.source_name ?? null,
+          totalSize: Number(snap.total_size) || 0,
+          fileCount: Number(snap.file_count) || 0,
+        });
+      }
+      if (extraRefs?.track) {
+        await upsertCasTrack(gameId, extraRefs.track, onlyTreeHash);
+      }
+      for (const tag of extraRefs?.tags ?? []) {
+        await upsertCasTag(gameId, tag, onlyTreeHash);
+      }
+    }
+    return;
+  }
 
   for (const snap of Object.values(refs.snapshots ?? {})) {
     await upsertCasSnapshot({

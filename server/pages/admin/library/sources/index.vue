@@ -107,12 +107,19 @@
                       <span class="flex flex-col text-sm">
                         <RadioGroupLabel
                           as="span"
-                          class="font-semibold text-zinc-100"
-                          >{{ metadata.title }}
-                          <span class="ml-2 font-mono text-zinc-500 text-xs">{{
-                            source
-                          }}</span></RadioGroupLabel
+                          class="font-semibold text-zinc-100 inline-flex items-center flex-wrap gap-x-2 gap-y-1"
                         >
+                          <span>{{ metadata.title }}</span>
+                          <span class="font-mono text-zinc-500 text-xs">{{
+                            source
+                          }}</span>
+                          <span
+                            v-if="metadata.badge"
+                            class="inline-flex items-center rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300 ring-1 ring-inset ring-emerald-500/30"
+                          >
+                            {{ metadata.badge }}
+                          </span>
+                        </RadioGroupLabel>
                         <RadioGroupDescription
                           as="span"
                           class="text-zinc-400 text-xs"
@@ -212,6 +219,7 @@
 
 import {
   DropLogo,
+  SourceOptionsCas,
   SourceOptionsFilesystem,
   SourceOptionsFlatFilesystem,
 } from "#components";
@@ -226,7 +234,11 @@ import {
   XCircleIcon,
   ArrowTopRightOnSquareIcon,
 } from "@heroicons/vue/20/solid";
-import { BackwardIcon } from "@heroicons/vue/24/outline";
+import {
+  BackwardIcon,
+  CircleStackIcon,
+  CubeTransparentIcon,
+} from "@heroicons/vue/24/outline";
 import { FetchError } from "ofetch";
 import type { Component } from "vue";
 import type { LibraryBackend } from "~/prisma/client/enums";
@@ -267,6 +279,8 @@ const modalLoading = ref(false);
 const optionUIs: { [key in LibraryBackend]: Component } = {
   Filesystem: SourceOptionsFilesystem,
   FlatFilesystem: SourceOptionsFlatFilesystem,
+  ContentAddressableStorage: SourceOptionsCas,
+  SharedContentAddressableStorage: SourceOptionsCas,
 };
 const optionsMetadata: {
   [key in LibraryBackend]: {
@@ -274,6 +288,7 @@ const optionsMetadata: {
     description: string;
     docsLink: string;
     icon: Component;
+    badge?: string;
   };
 } = {
   Filesystem: {
@@ -288,6 +303,21 @@ const optionsMetadata: {
     docsLink:
       "https://droposs.org/docs/reference/library-sources#compatibility-flat-style",
     icon: BackwardIcon,
+  },
+  ContentAddressableStorage: {
+    title: "Per-Game CAS",
+    badge: "Recommended",
+    description:
+      "Keeps each game in its own self-contained folder while saving disk space across that game's updates and versions. Best default for most libraries: fast imports and maintenance, and easy to move, back up, or delete individual games.",
+    docsLink: "https://droposs.org/docs/reference/library-sources",
+    icon: CubeTransparentIcon,
+  },
+  SharedContentAddressableStorage: {
+    title: "Shared CAS",
+    description:
+      "Stores all games in this library in one shared space so identical files across different games are only saved once. Best for closely related games, remasters, or regional versions — avoid putting unrelated games here, as imports, checks, and cleanup slow down as the shared library grows.",
+    docsLink: "https://droposs.org/docs/reference/library-sources",
+    icon: CircleStackIcon,
   },
 };
 const optionsMetadataIter = Object.entries(optionsMetadata);
