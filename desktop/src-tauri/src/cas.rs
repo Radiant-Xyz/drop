@@ -601,6 +601,86 @@ fn hash_file_streaming(path: &Path) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+fn is_permanent_cas_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("Download cancelled")
+        || msg.contains("400 ")
+        || msg.contains("401 ")
+        || msg.contains("403 ")
+        || msg.contains("404 ")
+        || msg.contains("corruption")
+        || msg.contains("mismatch")
+        || msg.contains("unsupported CAS tree")
+}
+
+async fn retry_cas_request<T, F, Fut>(
+    app_handle: &AppHandle,
+    game_id: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
+    let mut attempt: usize = 0;
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("Download cancelled");
+        }
+        match op().await {
+            Ok(val) => {
+                if attempt > 0 {
+                    if let Some(active) = CAS_ACTIVE_DOWNLOADS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(game_id)
+                    {
+                        active.entry.status = if active.is_checking {
+                            "Checking".to_string()
+                        } else {
+                            "Downloading".to_string()
+                        };
+                    }
+                    emit_cas_queue(app_handle, 0.0, 0.0);
+                }
+                return Ok(val);
+            }
+            Err(err) => {
+                if is_permanent_cas_error(&err) {
+                    return Err(err);
+                }
+                let wait_secs = BACKOFF_SECS[attempt.min(BACKOFF_SECS.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                log::warn!(
+                    "CAS transient error for {game_id} (attempt {attempt}, retrying in {wait_secs}s): {err:#}"
+                );
+                for remaining in (1..=wait_secs).rev() {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        bail!("Download cancelled");
+                    }
+                    if let Some(active) = CAS_ACTIVE_DOWNLOADS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(game_id)
+                    {
+                        active.entry.status = format!("Waiting for server ({remaining}s)");
+                    }
+                    emit_cas_queue(app_handle, 0.0, 0.0);
+                    for _ in 0..5 {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            bail!("Download cancelled");
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn fetch_tree(game_id: &str, tree_hash: &str) -> Result<TreeManifest> {
     let url = generate_url(&["/api/v1/cas/client/games", game_id, "trees", tree_hash], &[])
         .map_err(|e| anyhow!("{e:?}"))?;
@@ -868,7 +948,10 @@ async fn cas_patch_game_inner(
     // Preserve existing verified staged files so interrupted downloads resume!
     fs::create_dir_all(&staging_dir)?;
 
-    let target_tree = fetch_tree(game_id, tree_hash).await?;
+    let target_tree = retry_cas_request(app_handle, game_id, cancel.as_ref(), || {
+        fetch_tree(game_id, tree_hash)
+    })
+    .await?;
     let total_raw_bytes: u64 = target_tree.files.iter().map(|f| f.size).sum();
 
     if let Some(active) = CAS_ACTIVE_DOWNLOADS
@@ -1126,8 +1209,13 @@ async fn cas_patch_game_inner(
             };
             let gid = game_id.to_string();
             let hashes = batch.to_vec();
+            let app = app_handle.clone();
+            let cancel_cl = cancel.clone();
             in_flight_recipes.push_back(tokio::spawn(async move {
-                fetch_recipes_batch(&gid, &hashes).await
+                retry_cas_request(&app, &gid, cancel_cl.as_ref(), || {
+                    fetch_recipes_batch(&gid, &hashes)
+                })
+                .await
             }));
         }
         let Some(handle) = in_flight_recipes.pop_front() else {
@@ -1163,7 +1251,10 @@ async fn cas_patch_game_inner(
                 _ => unreachable!(),
             })
             .collect();
-        let (objs, wire) = fetch_verified_objects_batch(game_id, &hashes).await?;
+        let (objs, wire) = retry_cas_request(app_handle, game_id, cancel.as_ref(), || {
+            fetch_verified_objects_batch(game_id, &hashes)
+        })
+        .await?;
         stats.transferred_bytes += wire;
         for (w, bytes) in batch.iter().zip(objs.into_iter()) {
             if bytes.len() as u64 != w.size || blake3_hex(&bytes) != w.file_hash {
@@ -1230,8 +1321,13 @@ async fn cas_patch_game_inner(
                         };
                         let gid = game_id.to_string();
                         let hashes: Vec<String> = batch.iter().map(|c| c.object.clone()).collect();
+                        let app = app_handle.clone();
+                        let cancel_cl = cancel.clone();
                         pipeline.push_back(tokio::spawn(async move {
-                            fetch_verified_objects_batch(&gid, &hashes).await
+                            retry_cas_request(&app, &gid, cancel_cl.as_ref(), || {
+                                fetch_verified_objects_batch(&gid, &hashes)
+                            })
+                            .await
                         }));
                     }
                     let Some(handle) = pipeline.pop_front() else {
@@ -1277,13 +1373,24 @@ async fn cas_patch_game_inner(
                 );
             }
             FileRecipe::Delta { .. } => {
-                let mut visited = HashSet::new();
-                let (bytes, wire, reused) = reconstruct_remote_file(
+                let local_ref = &local_by_hash;
+                let (bytes, wire, reused) = retry_cas_request(
+                    app_handle,
                     game_id,
-                    rec,
-                    &local_by_hash,
-                    0,
-                    &mut visited,
+                    cancel.as_ref(),
+                    || {
+                        let mut visited = HashSet::new();
+                        async move {
+                            reconstruct_remote_file(
+                                game_id,
+                                rec,
+                                local_ref,
+                                0,
+                                &mut visited,
+                            )
+                            .await
+                        }
+                    },
                 )
                 .await?;
                 let part_path = w.staged_path.with_file_name(format!(
