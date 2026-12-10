@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use droplet_types::{FileRecipe, TreeManifest};
@@ -41,10 +43,10 @@ pub fn checkout_or_patch<F>(
     store: &LocalCasStore,
     target_tree: &TreeManifest,
     dest_dir: &Path,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<PatchStats>
 where
-    F: FnMut(usize, usize, &str),
+    F: FnMut(usize, usize, &str) + Send,
 {
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("failed to create destination dir {}", dest_dir.display()))?;
@@ -122,153 +124,227 @@ where
         }
     }
 
-    let mut stats = PatchStats {
-        files_total: target_tree.files.len(),
-        ..Default::default()
-    };
-
-    // Phase 1: Reconstruct every new/modified file into staging_dir and verify its BLAKE3 hash.
-    let mut staged_swaps: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     let total = target_tree.files.len();
+    let next_idx = AtomicUsize::new(0);
+    let done_count = AtomicUsize::new(0);
+    let progress_cb = Mutex::new(on_progress);
+    let stats_mu = Mutex::new(PatchStats {
+        files_total: total,
+        ..Default::default()
+    });
+    let swaps_mu: Mutex<Vec<(PathBuf, PathBuf, bool)>> = Mutex::new(Vec::new());
 
-    for (idx, file) in target_tree.files.iter().enumerate() {
-        let norm_path = normalize_rel_path(&file.path)?;
-        on_progress(idx + 1, total, &norm_path);
-        let target_path = dest_dir.join(&norm_path);
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(total.max(1));
 
-        // 1. Already present at target path with matching hash? Verify on disk.
-        if local_by_path_hash.get(&norm_path) == Some(&file.file_hash)
-            && target_path.is_file()
-            && hash_file_streaming(&target_path)? == file.file_hash
-        {
-            stats.files_unchanged += 1;
-            stats.unchanged_bytes += file.size;
-            continue;
-        }
+    // Phase 1: Reconstruct & BLAKE3-verify files in parallel into staging_dir.
+    std::thread::scope(|s| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| -> Result<()> {
+                let mut local_stats = PatchStats::default();
+                let mut local_swaps: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
 
-        let staged_path = staging_dir.join(&norm_path);
-        if let Some(parent) = staged_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    let file = &target_tree.files[idx];
+                    let norm_path = normalize_rel_path(&file.path)?;
+                    let target_path = dest_dir.join(&norm_path);
 
-        // 2. Identical file exists elsewhere in dest_dir (moved/renamed/copied)?
-        if let Some(existing_path) = local_by_hash.get(&file.file_hash) {
-            if existing_path.is_file() && hash_file_streaming(existing_path)? == file.file_hash {
-                fs::copy(existing_path, &staged_path)?;
-                stats.files_moved_or_copied_locally += 1;
-                stats.reused_local_bytes += file.size;
-                staged_swaps.push((staged_path, target_path, file.executable));
-                continue;
-            }
-        }
-
-        // 3. Look up storage recipe for `file.file_hash` and reconstruct.
-        let rec = cas_index
-            .by_file_hash
-            .get(&file.file_hash)
-            .ok_or_else(|| {
-                anyhow!(
-                    "missing CAS recipe for {} ({})",
-                    norm_path,
-                    file.file_hash
-                )
-            })?;
-
-        match &rec.recipe {
-            FileRecipe::Whole {
-                object,
-                stored_size,
-                ..
-            } => {
-                let bytes = store.get_object(object)?;
-                write_and_verify(&staged_path, &bytes, &file.file_hash, file.size)?;
-                stats.transferred_stored_bytes += *stored_size;
-            }
-            FileRecipe::Chunked { chunks } => {
-                let mut out = File::create(&staged_path)?;
-                let mut hasher = blake3::Hasher::new();
-                let mut written: u64 = 0;
-
-                for chunk in chunks {
-                    let mut reused = false;
-                    if let Some(loc) = local_chunks.get(&chunk.object) {
-                        if let Ok(local_bytes) =
-                            read_local_slice(&loc.path, loc.offset, loc.length as usize)
-                        {
-                            if blake3_hex(&local_bytes) == chunk.object {
-                                out.write_all(&local_bytes)?;
-                                hasher.update(&local_bytes);
-                                written += local_bytes.len() as u64;
-                                stats.reused_local_bytes += local_bytes.len() as u64;
-                                reused = true;
+                    // 1. Already present at target path with matching hash? Verify on disk.
+                    if local_by_path_hash.get(&norm_path) == Some(&file.file_hash)
+                        && target_path.is_file()
+                        && hash_file_streaming(&target_path)? == file.file_hash
+                    {
+                        local_stats.files_unchanged += 1;
+                        local_stats.unchanged_bytes += file.size;
+                    } else {
+                        let staged_path = staging_dir.join(&norm_path);
+                        if let Some(parent) = staged_path.parent() {
+                            if !parent.is_dir() {
+                                fs::create_dir_all(parent)?;
                             }
                         }
-                    }
-                    if !reused {
-                        let data = store.get_object(&chunk.object)?;
-                        if data.len() != chunk.raw_size as usize {
-                            bail!(
-                                "chunk {} size mismatch while patching {}",
-                                chunk.object,
-                                norm_path
-                            );
+
+                        // 2. Identical file exists elsewhere in dest_dir (moved/renamed/copied)?
+                        let mut copied_locally = false;
+                        if let Some(existing_path) = local_by_hash.get(&file.file_hash) {
+                            if existing_path.is_file()
+                                && hash_file_streaming(existing_path)? == file.file_hash
+                            {
+                                fs::copy(existing_path, &staged_path)?;
+                                local_stats.files_moved_or_copied_locally += 1;
+                                local_stats.reused_local_bytes += file.size;
+                                local_swaps.push((staged_path.clone(), target_path.clone(), file.executable));
+                                copied_locally = true;
+                            }
                         }
-                        out.write_all(&data)?;
-                        hasher.update(&data);
-                        written += data.len() as u64;
-                        stats.transferred_stored_bytes += chunk.stored_size as u64;
+
+                        if !copied_locally {
+                            // 3. Look up storage recipe for `file.file_hash` and reconstruct.
+                            let rec = cas_index
+                                .by_file_hash
+                                .get(&file.file_hash)
+                                .ok_or_else(|| {
+                                    anyhow!(
+                                        "missing CAS recipe for {} ({})",
+                                        norm_path,
+                                        file.file_hash
+                                    )
+                                })?;
+
+                            match &rec.recipe {
+                                FileRecipe::Whole {
+                                    object,
+                                    stored_size,
+                                    ..
+                                } => {
+                                    let bytes = store.get_object(object)?;
+                                    write_and_verify(&staged_path, &bytes, &file.file_hash, file.size)?;
+                                    local_stats.transferred_stored_bytes += *stored_size;
+                                }
+                                FileRecipe::Chunked { chunks } => {
+                                    let mut out = File::create(&staged_path)?;
+                                    let mut hasher = blake3::Hasher::new();
+                                    let mut written: u64 = 0;
+
+                                    for chunk in chunks {
+                                        let mut reused = false;
+                                        if let Some(loc) = local_chunks.get(&chunk.object) {
+                                            if let Ok(local_bytes) = read_local_slice(
+                                                &loc.path,
+                                                loc.offset,
+                                                loc.length as usize,
+                                            ) {
+                                                if blake3_hex(&local_bytes) == chunk.object {
+                                                    out.write_all(&local_bytes)?;
+                                                    hasher.update(&local_bytes);
+                                                    written += local_bytes.len() as u64;
+                                                    local_stats.reused_local_bytes +=
+                                                        local_bytes.len() as u64;
+                                                    reused = true;
+                                                }
+                                            }
+                                        }
+                                        if !reused {
+                                            let data = store.get_object(&chunk.object)?;
+                                            if data.len() != chunk.raw_size as usize {
+                                                bail!(
+                                                    "chunk {} size mismatch while patching {}",
+                                                    chunk.object,
+                                                    norm_path
+                                                );
+                                            }
+                                            out.write_all(&data)?;
+                                            hasher.update(&data);
+                                            written += data.len() as u64;
+                                            local_stats.transferred_stored_bytes +=
+                                                chunk.stored_size as u64;
+                                        }
+                                    }
+                                    let actual_hash = hasher.finalize().to_hex().to_string();
+                                    if written != file.size || actual_hash != file.file_hash {
+                                        bail!(
+                                            "staged chunked file verification failed for {norm_path}: expected {} ({} B), got {actual_hash} ({written} B)",
+                                            file.file_hash,
+                                            file.size
+                                        );
+                                    }
+                                }
+                                FileRecipe::Delta {
+                                    algo,
+                                    base_file_hash,
+                                    delta_object,
+                                    delta_stored_size,
+                                    ..
+                                } => {
+                                    let mut patched_locally = false;
+                                    if let Some(local_base_path) = local_by_hash.get(base_file_hash) {
+                                        if local_base_path.is_file()
+                                            && hash_file_streaming(local_base_path)?
+                                                == *base_file_hash
+                                        {
+                                            let base_bytes = fs::read(local_base_path)?;
+                                            let delta_bytes = store.get_object(delta_object)?;
+                                            let target_bytes =
+                                                apply_delta(*algo, &base_bytes, &delta_bytes)?;
+                                            write_and_verify(
+                                                &staged_path,
+                                                &target_bytes,
+                                                &file.file_hash,
+                                                file.size,
+                                            )?;
+                                            local_stats.reused_local_bytes +=
+                                                base_bytes.len() as u64;
+                                            local_stats.transferred_stored_bytes +=
+                                                *delta_stored_size;
+                                            patched_locally = true;
+                                        }
+                                    }
+
+                                    if !patched_locally {
+                                        let target_bytes =
+                                            reconstruct_file_bytes(store, &cas_index, rec)?;
+                                        write_and_verify(
+                                            &staged_path,
+                                            &target_bytes,
+                                            &file.file_hash,
+                                            file.size,
+                                        )?;
+                                        local_stats.transferred_stored_bytes += file.size;
+                                    }
+                                }
+                            }
+
+                            local_stats.files_patched_or_written += 1;
+                            local_swaps.push((staged_path, target_path, file.executable));
+                        }
                     }
-                }
-                out.sync_all()?;
-                let actual_hash = hasher.finalize().to_hex().to_string();
-                if written != file.size || actual_hash != file.file_hash {
-                    bail!(
-                        "staged chunked file verification failed for {norm_path}: expected {} ({} B), got {actual_hash} ({written} B)",
-                        file.file_hash,
-                        file.size
-                    );
-                }
-            }
-            FileRecipe::Delta {
-                algo,
-                base_file_hash,
-                delta_object,
-                delta_stored_size,
-                ..
-            } => {
-                // Fast path: client already has the exact base file on disk (even at a different path!).
-                let mut patched_locally = false;
-                if let Some(local_base_path) = local_by_hash.get(base_file_hash) {
-                    if local_base_path.is_file()
-                        && hash_file_streaming(local_base_path)? == *base_file_hash
-                    {
-                        let base_bytes = fs::read(local_base_path)?;
-                        let delta_bytes = store.get_object(delta_object)?;
-                        let target_bytes = apply_delta(*algo, &base_bytes, &delta_bytes)?;
-                        write_and_verify(&staged_path, &target_bytes, &file.file_hash, file.size)?;
-                        stats.reused_local_bytes += base_bytes.len() as u64;
-                        stats.transferred_stored_bytes += *delta_stored_size;
-                        patched_locally = true;
+
+                    let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Ok(mut cb) = progress_cb.lock() {
+                        cb(done, total, &norm_path);
                     }
                 }
 
-                // Fallback: reconstruct via CAS delta chain (for fresh installs or multi-hop jumps).
-                if !patched_locally {
-                    let target_bytes = reconstruct_file_bytes(store, &cas_index, rec)?;
-                    write_and_verify(&staged_path, &target_bytes, &file.file_hash, file.size)?;
-                    stats.transferred_stored_bytes += file.size;
+                // Merge worker stats & swap list
+                if let Ok(mut g) = stats_mu.lock() {
+                    g.files_unchanged += local_stats.files_unchanged;
+                    g.files_moved_or_copied_locally += local_stats.files_moved_or_copied_locally;
+                    g.files_patched_or_written += local_stats.files_patched_or_written;
+                    g.unchanged_bytes += local_stats.unchanged_bytes;
+                    g.reused_local_bytes += local_stats.reused_local_bytes;
+                    g.transferred_stored_bytes += local_stats.transferred_stored_bytes;
                 }
-            }
+                if let Ok(mut sw) = swaps_mu.lock() {
+                    sw.extend(local_swaps);
+                }
+                Ok(())
+            }));
         }
 
-        stats.files_patched_or_written += 1;
-        staged_swaps.push((staged_path, target_path, file.executable));
-    }
+        for h in handles {
+            h.join()
+                .map_err(|_| anyhow!("worker thread panicked during checkout/patch"))??;
+        }
+        Ok(())
+    })?;
+
+    let mut stats = stats_mu.into_inner().unwrap();
+    let staged_swaps = swaps_mu.into_inner().unwrap();
 
     // Phase 2: Atomically swap all verified staged files into place.
     for (staged_path, target_path, executable) in staged_swaps {
         if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.is_dir() {
+                fs::create_dir_all(parent)?;
+            }
         }
         #[cfg(unix)]
         {
@@ -339,7 +415,9 @@ where
     // Persist installed tree marker atomically and clean up staging directory.
     let marker_bytes = serde_json::to_vec(target_tree)?;
     let marker_tmp = staging_dir.join(INSTALLED_TREE_FILE);
-    fs::write(&marker_tmp, marker_bytes)?;
+    let mut mf = File::create(&marker_tmp)?;
+    mf.write_all(&marker_bytes)?;
+    mf.sync_all()?;
     fs::rename(&marker_tmp, dest_dir.join(INSTALLED_TREE_FILE))?;
     let _ = fs::remove_dir_all(&staging_dir);
 
@@ -368,7 +446,6 @@ fn write_and_verify(
     }
     let mut f = File::create(path)?;
     f.write_all(bytes)?;
-    f.sync_all()?;
     Ok(())
 }
 
