@@ -51,12 +51,13 @@ export default function createDBSessionHandler(): SessionProvider {
 
       // add to cache
       // need to cast to Session since prisma returns a more specific type
-      await cache.set(token, result as SessionWithToken);
+      const session: SessionWithToken = {
+        ...(result.data as unknown as SessionWithToken),
+        token: result.token,
+      };
+      await cache.set(token, session);
 
-      // i hate casting
-      // need to cast to unknown since result.data can be an N deep json object technically
-      // ts doesn't like that be cast down to the more constraining session type
-      return result.data as unknown as T;
+      return session as T;
     },
     async removeSession(token) {
       await cache.remove(token);
