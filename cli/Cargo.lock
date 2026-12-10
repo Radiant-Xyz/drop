@@ -692,6 +692,7 @@ dependencies = [
  "hex",
  "humansize",
  "libarchive-drop",
+ "libc",
  "rcgen",
  "ring",
  "serde",
