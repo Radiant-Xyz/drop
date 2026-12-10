@@ -1,0 +1,136 @@
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import aclManager from "~/server/internal/acls";
+import {
+  deleteStagedUploadRow,
+  getStagedUpload,
+} from "~/server/internal/cas/db";
+import {
+  getGameCasDir,
+  refreshGameCasStats,
+  runDownpourCas,
+  syncGameRefsToDb,
+  validateGameId,
+  validateRefName,
+} from "~/server/internal/cas/store";
+import prisma from "~/server/internal/db/database";
+import taskHandler from "~/server/internal/tasks";
+
+interface IngestBody {
+  sourcePath?: string;
+  uploadId?: string;
+  track?: string;
+  tags?: string[];
+  skipSpaceCheck?: boolean;
+}
+
+export default defineEventHandler(async (h3) => {
+  const allowed = await aclManager.allowSystemACL(h3, ["game:update"]);
+  if (!allowed) throw createError({ statusCode: 403 });
+
+  const gameId = validateGameId(getRouterParam(h3, "id") ?? "");
+  const game = await prisma.game.findUnique({
+    where: { id: gameId },
+    select: { id: true, mName: true },
+  });
+  if (!game) {
+    throw createError({ statusCode: 404, message: "Game not found" });
+  }
+
+  const body = (await readBody<IngestBody>(h3)) ?? {};
+  const track = body.track?.trim() ? validateRefName(body.track.trim()) : undefined;
+  const tags = (body.tags ?? [])
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .map(validateRefName);
+
+  let sourcePath: string;
+  let cleanupUploadDir: string | null = null;
+  let cleanupUploadId: string | null = null;
+
+  if (body.uploadId) {
+    const staged = await getStagedUpload(body.uploadId, gameId);
+    if (!staged || !fs.existsSync(staged.staged_path)) {
+      throw createError({
+        statusCode: 404,
+        message: "Staged upload not found or already cleaned up",
+      });
+    }
+    sourcePath = staged.staged_path;
+    cleanupUploadDir = path.dirname(staged.staged_path);
+    cleanupUploadId = staged.upload_id;
+  } else if (body.sourcePath?.trim()) {
+    sourcePath = body.sourcePath.trim();
+    if (!fs.existsSync(sourcePath)) {
+      throw createError({
+        statusCode: 400,
+        message: `Source path does not exist on server: ${sourcePath}`,
+      });
+    }
+  } else {
+    throw createError({
+      statusCode: 400,
+      message: "Either sourcePath or uploadId is required",
+    });
+  }
+
+  const casDir = getGameCasDir(gameId);
+  await fsp.mkdir(casDir, { recursive: true });
+
+  const args = ["ingest", sourcePath, "--store", casDir];
+  if (track) {
+    args.push("--track", track);
+  }
+  for (const tag of tags) {
+    args.push("--tag", tag);
+  }
+  if (body.skipSpaceCheck) {
+    args.push("--skip-space-check");
+  }
+
+  const label = path.basename(sourcePath);
+  const taskRef: { id?: string } = {};
+  const taskId = await taskHandler.create({
+    taskGroup: "cas:ingest",
+    acls: ["system:game:read"],
+    name: `CAS ingest ${label} for ${game.mName}`,
+    initialActions: [`Open Game:/admin/library/${gameId}`],
+    async run({ progress, logger }) {
+      logger.info(`Starting CAS ingest for ${game.mName} from ${sourcePath}`);
+      progress(2);
+
+      await runDownpourCas(
+        args,
+        (line) => {
+          logger.info(line);
+          const match = line.match(/\[(\d+)\/(\d+)\]/);
+          if (match) {
+            const done = Number(match[1]);
+            const total = Number(match[2]);
+            if (total > 0) {
+              progress(Math.min(95, Math.round((done / total) * 90) + 2));
+            }
+          }
+        },
+        { gameId, taskRef },
+      );
+
+      await syncGameRefsToDb(gameId);
+      progress(97);
+      await refreshGameCasStats(gameId);
+
+      // Delete staged upload archive ONLY after CAS ingest and DB sync succeeded.
+      if (cleanupUploadDir && cleanupUploadId) {
+        await fsp.rm(cleanupUploadDir, { recursive: true, force: true });
+        await deleteStagedUploadRow(cleanupUploadId);
+        logger.info("Cleaned up staged upload archive.");
+      }
+
+      progress(100);
+    },
+  });
+  taskRef.id = taskId;
+
+  return { taskId };
+});

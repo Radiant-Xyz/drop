@@ -1,0 +1,386 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import zlib from "node:zlib";
+import { systemConfig } from "../config/sys-conf";
+import { logger } from "../logging";
+import {
+  deleteStagedUploadRow,
+  getCachedCasStats,
+  listExpiredStagedUploads,
+  upsertCachedCasStats,
+  upsertCasSnapshot,
+  upsertCasTag,
+  upsertCasTrack,
+} from "./db";
+
+const HASH_RE = /^[0-9a-f]{64}$/;
+const GAME_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const REF_NAME_RE = /^[a-zA-Z0-9._:/-]{1,128}$/;
+
+export function validateCasHash(hash: string): string {
+  if (!HASH_RE.test(hash)) {
+    throw createError({
+      statusCode: 400,
+      message: "Invalid BLAKE3 hash parameter",
+    });
+  }
+  return hash;
+}
+
+export function validateGameId(gameId: string): string {
+  if (!GAME_ID_RE.test(gameId)) {
+    throw createError({
+      statusCode: 400,
+      message: "Invalid game ID parameter",
+    });
+  }
+  return gameId;
+}
+
+export function validateRefName(name: string): string {
+  if (!REF_NAME_RE.test(name) || name.includes("..")) {
+    throw createError({
+      statusCode: 400,
+      message:
+        "Invalid track/tag name (allowed: letters, digits, . _ : / -; no '..')",
+    });
+  }
+  return name;
+}
+
+/** Root directory for CAS storage, completely outside upstream's LIBRARY scan path. */
+export function getCasRootDir(): string {
+  return process.env.DROP_CAS_DIR ?? path.join(systemConfig.getDataFolder(), "cas");
+}
+
+export function getGameCasDir(gameId: string): string {
+  validateGameId(gameId);
+  return path.join(getCasRootDir(), "games", gameId);
+}
+
+export function getStagingRootDir(): string {
+  return path.join(getCasRootDir(), "_staging");
+}
+
+/** Resolve the `downpour` CLI binary used for heavy Rust CAS operations. */
+export function resolveDownpourBin(): string {
+  if (process.env.DROP_DOWNPOUR_BIN) {
+    return process.env.DROP_DOWNPOUR_BIN;
+  }
+  const candidates = [
+    path.resolve(process.cwd(), "../cli/target/release/downpour"),
+    path.resolve(process.cwd(), "../cli/target/debug/downpour"),
+    "/usr/local/bin/downpour",
+    "downpour",
+  ];
+  for (const cand of candidates) {
+    if (cand === "downpour" || fs.existsSync(cand)) {
+      return cand;
+    }
+  }
+  return "downpour";
+}
+
+export interface CasDiskStats {
+  snapshotCount: number;
+  objectCount: number;
+  storedBytes: number;
+  logicalBytes: number;
+  recipeCounts: { whole: number; chunked: number; delta: number };
+}
+
+/** Compute and persist fresh CAS stats in `drop_cas.game_stats`. */
+export async function refreshGameCasStats(gameId: string): Promise<CasDiskStats> {
+  const stats = await readGameCasStats(gameId);
+  await upsertCachedCasStats(gameId, stats);
+  return stats;
+}
+
+/** Return cached CAS stats in < 5 ms (computing once if missing). */
+export async function getOrComputeGameCasStats(
+  gameId: string,
+): Promise<CasDiskStats> {
+  const cached = await getCachedCasStats(gameId);
+  if (cached) return cached;
+  return await refreshGameCasStats(gameId);
+}
+
+/** Read summary stats for a per-game CAS directory directly from disk. */
+export async function readGameCasStats(gameId: string): Promise<CasDiskStats> {
+  const dir = getGameCasDir(gameId);
+  const stats: CasDiskStats = {
+    snapshotCount: 0,
+    objectCount: 0,
+    storedBytes: 0,
+    logicalBytes: 0,
+    recipeCounts: { whole: 0, chunked: 0, delta: 0 },
+  };
+
+  const refsPath = path.join(dir, "refs.json");
+  if (fs.existsSync(refsPath)) {
+    try {
+      const refs = JSON.parse(await fsp.readFile(refsPath, "utf8")) as {
+        snapshots?: Record<string, { total_size?: number }>;
+      };
+      const snaps = Object.values(refs.snapshots ?? {});
+      stats.snapshotCount = snaps.length;
+      stats.logicalBytes = snaps.reduce(
+        (acc, s) => acc + (Number(s.total_size) || 0),
+        0,
+      );
+    } catch {
+      // Ignore corrupt/missing refs while computing summary stats
+    }
+  }
+
+  // Count stored objects & bytes
+  const objectsDir = path.join(dir, "objects");
+  if (fs.existsSync(objectsDir)) {
+    const walk = async (cur: string) => {
+      const entries = await fsp.readdir(cur, { withFileTypes: true });
+      for (const ent of entries) {
+        const full = path.join(cur, ent.name);
+        if (ent.isDirectory()) {
+          await walk(full);
+        } else if (ent.isFile() && HASH_RE.test(ent.name)) {
+          const st = await fsp.stat(full);
+          stats.objectCount += 1;
+          stats.storedBytes += st.size;
+        }
+      }
+    };
+    await walk(objectsDir);
+  }
+
+  // Count recipe types
+  const recipesDir = path.join(dir, "recipes");
+  if (fs.existsSync(recipesDir)) {
+    const walkRecipes = async (cur: string) => {
+      const entries = await fsp.readdir(cur, { withFileTypes: true });
+      for (const ent of entries) {
+        const full = path.join(cur, ent.name);
+        if (ent.isDirectory()) {
+          await walkRecipes(full);
+        } else if (ent.isFile() && ent.name.endsWith(".json.zst")) {
+          try {
+            const raw = zlib.zstdDecompressSync(await fsp.readFile(full));
+            const rec = JSON.parse(raw.toString("utf8")) as {
+              recipe?: { type?: string };
+            };
+            const t = rec.recipe?.type;
+            if (t === "whole") stats.recipeCounts.whole += 1;
+            else if (t === "chunked") stats.recipeCounts.chunked += 1;
+            else if (t === "delta") stats.recipeCounts.delta += 1;
+          } catch {
+            // Skip unreadable recipe
+          }
+        }
+      }
+    };
+    await walkRecipes(recipesDir);
+  }
+
+  return stats;
+}
+
+/** Read and decompress a `TreeManifest` JSON from disk. */
+export async function readCasTreeJson(
+  gameId: string,
+  treeHash: string,
+): Promise<Buffer> {
+  validateCasHash(treeHash);
+  const p = path.join(
+    getGameCasDir(gameId),
+    "trees",
+    treeHash.slice(0, 2),
+    `${treeHash}.json.zst`,
+  );
+  if (!fs.existsSync(p)) {
+    throw createError({ statusCode: 404, message: "CAS tree not found" });
+  }
+  const compressed = await fsp.readFile(p);
+  return zlib.zstdDecompressSync(compressed);
+}
+
+/** Read and decompress a `FileRecipeRecord` JSON from disk. */
+export async function readCasRecipeJson(
+  gameId: string,
+  fileHash: string,
+): Promise<Buffer> {
+  validateCasHash(fileHash);
+  const p = path.join(
+    getGameCasDir(gameId),
+    "recipes",
+    fileHash.slice(0, 2),
+    `${fileHash}.json.zst`,
+  );
+  if (!fs.existsSync(p)) {
+    throw createError({ statusCode: 404, message: "CAS recipe not found" });
+  }
+  const compressed = await fsp.readFile(p);
+  return zlib.zstdDecompressSync(compressed);
+}
+
+/** Resolve path to an immutable framed CAS object on disk. */
+export function resolveCasObjectPath(
+  gameId: string,
+  objectHash: string,
+): string {
+  validateCasHash(objectHash);
+  const p = path.join(
+    getGameCasDir(gameId),
+    "objects",
+    objectHash.slice(0, 2),
+    objectHash.slice(2, 4),
+    objectHash,
+  );
+  if (!fs.existsSync(p)) {
+    throw createError({ statusCode: 404, message: "CAS object not found" });
+  }
+  return p;
+}
+
+/** Check available free bytes on the filesystem containing `targetDir`. */
+export async function getAvailableDiskBytes(targetDir: string): Promise<number> {
+  await fsp.mkdir(targetDir, { recursive: true });
+  const stat = await fsp.statfs(targetDir);
+  return Number(stat.bavail) * Number(stat.bsize);
+}
+
+interface ActiveCasRun {
+  gameId: string;
+  taskRef: { id?: string };
+  child: ChildProcess;
+  cancelled: boolean;
+}
+
+const activeCasRuns = new Set<ActiveCasRun>();
+
+/** Cancel a running CAS child process belonging to `gameId` and `taskId`. */
+export function cancelCasTask(gameId: string, taskId: string): boolean {
+  for (const run of activeCasRuns) {
+    if (run.gameId === gameId && run.taskRef.id === taskId) {
+      run.cancelled = true;
+      run.child.kill("SIGTERM");
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Spawn `downpour cas ...` safely with argument arrays (never a shell). */
+export function runDownpourCas(
+  args: string[],
+  onOutput: (line: string) => void,
+  context?: { gameId: string; taskRef: { id?: string } },
+): Promise<string[]> {
+  return new Promise((resolve, reject) => {
+    const bin = resolveDownpourBin();
+    const child = spawn(bin, ["cas", ...args], {
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const activeRun: ActiveCasRun | null = context
+      ? { gameId: context.gameId, taskRef: context.taskRef, child, cancelled: false }
+      : null;
+    if (activeRun) activeCasRuns.add(activeRun);
+
+    const lines: string[] = [];
+    const handleChunk = (buf: Buffer) => {
+      for (const rawLine of buf.toString("utf8").split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        lines.push(trimmed);
+        onOutput(trimmed);
+      }
+    };
+
+    child.stdout.on("data", handleChunk);
+    child.stderr.on("data", handleChunk);
+
+    child.on("error", (err) => {
+      if (activeRun) activeCasRuns.delete(activeRun);
+      reject(
+        new Error(
+          `Failed to launch downpour binary '${bin}': ${err.message}`,
+        ),
+      );
+    });
+
+    child.on("close", (code) => {
+      if (activeRun) activeCasRuns.delete(activeRun);
+      if (activeRun?.cancelled) {
+        reject(new Error("Task cancelled by user"));
+      } else if (code === 0) {
+        resolve(lines);
+      } else {
+        reject(
+          new Error(
+            `downpour cas exited with code ${code}: ${lines.slice(-5).join(" | ")}`,
+          ),
+        );
+      }
+    });
+  });
+}
+
+/** Sync `refs.json` from a per-game CAS directory into `drop_cas.*` tables. */
+export async function syncGameRefsToDb(gameId: string): Promise<void> {
+  const refsPath = path.join(getGameCasDir(gameId), "refs.json");
+  if (!fs.existsSync(refsPath)) return;
+
+  const refs = JSON.parse(await fsp.readFile(refsPath, "utf8")) as {
+    snapshots?: Record<
+      string,
+      {
+        tree_hash: string;
+        source_name?: string | null;
+        total_size: number;
+        file_count: number;
+      }
+    >;
+    tracks?: Record<string, string>;
+    tags?: Record<string, string>;
+  };
+
+  for (const snap of Object.values(refs.snapshots ?? {})) {
+    await upsertCasSnapshot({
+      treeHash: snap.tree_hash,
+      gameId,
+      sourceName: snap.source_name ?? null,
+      totalSize: Number(snap.total_size) || 0,
+      fileCount: Number(snap.file_count) || 0,
+    });
+  }
+  for (const [name, headHash] of Object.entries(refs.tracks ?? {})) {
+    await upsertCasTrack(gameId, name, headHash);
+  }
+  for (const [name, treeHash] of Object.entries(refs.tags ?? {})) {
+    await upsertCasTag(gameId, name, treeHash);
+  }
+}
+
+/** Sweep expired staged upload archives (> 48h old) on startup. */
+export async function sweepExpiredStagedUploads(ttlHours = 48): Promise<void> {
+  try {
+    const expired = await listExpiredStagedUploads(ttlHours);
+    for (const row of expired) {
+      try {
+        await fsp.rm(path.dirname(row.staged_path), {
+          recursive: true,
+          force: true,
+        });
+      } catch (err) {
+        logger.warn(
+          `[CAS] failed to remove expired staged upload ${row.upload_id}: ${err}`,
+        );
+      }
+      await deleteStagedUploadRow(row.upload_id);
+    }
+  } catch (err) {
+    logger.warn(`[CAS] staged upload sweep skipped: ${err}`);
+  }
+}
