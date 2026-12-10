@@ -39,6 +39,7 @@ zstd = "0.13"
 zip = { version = "2.6", default-features = false, features = ["deflate"] }
 walkdir = "2.5"
 tempfile = "3.19"
+libc = "0.2"
 
 [dependencies.x509-parser]
 version = "0.17.0"

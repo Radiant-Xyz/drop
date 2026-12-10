@@ -14,7 +14,9 @@ use walkdir::WalkDir;
 
 use crate::cas::delta::{decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes};
 use crate::cas::similarity::{compute_sketch, probe_compression};
-use crate::cas::store::{CasFileIndex, LocalCasStore, blake3_hex, recipe_depth};
+use crate::cas::store::{
+    CasFileIndex, LocalCasStore, available_disk_space, blake3_hex, recipe_depth,
+};
 
 /// Configuration for adaptive CAS ingestion.
 #[derive(Debug, Clone)]
@@ -41,6 +43,10 @@ pub struct IngestConfig {
     /// Minimum MinHash sketch feature overlap (out of 8) to consider a renamed
     /// file as a candidate delta base.
     pub min_sketch_matches: usize,
+    /// Perform a pre-flight free disk space check on the CAS filesystem before ingesting.
+    pub check_disk_space: bool,
+    /// Minimum free headroom (in bytes) required on the CAS filesystem.
+    pub min_free_headroom_bytes: u64,
 }
 
 impl Default for IngestConfig {
@@ -56,6 +62,8 @@ impl Default for IngestConfig {
             delta_trigger_reuse_ratio: 0.50,
             delta_accept_ratio: 0.70,
             min_sketch_matches: 2,
+            check_disk_space: true,
+            min_free_headroom_bytes: 512 * 1024 * 1024, // 512 MiB
         }
     }
 }
@@ -140,6 +148,9 @@ where
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let incoming_bytes: u64 = entries.iter().map(|e| e.2).sum();
+        preflight_disk_check(store, &index, incoming_bytes, config)?;
+
         let total = entries.len();
         for (idx, (rel_path, full_path, size, executable)) in entries.into_iter().enumerate() {
             on_progress(idx + 1, total, &rel_path);
@@ -192,6 +203,9 @@ where
             zip_entries.push((norm, i, entry.size(), executable));
         }
         zip_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let incoming_bytes: u64 = zip_entries.iter().map(|e| e.2).sum();
+        preflight_disk_check(store, &index, incoming_bytes, config)?;
 
         let total = zip_entries.len();
         for (idx, (rel_path, zip_idx, size, executable)) in zip_entries.into_iter().enumerate() {
@@ -316,26 +330,32 @@ fn ingest_file_bytes(
         });
     }
 
-    // Step 2: FastCDC chunking + measure reuse against existing CAS objects.
-    let cdc = FastCDC::new(
+    // Step 2: FastCDC chunking + parallel BLAKE3 hashing & existence check.
+    let raw_chunks: Vec<(usize, usize)> = FastCDC::new(
         data,
         config.cdc_min_size,
         config.cdc_avg_size,
         config.cdc_max_size,
-    );
-    let mut chunk_slices: Vec<(usize, usize, String)> = Vec::new();
+    )
+    .map(|c| (c.offset, c.length))
+    .collect();
+
+    let chunk_slices: Vec<(usize, usize, String, bool)> =
+        parallel_map_chunks(&raw_chunks, |&(offset, length)| {
+            let slice = &data[offset..offset + length];
+            let chash = blake3_hex(slice);
+            let exists = store.has_object(&chash)?;
+            Ok((offset, length, chash, exists))
+        })?;
+
     let mut reused_raw: u64 = 0;
     let mut new_raw: u64 = 0;
-
-    for chunk in cdc {
-        let slice = &data[chunk.offset..chunk.offset + chunk.length];
-        let chash = blake3_hex(slice);
-        if store.has_object(&chash)? {
-            reused_raw += chunk.length as u64;
+    for &(_, length, _, exists) in &chunk_slices {
+        if exists {
+            reused_raw += length as u64;
         } else {
-            new_raw += chunk.length as u64;
+            new_raw += length as u64;
         }
-        chunk_slices.push((chunk.offset, chunk.length, chash));
     }
 
     let reuse_ratio = if size > 0 {
@@ -460,20 +480,31 @@ fn ingest_file_bytes(
         }
     }
 
-    // Commit FastCDC chunks into CAS using the stratified probe's recommended zstd level.
-    let mut chunk_refs = Vec::with_capacity(chunk_slices.len());
-    for (offset, length, chash) in chunk_slices {
-        let slice = &data[offset..offset + length];
-        let stored = store.put_object_with_hash(&chash, slice, probe.zstd_level)?;
-        if !stored.already_existed {
-            stats.chunked_new_stored_bytes += stored.stored_size;
-        }
-        chunk_refs.push(ChunkRef {
-            object: stored.hash,
-            raw_size: length as u32,
-            stored_size: stored.stored_size as u32,
-            compressed: stored.compressed,
-        });
+    // Commit FastCDC chunks into CAS in parallel using the stratified probe's recommended zstd level.
+    let stored_chunks: Vec<(ChunkRef, u64)> =
+        parallel_map_chunks(&chunk_slices, |(offset, length, chash, _pre_existed)| {
+            let slice = &data[*offset..*offset + *length];
+            let stored = store.put_object_with_hash(chash, slice, probe.zstd_level)?;
+            let added = if stored.already_existed {
+                0
+            } else {
+                stored.stored_size
+            };
+            Ok((
+                ChunkRef {
+                    object: stored.hash,
+                    raw_size: *length as u32,
+                    stored_size: stored.stored_size as u32,
+                    compressed: stored.compressed,
+                },
+                added,
+            ))
+        })?;
+
+    let mut chunk_refs = Vec::with_capacity(stored_chunks.len());
+    for (cref, added) in stored_chunks {
+        stats.chunked_new_stored_bytes += added;
+        chunk_refs.push(cref);
     }
 
     stats.chunked_files += 1;
@@ -571,4 +602,85 @@ fn ingest_large_stream<R: Read>(
         executable,
         file_hash,
     })
+}
+
+/// Pre-flight free disk space check on the CAS filesystem.
+///
+/// - On an **initial ingest** (empty CAS), requires `incoming_bytes + min_free_headroom_bytes`
+///   so we fail fast before writing tens of gigabytes to a disk that cannot hold it.
+/// - On an **incremental ingest**, requires at least `min_free_headroom_bytes` (dedup typically
+///   shrinks incremental ingests dramatically, so we don't block when free space < full raw size).
+fn preflight_disk_check(
+    store: &LocalCasStore,
+    index: &CasFileIndex,
+    incoming_bytes: u64,
+    config: &IngestConfig,
+) -> Result<()> {
+    if !config.check_disk_space {
+        return Ok(());
+    }
+    let Some(avail) = available_disk_space(store.root()) else {
+        return Ok(());
+    };
+    let is_initial = index.by_file_hash.is_empty();
+    let required = if is_initial {
+        incoming_bytes.saturating_add(config.min_free_headroom_bytes)
+    } else {
+        config.min_free_headroom_bytes
+    };
+    if avail < required {
+        bail!(
+            "insufficient disk space on CAS filesystem '{}': available {:.2} GiB, required at least {:.2} GiB ({})",
+            store.root().display(),
+            avail as f64 / (1024.0 * 1024.0 * 1024.0),
+            required as f64 / (1024.0 * 1024.0 * 1024.0),
+            if is_initial {
+                "initial ingest needs space for full snapshot + headroom"
+            } else {
+                "below minimum free headroom"
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Map `items` in parallel using `std::thread::scope` (preserving input order)
+/// when there are enough items to amortize thread spawning; otherwise runs inline.
+fn parallel_map_chunks<T, R, F>(items: &[T], f: F) -> Result<Vec<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Result<R> + Sync,
+{
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
+    if workers <= 1 || items.len() < 8 {
+        return items.iter().map(f).collect();
+    }
+
+    let chunk_len = items.len().div_ceil(workers);
+    let results: Vec<Result<Vec<R>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk_len)
+            .map(|slice| {
+                let f_ref = &f;
+                s.spawn(move || slice.iter().map(f_ref).collect::<Result<Vec<R>>>())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("worker thread panicked during CAS chunking"))?
+            })
+            .collect()
+    });
+
+    let mut out = Vec::with_capacity(items.len());
+    for part in results {
+        out.extend(part?);
+    }
+    Ok(out)
 }

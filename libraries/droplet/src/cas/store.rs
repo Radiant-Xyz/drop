@@ -30,6 +30,29 @@ pub fn blake3_hex(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
+/// Query available disk space (in bytes) on the filesystem containing `path`.
+/// Returns `None` if unsupported on the current platform or if the syscall fails.
+pub fn available_disk_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc == 0 {
+            Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Result of storing an object in the CAS.
 #[derive(Debug, Clone)]
 pub struct StoredObject {
@@ -168,8 +191,15 @@ impl LocalCasStore {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow!("object path missing parent"))?;
-        fs::create_dir_all(parent)?;
+        if !parent.is_dir() {
+            fs::create_dir_all(parent)?;
+        }
 
+        // Write to a sibling temp file and atomically rename (`persist_noclobber`).
+        // We deliberately skip per-chunk `fsync()` here because flushing the drive
+        // write cache on 1M+ individual chunks turns an 80 GiB ingest into >1 hour;
+        // durability is enforced when committing the final `TreeManifest` and `refs.json`,
+        // and any incomplete `.tmp*` file from a crash is ignored and swept by `gc`.
         let mut tmp = NamedTempFile::new_in(parent)?;
         let mut header = [0u8; HEADER_LEN];
         header[0..4].copy_from_slice(OBJECT_MAGIC);
@@ -181,7 +211,6 @@ impl LocalCasStore {
         };
         tmp.write_all(&header)?;
         tmp.write_all(&payload)?;
-        tmp.as_file().sync_all()?;
 
         let stored_size = (HEADER_LEN + payload.len()) as u64;
         match tmp.persist_noclobber(&path) {
