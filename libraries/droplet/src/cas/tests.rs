@@ -509,3 +509,99 @@ fn test_preflight_disk_check_and_gc_temp_cleanup() {
     assert!(!leftover.exists(), "gc must sweep leftover .tmp files");
     assert!(gc_report.reclaimed_bytes >= 18);
 }
+
+#[test]
+fn test_repack_flattens_chains_and_retroactively_deltas_whole_files() {
+    use crate::cas::{RepackConfig, repack};
+
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+
+    // 1. Ingest two similar versions with delta DISABLED so both are stored as `Whole`.
+    let no_delta_cfg = IngestConfig {
+        max_delta_depth: 0,
+        whole_threshold_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    let v1_dir = tmp.path().join("v1");
+    let v2_dir = tmp.path().join("v2");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::create_dir_all(&v2_dir).unwrap();
+    let v1_bytes = make_simulated_binary(91, 400_000, 0);
+    let v2_bytes = make_simulated_binary(91, 400_000, 1);
+    fs::write(v1_dir.join("GameAssembly.dll"), &v1_bytes).unwrap();
+    fs::write(v2_dir.join("GameAssembly.dll"), &v2_bytes).unwrap();
+
+    let (t1, _) = ingest_snapshot(&store, &v1_dir, &no_delta_cfg, None, &[], |_, _, _| {}).unwrap();
+    let (t2, _) = ingest_snapshot(&store, &v2_dir, &no_delta_cfg, None, &[], |_, _, _| {}).unwrap();
+    let stats_before = cas_stats(&store).unwrap();
+    assert_eq!(stats_before.whole_recipes, 2);
+    assert_eq!(stats_before.delta_recipes, 0);
+
+    // Dry-run must report savings without mutating anything.
+    let dry = repack(
+        &store,
+        &RepackConfig {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.recipes_redeltaed, 1);
+    assert!(dry.estimated_bytes_saved > 100_000);
+    assert_eq!(cas_stats(&store).unwrap().delta_recipes, 0);
+
+    // Real repack converts the second Whole into a verified Delta and GC reclaims the old object.
+    let rep = repack(&store, &RepackConfig::default()).unwrap();
+    assert_eq!(rep.recipes_redeltaed, 1);
+    assert!(rep.gc_reclaimed_bytes > 100_000);
+    let stats_after = cas_stats(&store).unwrap();
+    assert_eq!(stats_after.delta_recipes, 1);
+    assert!(
+        stats_after.total_stored_object_bytes < stats_before.total_stored_object_bytes,
+        "repack must reduce total stored bytes"
+    );
+
+    // Deep fsck + checkout of both snapshots must succeed identically (tree_hashes unchanged!).
+    assert!(fsck(&store, true).unwrap().is_ok());
+    let out1 = tmp.path().join("out1");
+    let out2 = tmp.path().join("out2");
+    checkout_or_patch(&store, &t1, &out1, |_, _, _| {}).unwrap();
+    checkout_or_patch(&store, &t2, &out2, |_, _, _| {}).unwrap();
+    assert_eq!(fs::read(out1.join("GameAssembly.dll")).unwrap(), v1_bytes);
+    assert_eq!(fs::read(out2.join("GameAssembly.dll")).unwrap(), v2_bytes);
+
+    // 2. Build a deeper delta chain (depth 3) and verify repack(max_delta_depth=1) flattens it.
+    let deep_cfg = IngestConfig {
+        max_delta_depth: 6,
+        ..Default::default()
+    };
+    let mut last_tree = t2;
+    let mut last_bytes = v2_bytes;
+    for step in 2u8..5 {
+        let dir = tmp.path().join(format!("v{}", step + 1));
+        fs::create_dir_all(&dir).unwrap();
+        last_bytes = make_simulated_binary(91, 400_000, step);
+        fs::write(dir.join("GameAssembly.dll"), &last_bytes).unwrap();
+        let (t, _) = ingest_snapshot(&store, &dir, &deep_cfg, None, &[], |_, _, _| {}).unwrap();
+        last_tree = t;
+    }
+
+    let flatten_rep = repack(
+        &store,
+        &RepackConfig {
+            max_delta_depth: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(flatten_rep.chains_flattened >= 1);
+    assert!(fsck(&store, true).unwrap().is_ok());
+    let out_last = tmp.path().join("out_last");
+    checkout_or_patch(&store, &last_tree, &out_last, |_, _, _| {}).unwrap();
+    assert_eq!(
+        fs::read(out_last.join("GameAssembly.dll")).unwrap(),
+        last_bytes
+    );
+}

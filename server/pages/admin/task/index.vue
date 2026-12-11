@@ -278,6 +278,10 @@ const scheduledTasks: {
     name: "",
     description: "",
   },
+  "cas:repack": {
+    name: "",
+    description: "",
+  },
 };
 
 async function startTask(taskGroup: string) {

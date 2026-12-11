@@ -5,8 +5,8 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use droplet_rs::cas::{
-    IngestConfig, LocalCasStore, cas_stats, checkout_or_patch, fsck_with_progress, gc,
-    ingest_snapshot, rebuild_refs_from_trees,
+    IngestConfig, LocalCasStore, RepackConfig, cas_stats, checkout_or_patch, fsck_with_progress,
+    gc, ingest_snapshot, rebuild_refs_from_trees, repack_with_progress,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 
@@ -92,6 +92,24 @@ pub enum CasCommands {
         /// Path to the CAS store directory
         #[arg(short, long)]
         store: PathBuf,
+    },
+    /// Optimize delta chains and retroactively deduplicate stored files
+    Repack {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+        /// Maximum delta chain depth (chains deeper than this are flattened)
+        #[arg(long, default_value_t = 4)]
+        max_depth: u8,
+        /// Zstandard compression level for repacked deltas (1-22)
+        #[arg(long, default_value_t = 9)]
+        level: i32,
+        /// Preview potential savings without modifying recipes or objects
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip running garbage collection after repacking
+        #[arg(long)]
+        no_gc: bool,
     },
     /// Show CAS storage efficiency and recipe breakdown
     Stats {
@@ -352,6 +370,53 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                 report.removed_recipes,
                 report.removed_objects,
                 fmt_bytes(report.reclaimed_bytes)
+            );
+        }
+        CasCommands::Repack {
+            store: store_path,
+            max_depth,
+            level,
+            dry_run,
+            no_gc,
+        } => {
+            let start = Instant::now();
+            let store = LocalCasStore::open(&store_path)?;
+            let cfg = RepackConfig {
+                max_delta_depth: max_depth,
+                zstd_level: level,
+                dry_run,
+                run_gc: !no_gc,
+                ..Default::default()
+            };
+            let is_tty = std::io::stdout().is_terminal();
+            let mut last_pct: usize = usize::MAX;
+            let mut last_phase = String::new();
+            let report = repack_with_progress(&store, &cfg, |phase, done, total| {
+                let pct = if total == 0 { 100 } else { (done * 100) / total };
+                if phase != last_phase || pct != last_pct {
+                    last_phase = phase.to_string();
+                    last_pct = pct;
+                    if is_tty {
+                        print!("\rRepack [{phase}] {done}/{total} ({pct}%)   ");
+                        let _ = std::io::stdout().flush();
+                    } else {
+                        println!("Repack [{phase}] {done}/{total} ({pct}%)");
+                    }
+                }
+            })?;
+            if is_tty {
+                println!();
+            }
+            println!(
+                "Repack {}in {:.2}s: inspected {} recipes, flattened {} chains ({} promoted to whole), re-delta'd {} recipes, estimated savings {}, GC reclaimed {}.",
+                if report.dry_run { "(dry-run) " } else { "" },
+                start.elapsed().as_secs_f64(),
+                report.recipes_inspected,
+                report.chains_flattened,
+                report.recipes_promoted_to_whole,
+                report.recipes_redeltaed,
+                fmt_bytes(report.estimated_bytes_saved),
+                fmt_bytes(report.gc_reclaimed_bytes)
             );
         }
         CasCommands::DeleteSnapshot {

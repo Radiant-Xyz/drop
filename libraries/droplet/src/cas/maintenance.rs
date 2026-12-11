@@ -4,10 +4,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
-use droplet_types::{CasRefs, FileRecipe, FileRecipeRecord, SnapshotMeta};
+use droplet_types::{CasRefs, DeltaAlgo, FileRecipe, FileRecipeRecord, SnapshotMeta};
 
-use crate::cas::delta::{MAX_RECONSTRUCT_DEPTH, reconstruct_file_bytes};
-use crate::cas::store::{CasFileIndex, LocalCasStore};
+use crate::cas::delta::{
+    MAX_RECONSTRUCT_DEPTH, decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes,
+};
+use crate::cas::store::{CasFileIndex, LocalCasStore, blake3_hex};
 
 /// Integrity verification report returned by [`fsck`].
 #[derive(Debug, Clone, Default)]
@@ -430,4 +432,360 @@ pub fn cas_stats(store: &LocalCasStore) -> Result<CasStats> {
     }
 
     Ok(stats)
+}
+
+/// Configuration for [`repack`] / [`repack_with_progress`].
+#[derive(Debug, Clone)]
+pub struct RepackConfig {
+    /// Maximum allowed delta chain depth; chains deeper than this are flattened.
+    pub max_delta_depth: u8,
+    /// Zstandard compression level used when encoding/re-encoding deltas.
+    pub zstd_level: i32,
+    /// Minimum file size (bytes) eligible for retroactive delta packing.
+    pub min_delta_file_size: u64,
+    /// Maximum file size (bytes) eligible for single-file zstd dictionary delta packing.
+    pub max_delta_file_size: u64,
+    /// Require new delta object to be strictly smaller than `current_stored * min_savings_ratio`.
+    pub min_savings_ratio: f64,
+    /// Minimum absolute byte savings required before replacing a recipe.
+    pub min_savings_bytes: u64,
+    /// Compute potential savings without modifying recipes or objects.
+    pub dry_run: bool,
+    /// Run garbage collection after repacking to reclaim superseded objects.
+    pub run_gc: bool,
+}
+
+impl Default for RepackConfig {
+    fn default() -> Self {
+        Self {
+            max_delta_depth: 4,
+            zstd_level: 9,
+            min_delta_file_size: 16 * 1024,
+            max_delta_file_size: 256 * 1024 * 1024,
+            min_savings_ratio: 0.85,
+            min_savings_bytes: 4096,
+            dry_run: false,
+            run_gc: true,
+        }
+    }
+}
+
+/// Summary returned by [`repack`] / [`repack_with_progress`].
+#[derive(Debug, Clone, Default)]
+pub struct RepackReport {
+    pub recipes_inspected: usize,
+    pub chains_flattened: usize,
+    pub recipes_redeltaed: usize,
+    pub recipes_promoted_to_whole: usize,
+    pub estimated_bytes_saved: u64,
+    pub gc_reclaimed_bytes: u64,
+    pub dry_run: bool,
+}
+
+/// Walk a recipe's delta chain in `index`, returning `(depth, root_base_hash)`.
+/// Returns `None` if a cycle or missing base is encountered.
+fn resolve_chain_root(index: &CasFileIndex, start_hash: &str) -> Option<(u8, String)> {
+    let mut cur_hash = start_hash;
+    let mut depth = 0u8;
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(cur_hash.to_string()) || depth > MAX_RECONSTRUCT_DEPTH {
+            return None;
+        }
+        let rec = index.by_file_hash.get(cur_hash)?;
+        match &rec.recipe {
+            FileRecipe::Delta { base_file_hash, .. } => {
+                depth = depth.saturating_add(1);
+                cur_hash = base_file_hash.as_str();
+            }
+            _ => return Some((depth, cur_hash.to_string())),
+        }
+    }
+}
+
+/// Check whether setting `target_hash` -> `Delta(base = candidate_base)` would create
+/// a cycle or exceed `max_depth`.
+fn would_violate_chain(
+    index: &CasFileIndex,
+    target_hash: &str,
+    candidate_base: &str,
+    max_depth: u8,
+) -> bool {
+    if target_hash == candidate_base {
+        return true;
+    }
+    let mut cur = candidate_base;
+    let mut depth = 1u8;
+    let mut seen = HashSet::new();
+    seen.insert(target_hash.to_string());
+    while depth <= max_depth {
+        if !seen.insert(cur.to_string()) {
+            return true;
+        }
+        let Some(rec) = index.by_file_hash.get(cur) else {
+            return true;
+        };
+        match &rec.recipe {
+            FileRecipe::Delta { base_file_hash, .. } => {
+                depth = depth.saturating_add(1);
+                cur = base_file_hash.as_str();
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Optimize delta chains and retroactively deduplicate `Whole` recipes across the CAS store.
+///
+/// Every replacement is round-trip verified against its ground-truth BLAKE3 hash before
+/// atomically updating the recipe file. Snapshot `TreeManifest` hashes are never altered.
+pub fn repack(store: &LocalCasStore, cfg: &RepackConfig) -> Result<RepackReport> {
+    repack_with_progress(store, cfg, |_, _, _| {})
+}
+
+/// Same as [`repack`], with a progress callback `on_progress(phase, completed, total)`.
+pub fn repack_with_progress<F>(
+    store: &LocalCasStore,
+    cfg: &RepackConfig,
+    mut on_progress: F,
+) -> Result<RepackReport>
+where
+    F: FnMut(&str, usize, usize),
+{
+    let mut report = RepackReport {
+        dry_run: cfg.dry_run,
+        ..Default::default()
+    };
+
+    let mut index = store.build_file_index()?;
+    let all_hashes: Vec<String> = index.by_file_hash.keys().cloned().collect();
+    report.recipes_inspected = all_hashes.len();
+
+    // Map each file_hash to the filenames it appears under across all trees on disk.
+    let mut names_by_hash: HashMap<String, Vec<String>> = HashMap::new();
+    for thash in store.list_tree_hashes()? {
+        if let Ok(tree) = store.get_tree(&thash) {
+            for f in tree.files {
+                let fname = f
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&f.path)
+                    .to_ascii_lowercase();
+                let list = names_by_hash.entry(f.file_hash).or_default();
+                if !list.contains(&fname) {
+                    list.push(fname);
+                }
+            }
+        }
+    }
+
+    // Phase 1: Flatten delta chains deeper than `cfg.max_delta_depth`.
+    let deep_deltas: Vec<(String, String)> = all_hashes
+        .iter()
+        .filter_map(|h| {
+            let (depth, root) = resolve_chain_root(&index, h)?;
+            if depth > cfg.max_delta_depth {
+                Some((h.clone(), root))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let flatten_total = deep_deltas.len();
+    for (idx, (target_hash, root_hash)) in deep_deltas.into_iter().enumerate() {
+        let Some(target_rec) = index.by_file_hash.get(&target_hash).cloned() else {
+            continue;
+        };
+        let Some(root_rec) = index.by_file_hash.get(&root_hash).cloned() else {
+            continue;
+        };
+        let target_bytes = reconstruct_file_bytes(store, &index, &target_rec)?;
+        let root_bytes = reconstruct_file_bytes(store, &index, &root_rec)?;
+
+        let old_delta_size = match &target_rec.recipe {
+            FileRecipe::Delta { delta_stored_size, .. } => *delta_stored_size,
+            _ => target_rec.size,
+        };
+
+        // Try direct depth-1 delta against root base; if not worthwhile, promote to Whole.
+        let mut flattened_to_delta = false;
+        if target_rec.size <= cfg.max_delta_file_size
+            && root_rec.size <= cfg.max_delta_file_size
+            && !would_violate_chain(&index, &target_hash, &root_hash, cfg.max_delta_depth)
+        {
+            if let Ok(delta_bytes) = encode_zstd_patch(&root_bytes, &target_bytes, cfg.zstd_level) {
+                if (delta_bytes.len() as f64) < (target_bytes.len() as f64) * 0.75 {
+                    let verified = decode_zstd_patch(&root_bytes, &delta_bytes)?;
+                    if verified.len() as u64 == target_rec.size
+                        && blake3_hex(&verified) == target_rec.file_hash
+                    {
+                        let new_delta_size = delta_bytes.len() as u64;
+                        if !cfg.dry_run {
+                            // Delta bytes are already zstd-compressed, store raw.
+                            let stored = store.put_object(&delta_bytes, None)?;
+                            let updated = FileRecipeRecord {
+                                file_hash: target_rec.file_hash.clone(),
+                                size: target_rec.size,
+                                sketch: target_rec.sketch.clone(),
+                                recipe: FileRecipe::Delta {
+                                    algo: DeltaAlgo::ZstdPatch,
+                                    base_file_hash: root_hash.clone(),
+                                    delta_object: stored.hash,
+                                    delta_stored_size: stored.stored_size,
+                                    chain_depth: 1,
+                                },
+                            };
+                            store.put_recipe(&updated)?;
+                            index.by_file_hash.insert(target_hash.clone(), updated);
+                        }
+                        if old_delta_size > new_delta_size {
+                            report.estimated_bytes_saved += old_delta_size - new_delta_size;
+                        }
+                        report.chains_flattened += 1;
+                        flattened_to_delta = true;
+                    }
+                }
+            }
+        }
+
+        if !flattened_to_delta {
+            if !cfg.dry_run {
+                let stored = store.put_object(&target_bytes, Some(3))?;
+                let updated = FileRecipeRecord {
+                    file_hash: target_rec.file_hash.clone(),
+                    size: target_rec.size,
+                    sketch: target_rec.sketch.clone(),
+                    recipe: FileRecipe::Whole {
+                        object: stored.hash,
+                        stored_size: stored.stored_size,
+                        compressed: stored.compressed,
+                    },
+                };
+                store.put_recipe(&updated)?;
+                index.by_file_hash.insert(target_hash.clone(), updated);
+            }
+            report.chains_flattened += 1;
+            report.recipes_promoted_to_whole += 1;
+        }
+
+        on_progress("flatten", idx + 1, flatten_total);
+    }
+
+    // Phase 2: Retroactive delta packing for `Whole` recipes sharing a filename.
+    // Group eligible Whole recipes by filename; keep the largest (or first) as the Whole
+    // anchor and try delta-encoding the others against it.
+    let mut groups_by_name: HashMap<String, Vec<String>> = HashMap::new();
+    for (fhash, rec) in &index.by_file_hash {
+        if let FileRecipe::Whole { .. } = &rec.recipe {
+            if rec.size >= cfg.min_delta_file_size && rec.size <= cfg.max_delta_file_size {
+                if let Some(names) = names_by_hash.get(fhash) {
+                    for name in names {
+                        groups_by_name
+                            .entry(name.clone())
+                            .or_default()
+                            .push(fhash.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut scheduled_targets: HashSet<String> = HashSet::new();
+    for (_name, mut hashes) in groups_by_name {
+        hashes.sort();
+        hashes.dedup();
+        if hashes.len() < 2 {
+            continue;
+        }
+        // Choose the largest Whole file in the group as the anchor base (stable tie-break by hash).
+        hashes.sort_by(|a, b| {
+            let sa = index.by_file_hash.get(a).map(|r| r.size).unwrap_or(0);
+            let sb = index.by_file_hash.get(b).map(|r| r.size).unwrap_or(0);
+            sb.cmp(&sa).then_with(|| a.cmp(b))
+        });
+        let base_hash = hashes[0].clone();
+        for target_hash in hashes.into_iter().skip(1) {
+            if target_hash != base_hash && scheduled_targets.insert(target_hash.clone()) {
+                pairs.push((target_hash, base_hash.clone()));
+            }
+        }
+    }
+
+    let pair_total = pairs.len();
+    for (idx, (target_hash, base_hash)) in pairs.into_iter().enumerate() {
+        if would_violate_chain(&index, &target_hash, &base_hash, cfg.max_delta_depth) {
+            on_progress("redelta", idx + 1, pair_total);
+            continue;
+        }
+        let Some(target_rec) = index.by_file_hash.get(&target_hash).cloned() else {
+            on_progress("redelta", idx + 1, pair_total);
+            continue;
+        };
+        let Some(base_rec) = index.by_file_hash.get(&base_hash).cloned() else {
+            on_progress("redelta", idx + 1, pair_total);
+            continue;
+        };
+        let current_stored = match &target_rec.recipe {
+            FileRecipe::Whole { stored_size, .. } => *stored_size,
+            _ => {
+                on_progress("redelta", idx + 1, pair_total);
+                continue;
+            }
+        };
+
+        let target_bytes = reconstruct_file_bytes(store, &index, &target_rec)?;
+        let base_bytes = reconstruct_file_bytes(store, &index, &base_rec)?;
+
+        if let Ok(delta_bytes) = encode_zstd_patch(&base_bytes, &target_bytes, cfg.zstd_level) {
+            let new_size = delta_bytes.len() as u64;
+            let savings = current_stored.saturating_sub(new_size);
+            if savings >= cfg.min_savings_bytes
+                && (new_size as f64) < (current_stored as f64) * cfg.min_savings_ratio
+            {
+                let verified = decode_zstd_patch(&base_bytes, &delta_bytes)?;
+                if verified.len() as u64 == target_rec.size
+                    && blake3_hex(&verified) == target_rec.file_hash
+                {
+                    let base_depth = resolve_chain_root(&index, &base_hash)
+                        .map(|(d, _)| d)
+                        .unwrap_or(0);
+                    if !cfg.dry_run {
+                        let stored = store.put_object(&delta_bytes, None)?;
+                        let updated = FileRecipeRecord {
+                            file_hash: target_rec.file_hash.clone(),
+                            size: target_rec.size,
+                            sketch: target_rec.sketch.clone(),
+                            recipe: FileRecipe::Delta {
+                                algo: DeltaAlgo::ZstdPatch,
+                                base_file_hash: base_hash.clone(),
+                                delta_object: stored.hash,
+                                delta_stored_size: stored.stored_size,
+                                chain_depth: base_depth.saturating_add(1),
+                            },
+                        };
+                        store.put_recipe(&updated)?;
+                        index.by_file_hash.insert(target_hash.clone(), updated);
+                    }
+                    report.recipes_redeltaed += 1;
+                    report.estimated_bytes_saved += savings;
+                }
+            }
+        }
+
+        on_progress("redelta", idx + 1, pair_total);
+    }
+
+    // Phase 3: Reclaim superseded objects via GC unless skipped or dry-run.
+    if !cfg.dry_run && cfg.run_gc && (report.chains_flattened > 0 || report.recipes_redeltaed > 0) {
+        on_progress("gc", 0, 1);
+        let gc_report = gc(store)?;
+        report.gc_reclaimed_bytes = gc_report.reclaimed_bytes;
+        on_progress("gc", 1, 1);
+    }
+
+    Ok(report)
 }

@@ -32,6 +32,9 @@ export const taskGroups = {
   "cas:gc": {
     concurrency: false,
   },
+  "cas:repack": {
+    concurrency: false,
+  },
 } as const;
 
 export type TaskGroup = keyof typeof taskGroups;
