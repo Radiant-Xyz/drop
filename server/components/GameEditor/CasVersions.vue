@@ -495,7 +495,7 @@
       </div>
     </div>
 
-    <!-- Release Tracks (1-to-1 Channel Assignment) -->
+    <!-- Release Tracks (Ordered Snapshot Groups + Active Head) -->
     <div
       v-if="casState && casState.snapshots.length > 0"
       class="rounded-lg bg-zinc-950 border border-zinc-800 p-4 space-y-3"
@@ -503,8 +503,9 @@
       <div>
         <h3 class="text-base font-semibold">Release Tracks</h3>
         <p class="text-xs text-zinc-400">
-          Each track points to one active snapshot. Clients subscribed to a
-          track automatically update when you switch its target.
+          Group and order snapshots into release tracks. Each track points to
+          one active head snapshot that subscribed clients update to, and any
+          snapshot can belong to multiple tracks.
         </p>
       </div>
 
@@ -516,44 +517,154 @@
         <div
           v-for="track in casState.tracks"
           :key="track.name"
-          class="flex flex-wrap sm:flex-nowrap items-center gap-2 rounded bg-zinc-900/70 border border-zinc-800 px-3 py-2 text-sm"
+          class="rounded-md bg-zinc-900/70 border border-zinc-800 overflow-hidden"
         >
-          <span
-            class="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-blue-600/20 border border-blue-500/40 px-2.5 py-0.5 text-xs font-semibold text-blue-300 min-w-20 justify-center"
+          <div
+            class="flex flex-wrap sm:flex-nowrap items-center gap-2 px-3 py-2 text-sm"
           >
-            <span>{{ track.name }}</span>
-            <span
-              v-if="track.isDefault"
-              class="rounded-full bg-emerald-500/20 px-1.5 py-0.2 text-[10px] font-medium text-emerald-300"
+            <button
+              type="button"
+              class="shrink-0 inline-flex size-7 items-center justify-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              :title="
+                expandedTracks[track.name]
+                  ? 'Collapse track snapshots'
+                  : 'Expand track snapshots'
+              "
+              @click="toggleTrackExpanded(track.name)"
             >
-              Default
+              {{ expandedTracks[track.name] ? "▾" : "▸" }}
+            </button>
+            <span
+              class="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-blue-600/20 border border-blue-500/40 px-2.5 py-0.5 text-xs font-semibold text-blue-300 min-w-20 justify-center"
+            >
+              <span>{{ track.name }}</span>
+              <span
+                v-if="track.isDefault"
+                class="rounded-full bg-emerald-500/20 px-1.5 py-0.2 text-[10px] font-medium text-emerald-300"
+              >
+                Default
+              </span>
             </span>
-          </span>
-          <span class="text-zinc-500 text-xs shrink-0">&rarr;</span>
-          <UiSelect
-            class="min-w-0 flex-1 max-w-full"
-            :model-value="track.headTreeHash"
-            :options="snapshotSelectOptions"
-            :disabled="busy"
-            @change="(val) => onTrackTargetChange(track.name, val)"
-          />
-          <button
-            v-if="!track.isDefault"
-            type="button"
-            class="shrink-0 inline-flex min-h-9 items-center rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-200 ring-1 ring-inset ring-zinc-700 hover:bg-zinc-700 disabled:opacity-50"
-            :disabled="busy"
-            @click="setDefaultTrack(track.name)"
+            <span class="shrink-0 text-[11px] text-zinc-400">
+              ({{ track.snapshots.length }})
+            </span>
+            <span class="text-zinc-500 text-xs shrink-0">&rarr;</span>
+            <UiSelect
+              class="min-w-0 flex-1 max-w-full"
+              :model-value="track.headTreeHash"
+              :options="snapshotSelectOptions"
+              :disabled="busy"
+              @change="(val) => onTrackTargetChange(track.name, val)"
+            />
+            <button
+              v-if="!track.isDefault"
+              type="button"
+              class="shrink-0 inline-flex min-h-9 items-center rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-200 ring-1 ring-inset ring-zinc-700 hover:bg-zinc-700 disabled:opacity-50"
+              :disabled="busy"
+              @click="setDefaultTrack(track.name)"
+            >
+              Set Default
+            </button>
+            <button
+              type="button"
+              class="shrink-0 inline-flex min-h-9 items-center rounded-md px-2.5 py-1.5 text-xs font-medium text-red-400 hover:bg-red-950/60 hover:text-red-300 disabled:opacity-50"
+              :disabled="busy"
+              @click="removeTrack(track.name)"
+            >
+              Delete
+            </button>
+          </div>
+
+          <!-- Expanded Ordered Snapshots in Track -->
+          <div
+            v-if="expandedTracks[track.name]"
+            class="border-t border-zinc-800 bg-zinc-950/60 px-3 py-3 space-y-2.5"
           >
-            Set Default
-          </button>
-          <button
-            type="button"
-            class="shrink-0 inline-flex min-h-9 items-center rounded-md px-2.5 py-1.5 text-xs font-medium text-red-400 hover:bg-red-950/60 hover:text-red-300 disabled:opacity-50"
-            :disabled="busy"
-            @click="removeTrack(track.name)"
-          >
-            Delete
-          </button>
+            <div class="space-y-1.5">
+              <div
+                v-for="(entry, idx) in track.snapshots"
+                :key="entry.treeHash"
+                class="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 rounded bg-zinc-900/80 border border-zinc-800/80 px-2.5 py-1.5 text-xs"
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <div class="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      title="Move up"
+                      class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] leading-none text-zinc-300 hover:bg-zinc-700 disabled:opacity-30"
+                      :disabled="busy || idx === 0"
+                      @click="moveTrackSnapshot(track.name, idx, -1)"
+                    >
+                      ▲
+                    </button>
+                    <button
+                      type="button"
+                      title="Move down"
+                      class="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] leading-none text-zinc-300 hover:bg-zinc-700 disabled:opacity-30"
+                      :disabled="busy || idx === track.snapshots.length - 1"
+                      @click="moveTrackSnapshot(track.name, idx, 1)"
+                    >
+                      ▼
+                    </button>
+                  </div>
+                  <span class="font-medium text-zinc-100 truncate">
+                    {{ snapshotLabel(entry.treeHash) }}
+                  </span>
+                  <span
+                    v-if="entry.treeHash === track.headTreeHash"
+                    class="shrink-0 rounded-full bg-blue-600/25 border border-blue-500/40 px-2 py-0.5 text-[10px] font-semibold text-blue-300"
+                  >
+                    Head
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    v-if="entry.treeHash !== track.headTreeHash"
+                    type="button"
+                    class="rounded bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                    :disabled="busy"
+                    @click="onTrackTargetChange(track.name, entry.treeHash)"
+                  >
+                    Set as Head
+                  </button>
+                  <button
+                    v-if="entry.treeHash !== track.headTreeHash"
+                    type="button"
+                    class="rounded px-2 py-1 text-[11px] text-red-400 hover:bg-red-950/60 hover:text-red-300 disabled:opacity-50"
+                    :disabled="busy"
+                    @click="
+                      removeSnapshotFromTrack(track.name, entry.treeHash)
+                    "
+                  >
+                    Remove
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Add Snapshot to Track -->
+            <div
+              v-if="availableSnapshotsForTrack(track.name).length > 0"
+              class="flex flex-wrap items-center gap-2 pt-1"
+            >
+              <UiSelect
+                :model-value="addTrackSnapSelection[track.name] ?? ''"
+                class="min-w-0 flex-1 max-w-md"
+                :options="availableSnapshotsForTrack(track.name)"
+                placeholder="Associate another snapshot with this track..."
+                surface="dark"
+                @change="(val) => (addTrackSnapSelection[track.name] = val)"
+              />
+              <button
+                type="button"
+                class="shrink-0 inline-flex min-h-9 items-center rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-100 ring-1 ring-inset ring-zinc-700 hover:bg-zinc-700 disabled:opacity-50"
+                :disabled="busy || !addTrackSnapSelection[track.name]"
+                @click="addSnapshotToTrack(track.name)"
+              >
+                + Add to Track
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -589,13 +700,58 @@
       v-if="casState"
       class="rounded-lg bg-zinc-950 border border-zinc-800 p-4 space-y-3"
     >
-      <div>
-        <h3 class="text-base font-semibold">Snapshots &amp; Tags</h3>
-        <p class="text-xs text-zinc-400">
-          Click column headers to sort. Use the fixed
-          <strong>+ Tag</strong> button on the right to attach version tags to
-          any snapshot.
-        </p>
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 class="text-base font-semibold">Snapshots &amp; Tags</h3>
+          <p class="text-xs text-zinc-400">
+            Filter by track or click column headers to sort. Use the fixed
+            <strong>+ Tag</strong> button on the right to attach version tags to
+            any snapshot.
+          </p>
+        </div>
+        <div
+          v-if="casState.tracks.length > 0"
+          class="flex flex-wrap items-center gap-1.5"
+        >
+          <button
+            type="button"
+            :class="[
+              'rounded-full px-2.5 py-1 text-xs font-medium border transition-colors',
+              trackFilter === '__all__'
+                ? 'bg-blue-600/25 border-blue-500 text-blue-200'
+                : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-zinc-200',
+            ]"
+            @click="trackFilter = '__all__'"
+          >
+            All ({{ casState.snapshots.length }})
+          </button>
+          <button
+            v-for="t in casState.tracks"
+            :key="`filter-${t.name}`"
+            type="button"
+            :class="[
+              'rounded-full px-2.5 py-1 text-xs font-medium border transition-colors',
+              trackFilter === t.name
+                ? 'bg-blue-600/25 border-blue-500 text-blue-200'
+                : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-zinc-200',
+            ]"
+            @click="trackFilter = t.name"
+          >
+            {{ t.name }} ({{ t.snapshots.length }})
+          </button>
+          <button
+            type="button"
+            :class="[
+              'rounded-full px-2.5 py-1 text-xs font-medium border transition-colors',
+              trackFilter === '__unassigned__'
+                ? 'bg-blue-600/25 border-blue-500 text-blue-200'
+                : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-zinc-200',
+            ]"
+            @click="trackFilter = '__unassigned__'"
+          >
+            Unassigned
+          </button>
+        </div>
       </div>
 
       <div
@@ -692,12 +848,20 @@
                 <!-- Tags (plus read-only active track badges) -->
                 <td class="py-3 pr-4">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <!-- Read-only Track Indicators -->
+                    <!-- Read-only Track Indicators (solid = Head, outlined = Member) -->
                     <span
                       v-for="trackName in snap.tracks"
                       :key="`track-${trackName}`"
-                      class="inline-flex items-center rounded-full bg-blue-600/15 border border-blue-500/35 px-2 py-0.5 text-[11px] font-medium text-blue-300"
-                      :title="`Active release track '${trackName}' points here (manage in Release Tracks above)`"
+                      class="inline-flex items-center rounded-full bg-blue-600/20 border border-blue-500/45 px-2 py-0.5 text-[11px] font-semibold text-blue-200"
+                      :title="`Active head of release track '${trackName}'`"
+                    >
+                      {{ trackName }}
+                    </span>
+                    <span
+                      v-for="trackName in snap.memberTracks"
+                      :key="`member-${trackName}`"
+                      class="inline-flex items-center rounded-full bg-zinc-900 border border-blue-500/30 px-2 py-0.5 text-[11px] font-medium text-blue-300/75"
+                      :title="`Member of release track '${trackName}'`"
                     >
                       {{ trackName }}
                     </span>
@@ -722,7 +886,11 @@
 
                     <!-- Neutral hint when no tracks/tags -->
                     <span
-                      v-if="snap.tracks.length === 0 && snap.tags.length === 0"
+                      v-if="
+                        snap.tracks.length === 0 &&
+                        snap.memberTracks.length === 0 &&
+                        snap.tags.length === 0
+                      "
                       class="text-xs text-zinc-500"
                     >
                       &mdash;
@@ -830,6 +998,11 @@ interface CasGameResponse {
     headTreeHash: string;
     isDefault: boolean;
     updatedAt: string;
+    snapshots: Array<{
+      treeHash: string;
+      sortOrder: number;
+      addedAt: string;
+    }>;
   }>;
   tags: Array<{ name: string; treeHash: string; createdAt: string }>;
   stats: {
@@ -1016,14 +1189,108 @@ const newTrackHash = ref("");
 const activeTagHash = ref<string | null>(null);
 const inlineTagInput = ref("");
 const copiedHash = ref<string | null>(null);
+const expandedTracks = ref<Record<string, boolean>>({});
+const addTrackSnapSelection = ref<Record<string, string>>({});
+const trackFilter = ref<string>("__all__");
+
+function toggleTrackExpanded(trackName: string) {
+  expandedTracks.value = {
+    ...expandedTracks.value,
+    [trackName]: !expandedTracks.value[trackName],
+  };
+}
+
+function snapshotLabel(treeHash: string): string {
+  const found = snapshotOptions.value.find((s) => s.treeHash === treeHash);
+  return found ? found.label : `${treeHash.slice(0, 12)}…`;
+}
+
+function availableSnapshotsForTrack(trackName: string) {
+  if (!casState.value) return [];
+  const track = casState.value.tracks.find((t) => t.name === trackName);
+  const memberSet = new Set((track?.snapshots ?? []).map((s) => s.treeHash));
+  return snapshotSelectOptions.value.filter((opt) => !memberSet.has(opt.value));
+}
+
+async function addSnapshotToTrack(trackName: string) {
+  const treeHash = addTrackSnapSelection.value[trackName];
+  if (!treeHash) return;
+  busy.value = true;
+  errorMessage.value = null;
+  try {
+    await $fetch(
+      `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/tracks/${encodeURIComponent(trackName)}/snapshots`,
+      { method: "POST", body: { treeHash, setAsHead: false } },
+    );
+    addTrackSnapSelection.value[trackName] = "";
+    await refreshState();
+  } catch (err: unknown) {
+    errorMessage.value = String(err);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function removeSnapshotFromTrack(trackName: string, treeHash: string) {
+  busy.value = true;
+  errorMessage.value = null;
+  try {
+    await $fetch(
+      `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/tracks/${encodeURIComponent(trackName)}/snapshots/${encodeURIComponent(treeHash)}`,
+      { method: "DELETE" },
+    );
+    await refreshState();
+  } catch (err: unknown) {
+    errorMessage.value = String(err);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function moveTrackSnapshot(
+  trackName: string,
+  idx: number,
+  delta: -1 | 1,
+) {
+  if (!casState.value) return;
+  const track = casState.value.tracks.find((t) => t.name === trackName);
+  if (!track) return;
+  const targetIdx = idx + delta;
+  if (targetIdx < 0 || targetIdx >= track.snapshots.length) return;
+  const hashes = track.snapshots.map((s) => s.treeHash);
+  const [moved] = hashes.splice(idx, 1);
+  hashes.splice(targetIdx, 0, moved);
+
+  busy.value = true;
+  errorMessage.value = null;
+  try {
+    await $fetch(
+      `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/tracks/${encodeURIComponent(trackName)}/order`,
+      { method: "PUT", body: { treeHashes: hashes } },
+    );
+    await refreshState();
+  } catch (err: unknown) {
+    errorMessage.value = String(err);
+  } finally {
+    busy.value = false;
+  }
+}
 
 const sortedSnapshots = computed(() => {
   if (!casState.value) return [];
-  const tracksByHash = new Map<string, string[]>();
+  const headTracksByHash = new Map<string, string[]>();
+  const memberTracksByHash = new Map<string, string[]>();
   for (const t of casState.value.tracks) {
-    const arr = tracksByHash.get(t.headTreeHash) ?? [];
-    arr.push(t.name);
-    tracksByHash.set(t.headTreeHash, arr);
+    const headArr = headTracksByHash.get(t.headTreeHash) ?? [];
+    headArr.push(t.name);
+    headTracksByHash.set(t.headTreeHash, headArr);
+
+    for (const member of t.snapshots ?? []) {
+      if (member.treeHash === t.headTreeHash) continue;
+      const mArr = memberTracksByHash.get(member.treeHash) ?? [];
+      if (!mArr.includes(t.name)) mArr.push(t.name);
+      memberTracksByHash.set(member.treeHash, mArr);
+    }
   }
   const tagsByHash = new Map<string, string[]>();
   for (const t of casState.value.tags) {
@@ -1032,11 +1299,34 @@ const sortedSnapshots = computed(() => {
     tagsByHash.set(t.treeHash, arr);
   }
 
-  const enriched = casState.value.snapshots.map((s) => ({
+  let enriched = casState.value.snapshots.map((s) => ({
     ...s,
-    tracks: (tracksByHash.get(s.treeHash) ?? []).slice().sort(),
+    tracks: (headTracksByHash.get(s.treeHash) ?? []).slice().sort(),
+    memberTracks: (memberTracksByHash.get(s.treeHash) ?? []).slice().sort(),
     tags: (tagsByHash.get(s.treeHash) ?? []).slice().sort(),
   }));
+
+  if (trackFilter.value === "__unassigned__") {
+    enriched = enriched.filter(
+      (s) => s.tracks.length === 0 && s.memberTracks.length === 0,
+    );
+  } else if (trackFilter.value !== "__all__") {
+    const activeTrack = casState.value.tracks.find(
+      (t) => t.name === trackFilter.value,
+    );
+    const orderIndex = new Map<string, number>();
+    (activeTrack?.snapshots ?? []).forEach((m, i) =>
+      orderIndex.set(m.treeHash, i),
+    );
+    enriched = enriched.filter((s) => orderIndex.has(s.treeHash));
+    if (sortKey.value === "ingested" && sortDir.value === "desc") {
+      return enriched.sort(
+        (a, b) =>
+          (orderIndex.get(a.treeHash) ?? 9999) -
+          (orderIndex.get(b.treeHash) ?? 9999),
+      );
+    }
+  }
 
   const dir = sortDir.value === "asc" ? 1 : -1;
   return enriched.sort((a, b) => {

@@ -18,6 +18,11 @@ export default defineEventHandler(async (h3) => {
 
   const loc = await resolveGameCasLocation(gameId);
   await prisma.$executeRawUnsafe(
+    `DELETE FROM drop_cas.track_snapshots WHERE game_id = $1 AND tree_hash = $2`,
+    gameId,
+    treeHash,
+  );
+  await prisma.$executeRawUnsafe(
     `DELETE FROM drop_cas.tracks WHERE game_id = $1 AND head_tree_hash = $2`,
     gameId,
     treeHash,
