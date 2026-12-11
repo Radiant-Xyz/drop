@@ -175,13 +175,44 @@ export function useCasUploads() {
           );
         }
 
+        let prefetched: { offset: number; end: number; promise: Promise<ArrayBuffer> } | null =
+          null;
+
         while (true) {
           if (abortedJobs.has(job.id)) {
             throw new Error("Upload cancelled");
           }
-          const end = Math.min(job.totalSize, offset + UPLOAD_CHUNK_BYTES);
+          const end: number = Math.min(job.totalSize, offset + UPLOAD_CHUNK_BYTES);
           const isFinal = end >= job.totalSize;
-          const chunk = opts.file.slice(offset, end);
+
+          let chunk: Blob;
+          if (
+            prefetched &&
+            prefetched.offset === offset &&
+            prefetched.end === end
+          ) {
+            const buf = await prefetched.promise;
+            chunk = new Blob([buf]);
+            prefetched = null;
+          } else {
+            prefetched = null;
+            chunk = opts.file.slice(offset, end);
+          }
+
+          // Double-buffer: kick off reading the next 64 MiB chunk from disk/NAS
+          // while the current chunk is streaming over HTTP and flushing to Postgres.
+          if (!isFinal) {
+            const nextOffset: number = end;
+            const nextEnd: number = Math.min(
+              job.totalSize,
+              nextOffset + UPLOAD_CHUNK_BYTES,
+            );
+            prefetched = {
+              offset: nextOffset,
+              end: nextEnd,
+              promise: opts.file.slice(nextOffset, nextEnd).arrayBuffer(),
+            };
+          }
 
           let resumeHashes: { head?: string; tail?: string } | undefined;
           if (verifyResumeHashes) {
@@ -212,6 +243,7 @@ export function useCasUploads() {
             ) {
               offsetSyncRetries += 1;
               offset = err.expectedOffset;
+              prefetched = null;
               job.uploadedBytes = offset;
               job.progress =
                 job.totalSize > 0 ? (offset / job.totalSize) * 100 : 0;

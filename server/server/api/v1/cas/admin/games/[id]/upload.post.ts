@@ -137,7 +137,10 @@ export default defineEventHandler(async (h3) => {
     pipelineStarted = true;
     await pipeline(
       h3.node.req,
-      fs.createWriteStream(stagedPath, { flags: chunkOffset > 0 ? "a" : "w" }),
+      fs.createWriteStream(stagedPath, {
+        flags: chunkOffset > 0 ? "a" : "w",
+        highWaterMark: 4 * 1024 * 1024,
+      }),
     );
     const stat = await fsp.stat(stagedPath);
 
