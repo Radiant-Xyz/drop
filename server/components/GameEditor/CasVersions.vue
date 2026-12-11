@@ -43,11 +43,66 @@
         </button>
         <button
           type="button"
+          class="rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold hover:bg-zinc-700 disabled:opacity-50"
+          :disabled="busy"
+          @click="
+            showRepackConfirm = !showRepackConfirm;
+            showCleanupConfirm = false;
+          "
+        >
+          Optimize Storage
+        </button>
+        <button
+          type="button"
           class="rounded-md bg-amber-700/80 px-3 py-1.5 text-sm font-semibold hover:bg-amber-600 disabled:opacity-50"
           :disabled="busy"
-          @click="showCleanupConfirm = !showCleanupConfirm"
+          @click="
+            showCleanupConfirm = !showCleanupConfirm;
+            showRepackConfirm = false;
+          "
         >
           Clean Up Unused Data
+        </button>
+      </div>
+    </div>
+
+    <!-- Optimize Storage (Repack) Confirmation Panel -->
+    <div
+      v-if="showRepackConfirm"
+      class="rounded-lg border border-blue-600/70 bg-blue-950/35 p-4 space-y-3 text-sm"
+    >
+      <div class="space-y-1">
+        <h3 class="font-semibold text-blue-200">
+          Optimize Storage (Repack Deltas)?
+        </h3>
+        <p class="text-xs text-zinc-300 leading-relaxed">
+          Flattens deep delta chains and retroactively deduplicates similar
+          whole-stored files across snapshots using stronger Zstandard delta
+          compression, then reclaims superseded objects.
+        </p>
+        <p class="text-xs text-zinc-400">
+          Every replaced recipe is round-trip verified against its BLAKE3 hash
+          before updating, and snapshot hashes never change. You can cancel the
+          task at any time.
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          class="rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-zinc-700"
+          :disabled="busy"
+          @click="showRepackConfirm = false"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          class="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+          :disabled="busy"
+          @click="triggerRepack"
+        >
+          Start Optimization
         </button>
       </div>
     </div>
@@ -464,9 +519,15 @@
           class="flex flex-wrap sm:flex-nowrap items-center gap-2 rounded bg-zinc-900/70 border border-zinc-800 px-3 py-2 text-sm"
         >
           <span
-            class="shrink-0 inline-flex items-center rounded-full bg-blue-600/20 border border-blue-500/40 px-2.5 py-0.5 text-xs font-semibold text-blue-300 min-w-20 justify-center"
+            class="shrink-0 inline-flex items-center gap-1.5 rounded-full bg-blue-600/20 border border-blue-500/40 px-2.5 py-0.5 text-xs font-semibold text-blue-300 min-w-20 justify-center"
           >
-            {{ track.name }}
+            <span>{{ track.name }}</span>
+            <span
+              v-if="track.isDefault"
+              class="rounded-full bg-emerald-500/20 px-1.5 py-0.2 text-[10px] font-medium text-emerald-300"
+            >
+              Default
+            </span>
           </span>
           <span class="text-zinc-500 text-xs shrink-0">&rarr;</span>
           <UiSelect
@@ -477,8 +538,17 @@
             @change="(val) => onTrackTargetChange(track.name, val)"
           />
           <button
+            v-if="!track.isDefault"
             type="button"
-            class="shrink-0 rounded px-2 py-1 text-xs text-red-400 hover:bg-red-950/60 hover:text-red-300 disabled:opacity-50"
+            class="shrink-0 inline-flex min-h-9 items-center rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-200 ring-1 ring-inset ring-zinc-700 hover:bg-zinc-700 disabled:opacity-50"
+            :disabled="busy"
+            @click="setDefaultTrack(track.name)"
+          >
+            Set Default
+          </button>
+          <button
+            type="button"
+            class="shrink-0 inline-flex min-h-9 items-center rounded-md px-2.5 py-1.5 text-xs font-medium text-red-400 hover:bg-red-950/60 hover:text-red-300 disabled:opacity-50"
             :disabled="busy"
             @click="removeTrack(track.name)"
           >
@@ -755,7 +825,12 @@ interface CasGameResponse {
     fileCount: number;
     createdAt: string;
   }>;
-  tracks: Array<{ name: string; headTreeHash: string; updatedAt: string }>;
+  tracks: Array<{
+    name: string;
+    headTreeHash: string;
+    isDefault: boolean;
+    updatedAt: string;
+  }>;
   tags: Array<{ name: string; treeHash: string; createdAt: string }>;
   stats: {
     snapshotCount: number;
@@ -795,6 +870,7 @@ const isTaskRunning = computed(
 );
 const cancellingTask = ref(false);
 const showCleanupConfirm = ref(false);
+const showRepackConfirm = ref(false);
 const recentTaskLogs = computed(() => {
   const logs = activeTask.value?.log ?? [];
   return logs.slice(-50);
@@ -1182,6 +1258,22 @@ async function createTrack() {
   newTrackName.value = "";
 }
 
+async function setDefaultTrack(name: string) {
+  busy.value = true;
+  errorMessage.value = null;
+  try {
+    await $fetch(
+      `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/tracks/${encodeURIComponent(name)}/default`,
+      { method: "POST" },
+    );
+    await refreshState();
+  } catch (err: unknown) {
+    errorMessage.value = String(err);
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function removeTrack(name: string) {
   busy.value = true;
   errorMessage.value = null;
@@ -1235,6 +1327,23 @@ async function removeTag(name: string) {
       { method: "DELETE" },
     );
     await refreshState();
+  } catch (err: unknown) {
+    errorMessage.value = String(err);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function triggerRepack() {
+  showRepackConfirm.value = false;
+  busy.value = true;
+  errorMessage.value = null;
+  try {
+    const { taskId } = await $fetch<{ taskId: string }>(
+      `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/repack`,
+      { method: "POST" },
+    );
+    attachTask(taskId, "CAS storage optimization (repack)");
   } catch (err: unknown) {
     errorMessage.value = String(err);
   } finally {

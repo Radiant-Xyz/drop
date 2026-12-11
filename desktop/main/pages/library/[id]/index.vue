@@ -851,7 +851,12 @@ interface CasGameInfo {
     fileCount: number;
     createdAt: string;
   }>;
-  tracks: Array<{ name: string; headTreeHash: string; updatedAt: string }>;
+  tracks: Array<{
+    name: string;
+    headTreeHash: string;
+    isDefault?: boolean;
+    updatedAt: string;
+  }>;
   tags: Array<{ name: string; treeHash: string; createdAt: string }>;
 }
 
@@ -937,9 +942,13 @@ const casVersionOptions = computed<CasSelectableVersion[]>(() => {
   for (const t of casInfo.value.tracks) {
     const sz = sizeByHash.get(t.headTreeHash) ?? 0;
     const tagHint = tagByHash.get(t.headTreeHash);
+    const metaParts: string[] = [];
+    if (t.isDefault) metaParts.push("Default");
+    if (tagHint) metaParts.push(tagHint);
+    const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(", ")})` : "";
     opts.push({
       key: `track:${t.name}`,
-      label: `Track: ${t.name}${tagHint ? ` (${tagHint})` : ""} — ${fmtSize(sz)}`,
+      label: `Track: ${t.name}${metaSuffix} — ${fmtSize(sz)}`,
       treeHash: t.headTreeHash,
       refKind: "track",
       refName: t.name,

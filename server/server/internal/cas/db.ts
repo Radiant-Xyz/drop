@@ -13,6 +13,7 @@ export interface CasTrackRow {
   game_id: string;
   name: string;
   head_tree_hash: string;
+  is_default: boolean;
   updated_at: Date;
 }
 
@@ -68,9 +69,15 @@ export async function ensureCasSchema(): Promise<void> {
       game_id        TEXT NOT NULL,
       name           TEXT NOT NULL,
       head_tree_hash TEXT NOT NULL,
+      is_default     BOOLEAN NOT NULL DEFAULT FALSE,
       updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
       PRIMARY KEY (game_id, name)
     );
+  `);
+
+  await prisma.$executeRawUnsafe(`
+    ALTER TABLE drop_cas.tracks
+      ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE;
   `);
 
   await prisma.$executeRawUnsafe(`
@@ -193,10 +200,15 @@ export async function upsertCasTrack(
   headTreeHash: string,
 ): Promise<void> {
   await ensureCasSchema();
+  const existingDefault = await prisma.$queryRawUnsafe<Array<{ name: string }>>(
+    `SELECT name FROM drop_cas.tracks WHERE game_id = $1 AND is_default = TRUE LIMIT 1`,
+    gameId,
+  );
+  const shouldBeDefault = existingDefault.length === 0;
   await prisma.$executeRawUnsafe(
     `
-    INSERT INTO drop_cas.tracks (game_id, name, head_tree_hash, updated_at)
-    VALUES ($1, $2, $3, now())
+    INSERT INTO drop_cas.tracks (game_id, name, head_tree_hash, is_default, updated_at)
+    VALUES ($1, $2, $3, $4, now())
     ON CONFLICT (game_id, name) DO UPDATE SET
       head_tree_hash = EXCLUDED.head_tree_hash,
       updated_at     = now()
@@ -204,7 +216,33 @@ export async function upsertCasTrack(
     gameId,
     name,
     headTreeHash,
+    shouldBeDefault,
   );
+}
+
+export async function setDefaultCasTrack(
+  gameId: string,
+  name: string,
+): Promise<boolean> {
+  await ensureCasSchema();
+  const found = await prisma.$queryRawUnsafe<Array<{ name: string }>>(
+    `SELECT name FROM drop_cas.tracks WHERE game_id = $1 AND name = $2 LIMIT 1`,
+    gameId,
+    name,
+  );
+  if (found.length === 0) return false;
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(
+      `UPDATE drop_cas.tracks SET is_default = FALSE WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `UPDATE drop_cas.tracks SET is_default = TRUE, updated_at = now() WHERE game_id = $1 AND name = $2`,
+      gameId,
+      name,
+    );
+  });
+  return true;
 }
 
 export async function deleteCasTrack(
@@ -212,11 +250,27 @@ export async function deleteCasTrack(
   name: string,
 ): Promise<void> {
   await ensureCasSchema();
-  await prisma.$executeRawUnsafe(
-    `DELETE FROM drop_cas.tracks WHERE game_id = $1 AND name = $2`,
+  const deleted = await prisma.$queryRawUnsafe<Array<{ is_default: boolean }>>(
+    `DELETE FROM drop_cas.tracks WHERE game_id = $1 AND name = $2 RETURNING is_default`,
     gameId,
     name,
   );
+  if (deleted[0]?.is_default) {
+    await prisma.$executeRawUnsafe(
+      `
+      UPDATE drop_cas.tracks
+      SET is_default = TRUE
+      WHERE game_id = $1
+        AND name = (
+          SELECT name FROM drop_cas.tracks
+          WHERE game_id = $1
+          ORDER BY name ASC
+          LIMIT 1
+        )
+      `,
+      gameId,
+    );
+  }
 }
 
 export async function upsertCasTag(
@@ -477,7 +531,12 @@ export async function listCasGameState(gameId: string): Promise<{
     fileCount: number;
     createdAt: string;
   }>;
-  tracks: Array<{ name: string; headTreeHash: string; updatedAt: string }>;
+  tracks: Array<{
+    name: string;
+    headTreeHash: string;
+    isDefault: boolean;
+    updatedAt: string;
+  }>;
   tags: Array<{ name: string; treeHash: string; createdAt: string }>;
   launches: CasGameLaunchItem[];
   launchProfiles: CasLaunchProfileItem[];
@@ -494,10 +553,10 @@ export async function listCasGameState(gameId: string): Promise<{
       gameId,
     ),
     prisma.$queryRawUnsafe<CasTrackRow[]>(
-      `SELECT game_id, name, head_tree_hash, updated_at
+      `SELECT game_id, name, head_tree_hash, is_default, updated_at
        FROM drop_cas.tracks
        WHERE game_id = $1
-       ORDER BY name ASC`,
+       ORDER BY is_default DESC, name ASC`,
       gameId,
     ),
     prisma.$queryRawUnsafe<CasTagRow[]>(
@@ -513,6 +572,8 @@ export async function listCasGameState(gameId: string): Promise<{
   const defaultProfile =
     launchCfg.profiles.find((p) => p.isDefault) ?? launchCfg.profiles[0];
 
+  const hasExplicitDefaultTrack = tracks.some((t) => Boolean(t.is_default));
+
   return {
     snapshots: snapshots.map((s) => ({
       treeHash: s.tree_hash,
@@ -521,9 +582,10 @@ export async function listCasGameState(gameId: string): Promise<{
       fileCount: s.file_count,
       createdAt: new Date(s.created_at).toISOString(),
     })),
-    tracks: tracks.map((t) => ({
+    tracks: tracks.map((t, idx) => ({
       name: t.name,
       headTreeHash: t.head_tree_hash,
+      isDefault: hasExplicitDefaultTrack ? Boolean(t.is_default) : idx === 0,
       updatedAt: new Date(t.updated_at).toISOString(),
     })),
     tags: tags.map((t) => ({

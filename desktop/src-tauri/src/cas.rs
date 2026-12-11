@@ -50,6 +50,8 @@ pub struct CasSnapshotInfo {
 pub struct CasTrackInfo {
     pub name: String,
     pub head_tree_hash: String,
+    #[serde(default)]
+    pub is_default: bool,
     pub updated_at: String,
 }
 
