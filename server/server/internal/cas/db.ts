@@ -109,6 +109,24 @@ export async function ensureCasSchema(): Promise<void> {
     );
   `);
 
+  await prisma.$executeRawUnsafe(`
+    CREATE TABLE IF NOT EXISTS drop_cas.game_launches (
+      launch_id       TEXT PRIMARY KEY,
+      game_id         TEXT NOT NULL,
+      name            TEXT NOT NULL,
+      command         TEXT NOT NULL,
+      platform        TEXT NOT NULL,
+      umu_id_override TEXT,
+      sort_order      INTEGER NOT NULL DEFAULT 0,
+      created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  `);
+
+  await prisma.$executeRawUnsafe(`
+    CREATE INDEX IF NOT EXISTS idx_drop_cas_game_launches_game_id
+      ON drop_cas.game_launches (game_id, sort_order ASC);
+  `);
+
   initialized = true;
 }
 
@@ -201,6 +219,78 @@ export async function deleteCasTag(
   );
 }
 
+export interface CasGameLaunchItem {
+  launchId: string;
+  name: string;
+  command: string;
+  platform: "Windows" | "Linux" | "macOS";
+  umuIdOverride: string | null;
+}
+
+export async function listCasGameLaunches(
+  gameId: string,
+): Promise<CasGameLaunchItem[]> {
+  await ensureCasSchema();
+  const rows = await prisma.$queryRawUnsafe<
+    Array<{
+      launch_id: string;
+      name: string;
+      command: string;
+      platform: string;
+      umu_id_override: string | null;
+    }>
+  >(
+    `SELECT launch_id, name, command, platform, umu_id_override
+     FROM drop_cas.game_launches
+     WHERE game_id = $1
+     ORDER BY sort_order ASC, created_at ASC`,
+    gameId,
+  );
+  return rows.map((r) => ({
+    launchId: r.launch_id,
+    name: r.name,
+    command: r.command,
+    platform:
+      r.platform === "Linux" || r.platform === "macOS" ? r.platform : "Windows",
+    umuIdOverride: r.umu_id_override,
+  }));
+}
+
+export async function replaceCasGameLaunches(
+  gameId: string,
+  launches: Array<{
+    launchId: string;
+    name: string;
+    command: string;
+    platform: "Windows" | "Linux" | "macOS";
+    umuIdOverride?: string | null;
+  }>,
+): Promise<CasGameLaunchItem[]> {
+  await ensureCasSchema();
+  await prisma.$executeRawUnsafe(
+    `DELETE FROM drop_cas.game_launches WHERE game_id = $1`,
+    gameId,
+  );
+  for (let i = 0; i < launches.length; i++) {
+    const l = launches[i];
+    await prisma.$executeRawUnsafe(
+      `
+      INSERT INTO drop_cas.game_launches
+        (launch_id, game_id, name, command, platform, umu_id_override, sort_order)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `,
+      l.launchId,
+      gameId,
+      l.name,
+      l.command,
+      l.platform,
+      l.umuIdOverride ?? null,
+      i,
+    );
+  }
+  return listCasGameLaunches(gameId);
+}
+
 export async function listCasGameState(gameId: string): Promise<{
   snapshots: Array<{
     treeHash: string;
@@ -211,10 +301,11 @@ export async function listCasGameState(gameId: string): Promise<{
   }>;
   tracks: Array<{ name: string; headTreeHash: string; updatedAt: string }>;
   tags: Array<{ name: string; treeHash: string; createdAt: string }>;
+  launches: CasGameLaunchItem[];
 }> {
   await ensureCasSchema();
 
-  const [snapshots, tracks, tags] = await Promise.all([
+  const [snapshots, tracks, tags, launches] = await Promise.all([
     prisma.$queryRawUnsafe<CasSnapshotRow[]>(
       `SELECT tree_hash, game_id, source_name, total_size::text AS total_size, file_count, created_at
        FROM drop_cas.snapshots
@@ -236,6 +327,7 @@ export async function listCasGameState(gameId: string): Promise<{
        ORDER BY created_at DESC`,
       gameId,
     ),
+    listCasGameLaunches(gameId),
   ]);
 
   return {
@@ -256,6 +348,7 @@ export async function listCasGameState(gameId: string): Promise<{
       treeHash: t.tree_hash,
       createdAt: new Date(t.created_at).toISOString(),
     })),
+    launches,
   };
 }
 

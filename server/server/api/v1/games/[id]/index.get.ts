@@ -85,9 +85,18 @@ export default defineEventHandler(async (h3) => {
     ),
   );
 
-  if (sizes.length === 0) {
+  const platforms = new Set(
+    game
+      .versions!.map((v) => [
+        ...v.setups.map((v) => v.platform),
+        ...v.launches.map((v) => v.platform),
+      ])
+      .flat(),
+  );
+
+  if (sizes.length === 0 || platforms.size === 0) {
     const cas = await listCasGameState(game.id);
-    if (cas.snapshots.length > 0) {
+    if (sizes.length === 0 && cas.snapshots.length > 0) {
       const snapByHash = new Map(cas.snapshots.map((s) => [s.treeHash, s]));
       const seen = new Set<string>();
       const casSizes: Array<{
@@ -118,16 +127,12 @@ export default defineEventHandler(async (h3) => {
       }
       sizes = casSizes;
     }
+    if (platforms.size === 0) {
+      for (const launch of cas.launches) {
+        platforms.add(launch.platform);
+      }
+    }
   }
-
-  const platforms = new Set(
-    game
-      .versions!.map((v) => [
-        ...v.setups.map((v) => v.platform),
-        ...v.launches.map((v) => v.platform),
-      ])
-      .flat(),
-  );
 
   const gameV: Omit<typeof game, "versions"> = game;
 

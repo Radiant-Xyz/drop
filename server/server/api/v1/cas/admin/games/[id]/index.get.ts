@@ -4,6 +4,7 @@ import {
   listStagedUploadsForGame,
 } from "~/server/internal/cas/db";
 import {
+  detectCasExecutables,
   getOrComputeGameCasStats,
   syncGameRefsToDb,
   validateGameId,
@@ -22,9 +23,15 @@ export default defineEventHandler(async (h3) => {
     listStagedUploadsForGame(gameId),
   ]);
 
+  const latestTreeHash = state.snapshots[0]?.treeHash;
+  const detectedExecutables = latestTreeHash
+    ? await detectCasExecutables(gameId, latestTreeHash)
+    : [];
+
   return {
     ...state,
     stats,
     stagedUploads,
+    detectedExecutables,
   };
 });

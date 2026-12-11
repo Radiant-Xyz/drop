@@ -458,6 +458,43 @@ export async function syncGameRefsToDb(
   }
 }
 
+/**
+ * Inspect a snapshot's `TreeManifest` to suggest candidate launch executables
+ * (`.exe`, `.sh`, `.AppImage`, `.x86_64`, or unix-executable files), sorted
+ * with shallowest paths first.
+ */
+export async function detectCasExecutables(
+  gameId: string,
+  treeHash: string,
+): Promise<string[]> {
+  try {
+    const raw = await readCasTreeJson(gameId, treeHash);
+    const parsed = JSON.parse(raw.toString("utf8")) as {
+      files?: Array<{ path: string; executable?: boolean }>;
+    };
+    const candidates: Array<{ depth: number; path: string }> = [];
+    for (const f of parsed.files ?? []) {
+      const p = f.path;
+      const lower = p.toLowerCase();
+      const depth = p.split("/").length;
+      if (depth > 4) continue;
+      const isExec =
+        lower.endsWith(".exe") ||
+        lower.endsWith(".sh") ||
+        lower.endsWith(".appimage") ||
+        lower.endsWith(".x86_64") ||
+        Boolean(f.executable);
+      if (isExec) {
+        candidates.push({ depth, path: p });
+      }
+    }
+    candidates.sort((a, b) => a.depth - b.depth || a.path.localeCompare(b.path));
+    return candidates.slice(0, 60).map((c) => c.path);
+  } catch {
+    return [];
+  }
+}
+
 /** Sweep expired staged upload archives (> 48h old) on startup. */
 export async function sweepExpiredStagedUploads(ttlHours = 48): Promise<void> {
   try {
