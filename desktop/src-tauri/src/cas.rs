@@ -444,15 +444,23 @@ fn upsert_cas_game_version_in_db(
     rec: &CasInstalledRecord,
     launches_override: Option<&[CasLaunchInfo]>,
     update_available_override: Option<bool>,
+    enable_updates_override: Option<bool>,
 ) -> (GameDownloadStatus, GameVersion) {
     let version_id = cas_version_id(game_id);
     let mut db = borrow_db_mut_checked();
 
     let existing_version = db.applications.game_versions.get(&version_id).cloned();
-    let user_configuration = existing_version
+    let mut user_configuration = existing_version
         .as_ref()
         .map(|v| v.user_configuration.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            let mut cfg = database::models::data::UserConfiguration::default();
+            cfg.enable_updates = rec.ref_kind == "track";
+            cfg
+        });
+    if let Some(enable) = enable_updates_override {
+        user_configuration.enable_updates = enable;
+    }
 
     let launches: Vec<LaunchConfiguration> = match launches_override {
         Some(list) => list
@@ -493,11 +501,17 @@ fn upsert_cas_game_version_in_db(
         _ => false,
     };
 
+    let effective_update_available = if game_version.user_configuration.enable_updates {
+        update_available_override.unwrap_or(prev_update_available)
+    } else {
+        false
+    };
+
     let status = GameDownloadStatus::Installed {
         install_type: InstalledGameType::Installed,
         version_id: version_id.clone(),
         install_dir: rec.install_dir.clone(),
-        update_available: update_available_override.unwrap_or(prev_update_available),
+        update_available: effective_update_available,
     };
 
     db.applications
@@ -523,7 +537,7 @@ fn restore_persisted_cas_status(app: &AppHandle, game_id: &str) {
     let installs = load_cas_installs();
     match installs.get(game_id) {
         Some(rec) if Path::new(&rec.install_dir).exists() => {
-            let (status, gv) = upsert_cas_game_version_in_db(game_id, rec, None, None);
+            let (status, gv) = upsert_cas_game_version_in_db(game_id, rec, None, None, None);
             sync_cas_game_status(app, game_id, status, Some(gv));
         }
         _ => {
@@ -543,7 +557,7 @@ pub fn sync_all_cas_statuses_on_startup() {
     let mut missing = Vec::new();
     for (game_id, rec) in &installs {
         if Path::new(&rec.install_dir).exists() {
-            let _ = upsert_cas_game_version_in_db(game_id, rec, None, None);
+            let _ = upsert_cas_game_version_in_db(game_id, rec, None, None, None);
         } else {
             missing.push(game_id.clone());
         }
@@ -801,6 +815,7 @@ fn spawn_cas_download(
                     &rec,
                     server_launches.as_deref(),
                     Some(false),
+                    Some(rec.ref_kind == "track"),
                 );
                 sync_cas_game_status(&app_handle, &game_id, status, Some(gv));
             }
@@ -888,6 +903,7 @@ pub async fn check_cas_game_update(
         rec,
         Some(&resolved_launches),
         Some(next_update_available),
+        None,
     );
     sync_cas_game_status(app_handle, game_id, status, Some(gv));
     emit_cas_game_state(app_handle, game_id);
@@ -937,6 +953,7 @@ pub async fn fetch_cas_game_info(
             rec,
             Some(&resolved_launches),
             Some(update_avail),
+            None,
         );
         sync_cas_game_status(&app_handle, &game_id, status, Some(gv));
     }

@@ -35,7 +35,8 @@
           <div
             v-if="
               isCasGame
-                ? casState?.installed?.refKind !== 'track'
+                ? casState?.installed?.refKind !== 'track' ||
+                  !version?.userConfiguration?.enableUpdates
                 : !version?.userConfiguration?.enableUpdates
             "
             class="absolute mt-1 inline-flex items-center gap-x-1 text-xs text-zinc-400"
@@ -102,14 +103,6 @@
             @click="() => (isCasGame ? updateCasTrack() : installFlow())"
           >
             Update <ArrowDownTrayIcon class="size-5" />
-          </button>
-          <button
-            v-if="isCasGame && casState?.installed"
-            type="button"
-            class="transition-transform duration-300 hover:scale-105 active:scale-95 inline-flex items-center rounded-md bg-zinc-800/50 px-4 font-semibold text-zinc-200 shadow-xl backdrop-blur-sm hover:bg-zinc-800/80 uppercase font-display text-sm"
-            @click="() => installFlow()"
-          >
-            Switch Version
           </button>
           <NuxtLink
             class="transition-transform duration-300 hover:scale-105 active:scale-95 inline-flex items-center rounded-md bg-zinc-800/50 px-6 font-semibold text-white shadow-xl backdrop-blur-sm hover:bg-zinc-800/80 uppercase font-display"
@@ -300,16 +293,33 @@
                           'track'
                         "
                       >
-                        Following track "{{
-                          casVersionOptions[selectedCasOptionIdx]?.refName
-                        }}" will notify you when a new build is released on this
-                        track. Only changed chunks are downloaded.
+                        <template
+                          v-if="
+                            casState?.installed &&
+                            (casState.installed.refKind !== 'track' ||
+                              !version?.userConfiguration?.enableUpdates)
+                          "
+                        >
+                          Switching to track "{{
+                            casVersionOptions[selectedCasOptionIdx]?.refName
+                          }}" will re-enable automatic update checks and notify
+                          you when a new build is released on this track. Only
+                          changed chunks are downloaded.
+                        </template>
+                        <template v-else>
+                          Following track "{{
+                            casVersionOptions[selectedCasOptionIdx]?.refName
+                          }}" will automatically check for updates and notify
+                          you when a new build is released on this track. Only
+                          changed chunks are downloaded.
+                        </template>
                       </template>
                       <template v-else>
                         This game will be pinned to "{{
                           casVersionOptions[selectedCasOptionIdx]?.refName
-                        }}". You can switch versions or tracks at any time with
-                        incremental patching.
+                        }}" with automatic update checks disabled. You can
+                        switch to a release track at any time with incremental
+                        patching.
                       </template>
                     </p>
                   </div>
@@ -734,6 +744,7 @@
     "
     v-model="configureModalOpen"
     :game-id="game.id"
+    :updates-locked-reason="casUpdatesLockedReason"
   />
 
   <Transition
@@ -880,6 +891,7 @@ interface CasSelectableVersion {
   treeHash: string;
   refKind: "track" | "tag" | "snapshot";
   refName: string;
+  isInstalled: boolean;
 }
 
 const route = useRoute();
@@ -939,10 +951,15 @@ const casVersionOptions = computed<CasSelectableVersion[]>(() => {
   const fmtSize = (bytes: number) =>
     `${formatKilobytes(bytes / 1000)}B`;
 
+  const installed = casState.value?.installed;
+
   for (const t of casInfo.value.tracks) {
     const sz = sizeByHash.get(t.headTreeHash) ?? 0;
     const tagHint = tagByHash.get(t.headTreeHash);
+    const isInstalled =
+      installed?.refKind === "track" && installed.refName === t.name;
     const metaParts: string[] = [];
+    if (isInstalled) metaParts.push("Installed");
     if (t.isDefault) metaParts.push("Default");
     if (tagHint) metaParts.push(tagHint);
     const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(", ")})` : "";
@@ -952,25 +969,32 @@ const casVersionOptions = computed<CasSelectableVersion[]>(() => {
       treeHash: t.headTreeHash,
       refKind: "track",
       refName: t.name,
+      isInstalled,
     });
   }
   for (const tag of casInfo.value.tags) {
     const sz = sizeByHash.get(tag.treeHash) ?? 0;
+    const isInstalled =
+      installed?.refKind === "tag" && installed.refName === tag.name;
     opts.push({
       key: `tag:${tag.name}`,
-      label: `Tag: ${tag.name} — ${fmtSize(sz)}`,
+      label: `Tag: ${tag.name}${isInstalled ? " (Installed)" : ""} — ${fmtSize(sz)}`,
       treeHash: tag.treeHash,
       refKind: "tag",
       refName: tag.name,
+      isInstalled,
     });
   }
   for (const s of casInfo.value.snapshots) {
+    const isInstalled =
+      installed?.refKind === "snapshot" && installed.treeHash === s.treeHash;
     opts.push({
       key: `snap:${s.treeHash}`,
-      label: `Snapshot: ${s.sourceName ?? s.treeHash.slice(0, 12)} — ${fmtSize(s.totalSize)}`,
+      label: `Snapshot: ${s.sourceName ?? s.treeHash.slice(0, 12)}${isInstalled ? " (Installed)" : ""} — ${fmtSize(s.totalSize)}`,
       treeHash: s.treeHash,
       refKind: "snapshot",
       refName: s.sourceName ?? s.treeHash.slice(0, 12),
+      isInstalled,
     });
   }
   return opts;
@@ -981,10 +1005,17 @@ const casUpdateAvailable = computed(() => {
     return false;
   }
   if (casState.value.installed.refKind !== "track") return false;
+  if (!version.value?.userConfiguration?.enableUpdates) return false;
   const track = casInfo.value.tracks.find(
     (t) => t.name === casState.value!.installed!.refName,
   );
   return !!track && track.headTreeHash !== casState.value.installed.treeHash;
+});
+
+const casUpdatesLockedReason = computed<string | undefined>(() => {
+  if (!isCasGame.value || !casState.value?.installed) return undefined;
+  if (casState.value.installed.refKind === "track") return undefined;
+  return `Update checks are disabled while pinned to ${casState.value.installed.refKind} "${casState.value.installed.refName}". Switch to a release track via Play → Install to enable automatic update checks.`;
 });
 
 const effectiveStatus = computed<GameStatus>(() => {
@@ -1029,7 +1060,10 @@ async function installFlow() {
     installDirs.value = await invoke("fetch_download_dir_stats");
     if (isCasGame.value) {
       await loadCasData();
-      selectedCasOptionIdx.value = 0;
+      const installedIdx = casVersionOptions.value.findIndex(
+        (opt) => opt.isInstalled,
+      );
+      selectedCasOptionIdx.value = installedIdx >= 0 ? installedIdx : 0;
     } else {
       versionOptions.value = await invoke("fetch_game_version_options", {
         gameId: game.id,

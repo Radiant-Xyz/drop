@@ -35,6 +35,7 @@
             :is="tabs[currentTabIndex]?.page"
             :proton-enabled="protonEnabled"
             :game-id="props.gameId"
+            :updates-locked-reason="props.updatesLockedReason"
           />
         </div>
       </div>
@@ -89,7 +90,10 @@ import type { GameVersion } from "~/types";
 const appState = useAppState();
 
 const open = defineModel<boolean>();
-const props = defineProps<{ gameId: string }>();
+const props = defineProps<{
+  gameId: string;
+  updatesLockedReason?: string;
+}>();
 const game = await useGame(props.gameId);
 
 const configuration: Ref<GameVersion["userConfiguration"]> = ref(game.version.value!.userConfiguration);
