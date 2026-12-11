@@ -89,9 +89,7 @@
             @queue="() => queue()"
             @uninstall="() => uninstall()"
             @kill="() => kill()"
-            @options="
-              () => (isCasGame ? installFlow() : (configureModalOpen = true))
-            "
+            @options="() => (configureModalOpen = true)"
             @resume="() => resumeDownload()"
             :status="effectiveStatus"
           />
@@ -104,6 +102,14 @@
             @click="() => (isCasGame ? updateCasTrack() : installFlow())"
           >
             Update <ArrowDownTrayIcon class="size-5" />
+          </button>
+          <button
+            v-if="isCasGame && casState?.installed"
+            type="button"
+            class="transition-transform duration-300 hover:scale-105 active:scale-95 inline-flex items-center rounded-md bg-zinc-800/50 px-4 font-semibold text-zinc-200 shadow-xl backdrop-blur-sm hover:bg-zinc-800/80 uppercase font-display text-sm"
+            @click="() => installFlow()"
+          >
+            Switch Version
           </button>
           <NuxtLink
             class="transition-transform duration-300 hover:scale-105 active:scale-95 inline-flex items-center rounded-md bg-zinc-800/50 px-6 font-semibold text-white shadow-xl backdrop-blur-sm hover:bg-zinc-800/80 uppercase font-display"
@@ -721,7 +727,6 @@
   -->
   <GameOptionsModal
     v-if="
-      !isCasGame &&
       version &&
       status.type === 'Installed' &&
       (status.install_type.type == InstalledType.Installed ||
@@ -1125,20 +1130,9 @@ const launchOptionsOpen = computed(() => launchOptions.value !== undefined);
 
 async function launch() {
   if (isCasGame.value) {
-    try {
-      await invoke("open_cas_install_dir", { gameId: game.id });
-    } catch (e) {
-      createModal(
-        ModalType.Notification,
-        {
-          title: `Couldn't open "${game.mName}"`,
-          description: `${e}`,
-          buttonText: "Close",
-        },
-        (e, c) => c(),
-      );
-    }
-    return;
+    // Ensure server launch options are synced into drop.db before launching
+    // through Drop's native PROCESS_MANAGER.
+    await loadCasData();
   }
   if (
     status.value.type == "Installed" &&

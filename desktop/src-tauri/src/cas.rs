@@ -8,10 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use database::{
-    DownloadType, DownloadableMetadata, GameDownloadStatus, borrow_db_checked,
+    DownloadType, DownloadableMetadata, GameDownloadStatus, GameVersion, borrow_db_checked,
     borrow_db_mut_checked,
     db::DATA_ROOT_DIR,
-    models::data::{ApplicationTransientStatus, InstalledGameType},
+    models::data::{ApplicationTransientStatus, InstalledGameType, LaunchConfiguration},
     platform::Platform,
 };
 use droplet_types::{CAS_TREE_FORMAT, DeltaAlgo, FileRecipe, FileRecipeRecord, TreeManifest};
@@ -61,12 +61,25 @@ pub struct CasTagInfo {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CasLaunchInfo {
+    pub launch_id: String,
+    pub name: String,
+    pub command: String,
+    pub platform: Platform,
+    #[serde(default)]
+    pub umu_id_override: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CasGameInfo {
     pub snapshots: Vec<CasSnapshotInfo>,
     pub tracks: Vec<CasTrackInfo>,
     pub tags: Vec<CasTagInfo>,
+    #[serde(default)]
+    pub launches: Vec<CasLaunchInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -276,15 +289,43 @@ fn emit_cas_queue(app: &AppHandle, speed: f64, eta_secs: f64) {
     }
 }
 
+fn cas_version_id(game_id: &str) -> String {
+    format!("cas:{game_id}")
+}
+
+fn pick_target_platform(launches: &[LaunchConfiguration]) -> Platform {
+    #[cfg(target_os = "windows")]
+    let host = Platform::Windows;
+    #[cfg(target_os = "macos")]
+    let host = Platform::macOS;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let host = Platform::Linux;
+
+    if launches.iter().any(|l| l.platform == host) {
+        return host;
+    }
+    if launches.iter().any(|l| l.platform == Platform::Windows) {
+        return Platform::Windows;
+    }
+    launches.first().map(|l| l.platform).unwrap_or(host)
+}
+
 #[derive(Clone, Serialize)]
 struct GameStatusEventPayload {
     status: (
         Option<GameDownloadStatus>,
         Option<ApplicationTransientStatus>,
     ),
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<GameVersion>,
 }
 
-fn sync_cas_game_status(app: &AppHandle, game_id: &str, status: GameDownloadStatus) {
+fn sync_cas_game_status(
+    app: &AppHandle,
+    game_id: &str,
+    status: GameDownloadStatus,
+    version: Option<GameVersion>,
+) {
     {
         let mut db = borrow_db_mut_checked();
         db.applications
@@ -295,6 +336,7 @@ fn sync_cas_game_status(app: &AppHandle, game_id: &str, status: GameDownloadStat
         &format!("update_game/{game_id}"),
         GameStatusEventPayload {
             status: (Some(status), None),
+            version,
         },
     );
 }
@@ -308,53 +350,135 @@ fn emit_cas_transient_status(
         &format!("update_game/{game_id}"),
         GameStatusEventPayload {
             status: (None, Some(transient)),
+            version: None,
         },
     );
 }
 
+fn upsert_cas_game_version_in_db(
+    game_id: &str,
+    rec: &CasInstalledRecord,
+    launches_override: Option<&[CasLaunchInfo]>,
+    update_available_override: Option<bool>,
+) -> (GameDownloadStatus, GameVersion) {
+    let version_id = cas_version_id(game_id);
+    let mut db = borrow_db_mut_checked();
+
+    let existing_version = db.applications.game_versions.get(&version_id).cloned();
+    let user_configuration = existing_version
+        .as_ref()
+        .map(|v| v.user_configuration.clone())
+        .unwrap_or_default();
+
+    let launches: Vec<LaunchConfiguration> = match launches_override {
+        Some(list) => list
+            .iter()
+            .map(|l| LaunchConfiguration {
+                launch_id: l.launch_id.clone(),
+                name: l.name.clone(),
+                command: l.command.clone(),
+                platform: l.platform,
+                umu_id_override: l.umu_id_override.clone(),
+                emulator: None,
+            })
+            .collect(),
+        None => existing_version
+            .as_ref()
+            .map(|v| v.launches.clone())
+            .unwrap_or_default(),
+    };
+
+    let target_platform = pick_target_platform(&launches);
+    let game_version = GameVersion {
+        game_id: game_id.to_string(),
+        version_id: version_id.clone(),
+        display_name: Some(rec.ref_name.clone()),
+        version_path: rec.tree_hash.clone(),
+        only_setup: false,
+        version_index: 0,
+        delta: false,
+        user_configuration,
+        launches,
+        setups: Vec::new(),
+    };
+
+    let prev_update_available = match db.applications.game_statuses.get(game_id) {
+        Some(GameDownloadStatus::Installed {
+            update_available, ..
+        }) => *update_available,
+        _ => false,
+    };
+
+    let status = GameDownloadStatus::Installed {
+        install_type: InstalledGameType::Installed,
+        version_id: version_id.clone(),
+        install_dir: rec.install_dir.clone(),
+        update_available: update_available_override.unwrap_or(prev_update_available),
+    };
+
+    db.applications
+        .game_versions
+        .insert(version_id.clone(), game_version.clone());
+    db.applications.installed_game_version.insert(
+        game_id.to_string(),
+        DownloadableMetadata::new(
+            game_id.to_string(),
+            version_id,
+            target_platform,
+            DownloadType::Game,
+        ),
+    );
+    db.applications
+        .game_statuses
+        .insert(game_id.to_string(), status.clone());
+
+    (status, game_version)
+}
+
 fn restore_persisted_cas_status(app: &AppHandle, game_id: &str) {
     let installs = load_cas_installs();
-    let status = match installs.get(game_id) {
-        Some(rec) if Path::new(&rec.install_dir).exists() => GameDownloadStatus::Installed {
-            install_type: InstalledGameType::Installed,
-            version_id: rec.tree_hash.clone(),
-            install_dir: rec.install_dir.clone(),
-            update_available: false,
-        },
-        _ => GameDownloadStatus::Remote {},
-    };
-    sync_cas_game_status(app, game_id, status);
+    match installs.get(game_id) {
+        Some(rec) if Path::new(&rec.install_dir).exists() => {
+            let (status, gv) = upsert_cas_game_version_in_db(game_id, rec, None, None);
+            sync_cas_game_status(app, game_id, status, Some(gv));
+        }
+        _ => {
+            sync_cas_game_status(app, game_id, GameDownloadStatus::Remote {}, None);
+        }
+    }
 }
 
 /// Sync all CAS-installed games from `cas_installs.json` into Drop's main
-/// `applications.game_statuses` map on startup so the sidebar game list,
-/// offline mode, and collections recognize them as Installed.
+/// `applications.game_statuses`, `game_versions`, and `installed_game_version`
+/// maps on startup so the sidebar, `GameOptionsModal`, `PROCESS_MANAGER`,
+/// offline mode, and collections all work natively.
 pub fn sync_all_cas_statuses_on_startup() {
     let mut installs = load_cas_installs();
     let mut dirty = false;
-    let mut db = borrow_db_mut_checked();
 
-    installs.retain(|game_id, rec| {
+    let mut missing = Vec::new();
+    for (game_id, rec) in &installs {
         if Path::new(&rec.install_dir).exists() {
-            db.applications.game_statuses.insert(
-                game_id.clone(),
-                GameDownloadStatus::Installed {
-                    install_type: InstalledGameType::Installed,
-                    version_id: rec.tree_hash.clone(),
-                    install_dir: rec.install_dir.clone(),
-                    update_available: false,
-                },
-            );
-            true
+            let _ = upsert_cas_game_version_in_db(game_id, rec, None, None);
         } else {
+            missing.push(game_id.clone());
+        }
+    }
+
+    if !missing.is_empty() {
+        let mut db = borrow_db_mut_checked();
+        for game_id in missing {
+            installs.remove(&game_id);
             db.applications
                 .game_statuses
                 .insert(game_id.clone(), GameDownloadStatus::Remote {});
+            db.applications.installed_game_version.remove(&game_id);
+            db.applications
+                .game_versions
+                .remove(&cas_version_id(&game_id));
             dirty = true;
-            false
         }
-    });
-    drop(db);
+    }
 
     if dirty {
         let _ = save_cas_installs(&installs);
@@ -574,27 +698,27 @@ fn spawn_cas_download(
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                installs.insert(
-                    game_id.clone(),
-                    CasInstalledRecord {
-                        install_dir: dest_str.clone(),
-                        tree_hash: tree_hash.clone(),
-                        ref_kind,
-                        ref_name,
-                        updated_at: now,
-                    },
-                );
+                let rec = CasInstalledRecord {
+                    install_dir: dest_str.clone(),
+                    tree_hash: tree_hash.clone(),
+                    ref_kind,
+                    ref_name,
+                    updated_at: now,
+                };
+                installs.insert(game_id.clone(), rec.clone());
                 let _ = save_cas_installs(&installs);
-                sync_cas_game_status(
-                    &app_handle,
+
+                let server_launches = fetch_cas_game_info_inner(&game_id)
+                    .await
+                    .ok()
+                    .map(|info| info.launches);
+                let (status, gv) = upsert_cas_game_version_in_db(
                     &game_id,
-                    GameDownloadStatus::Installed {
-                        install_type: InstalledGameType::Installed,
-                        version_id: tree_hash.clone(),
-                        install_dir: dest_str,
-                        update_available: false,
-                    },
+                    &rec,
+                    server_launches.as_deref(),
+                    Some(false),
                 );
+                sync_cas_game_status(&app_handle, &game_id, status, Some(gv));
             }
             Err(err) => {
                 if cancel.load(Ordering::Relaxed) {
@@ -628,7 +752,14 @@ pub async fn uninstall_cas_game(app_handle: AppHandle, game_id: String) -> Resul
         }
         save_cas_installs(&installs).map_err(|e| e.to_string())?;
     }
-    sync_cas_game_status(&app_handle, &game_id, GameDownloadStatus::Remote {});
+    {
+        let mut db = borrow_db_mut_checked();
+        db.applications.installed_game_version.remove(&game_id);
+        db.applications
+            .game_versions
+            .remove(&cas_version_id(&game_id));
+    }
+    sync_cas_game_status(&app_handle, &game_id, GameDownloadStatus::Remote {}, None);
     emit_cas_game_state(&app_handle, &game_id);
     Ok(())
 }
@@ -645,11 +776,86 @@ pub fn open_cas_install_dir(app_handle: AppHandle, game_id: String) -> Result<()
         .map_err(|e| e.to_string())
 }
 
+/// Check if a CAS-installed game following a track has a newer snapshot on the
+/// server, updating `db.applications.game_statuses[game_id].update_available`
+/// and emitting `update_game/<game_id>` if it changed.
+pub async fn check_cas_game_update(
+    app_handle: &AppHandle,
+    game_id: &str,
+) -> Result<()> {
+    let installs = load_cas_installs();
+    let Some(rec) = installs.get(game_id) else {
+        return Ok(());
+    };
+    if rec.ref_kind != "track" || !Path::new(&rec.install_dir).exists() {
+        return Ok(());
+    }
+
+    let info = fetch_cas_game_info_inner(game_id).await?;
+    let next_update_available = info
+        .tracks
+        .iter()
+        .find(|t| t.name == rec.ref_name)
+        .is_some_and(|t| t.head_tree_hash != rec.tree_hash);
+
+    let (status, gv) = upsert_cas_game_version_in_db(
+        game_id,
+        rec,
+        Some(&info.launches),
+        Some(next_update_available),
+    );
+    sync_cas_game_status(app_handle, game_id, status, Some(gv));
+    emit_cas_game_state(app_handle, game_id);
+    Ok(())
+}
+
+/// Check all CAS-installed track-following games for updates (used by the
+/// periodic background scheduler as a fallback to live SSE notifications).
+pub async fn check_all_cas_game_updates(app_handle: &AppHandle) {
+    let game_ids: Vec<String> = load_cas_installs()
+        .into_iter()
+        .filter(|(_, rec)| rec.ref_kind == "track" && Path::new(&rec.install_dir).exists())
+        .map(|(id, _)| id)
+        .collect();
+
+    for game_id in game_ids {
+        if let Err(err) = check_cas_game_update(app_handle, &game_id).await {
+            log::warn!("CAS update check failed for {game_id}: {err:?}");
+        }
+    }
+}
+
 #[tauri::command]
-pub async fn fetch_cas_game_info(game_id: String) -> Result<CasGameInfo, String> {
-    fetch_cas_game_info_inner(&game_id)
+pub async fn fetch_cas_game_info(
+    app_handle: AppHandle,
+    game_id: String,
+) -> Result<CasGameInfo, String> {
+    let info = fetch_cas_game_info_inner(&game_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    // If this CAS game is installed locally, sync the server's configured
+    // launches and track update status into Drop's native `drop.db` so
+    // `GameOptionsModal` and `PROCESS_MANAGER` always have fresh launch info.
+    if let Some(rec) = load_cas_installs().get(&game_id)
+        && Path::new(&rec.install_dir).exists()
+    {
+        let update_avail = rec.ref_kind == "track"
+            && info
+                .tracks
+                .iter()
+                .find(|t| t.name == rec.ref_name)
+                .is_some_and(|t| t.head_tree_hash != rec.tree_hash);
+        let (status, gv) = upsert_cas_game_version_in_db(
+            &game_id,
+            rec,
+            Some(&info.launches),
+            Some(update_avail),
+        );
+        sync_cas_game_status(&app_handle, &game_id, status, Some(gv));
+    }
+
+    Ok(info)
 }
 
 async fn fetch_cas_game_info_inner(game_id: &str) -> Result<CasGameInfo> {
