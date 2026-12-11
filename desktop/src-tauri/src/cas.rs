@@ -72,6 +72,24 @@ pub struct CasLaunchInfo {
     pub umu_id_override: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CasLaunchProfileInfo {
+    pub profile_id: String,
+    pub name: String,
+    pub is_default: bool,
+    #[serde(default)]
+    pub launches: Vec<CasLaunchInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CasLaunchAssignmentInfo {
+    pub ref_kind: String, // "track" | "snapshot"
+    pub ref_key: String,
+    pub profile_id: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CasGameInfo {
@@ -80,6 +98,10 @@ pub struct CasGameInfo {
     pub tags: Vec<CasTagInfo>,
     #[serde(default)]
     pub launches: Vec<CasLaunchInfo>,
+    #[serde(default)]
+    pub launch_profiles: Vec<CasLaunchProfileInfo>,
+    #[serde(default)]
+    pub launch_assignments: Vec<CasLaunchAssignmentInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -291,6 +313,66 @@ fn emit_cas_queue(app: &AppHandle, speed: f64, eta_secs: f64) {
 
 fn cas_version_id(game_id: &str) -> String {
     format!("cas:{game_id}")
+}
+
+/// Resolve the effective launch list for a specific installed CAS snapshot:
+/// 1. Profile lookup: Snapshot assignment -> Track assignment -> Default profile.
+/// 2. Executable existence filter: keep entries whose target file exists in
+///    `rec.install_dir`, keeping the highest-priority existing entry per
+///    `(label, platform)`. Falls back to the unfiltered list if none match on disk.
+fn resolve_launches_for_install(
+    rec: &CasInstalledRecord,
+    info: &CasGameInfo,
+) -> Vec<CasLaunchInfo> {
+    let raw: &[CasLaunchInfo] = if !info.launch_profiles.is_empty() {
+        let assigned_profile_id = info
+            .launch_assignments
+            .iter()
+            .find(|a| a.ref_kind == "snapshot" && a.ref_key == rec.tree_hash)
+            .or_else(|| {
+                if rec.ref_kind == "track" {
+                    info.launch_assignments
+                        .iter()
+                        .find(|a| a.ref_kind == "track" && a.ref_key == rec.ref_name)
+                } else {
+                    None
+                }
+            })
+            .map(|a| a.profile_id.as_str());
+
+        let profile = assigned_profile_id
+            .and_then(|pid| info.launch_profiles.iter().find(|p| p.profile_id == pid))
+            .or_else(|| info.launch_profiles.iter().find(|p| p.is_default))
+            .or_else(|| info.launch_profiles.first());
+
+        profile.map(|p| p.launches.as_slice()).unwrap_or(&[])
+    } else {
+        info.launches.as_slice()
+    };
+
+    if raw.is_empty() {
+        return Vec::new();
+    }
+
+    let install_root = Path::new(&rec.install_dir);
+    let mut existing: Vec<CasLaunchInfo> = Vec::new();
+    let mut seen_keys: HashSet<(String, Platform)> = HashSet::new();
+
+    for l in raw {
+        let candidate_path = install_root.join(&l.command);
+        if candidate_path.is_file() {
+            let key = (l.name.to_ascii_lowercase(), l.platform);
+            if seen_keys.insert(key) {
+                existing.push(l.clone());
+            }
+        }
+    }
+
+    if !existing.is_empty() {
+        existing
+    } else {
+        raw.to_vec()
+    }
 }
 
 fn pick_target_platform(launches: &[LaunchConfiguration]) -> Platform {
@@ -711,7 +793,7 @@ fn spawn_cas_download(
                 let server_launches = fetch_cas_game_info_inner(&game_id)
                     .await
                     .ok()
-                    .map(|info| info.launches);
+                    .map(|info| resolve_launches_for_install(&rec, &info));
                 let (status, gv) = upsert_cas_game_version_in_db(
                     &game_id,
                     &rec,
@@ -798,10 +880,11 @@ pub async fn check_cas_game_update(
         .find(|t| t.name == rec.ref_name)
         .is_some_and(|t| t.head_tree_hash != rec.tree_hash);
 
+    let resolved_launches = resolve_launches_for_install(rec, &info);
     let (status, gv) = upsert_cas_game_version_in_db(
         game_id,
         rec,
-        Some(&info.launches),
+        Some(&resolved_launches),
         Some(next_update_available),
     );
     sync_cas_game_status(app_handle, game_id, status, Some(gv));
@@ -846,10 +929,11 @@ pub async fn fetch_cas_game_info(
                 .iter()
                 .find(|t| t.name == rec.ref_name)
                 .is_some_and(|t| t.head_tree_hash != rec.tree_hash);
+        let resolved_launches = resolve_launches_for_install(rec, &info);
         let (status, gv) = upsert_cas_game_version_in_db(
             &game_id,
             rec,
-            Some(&info.launches),
+            Some(&resolved_launches),
             Some(update_avail),
         );
         sync_cas_game_status(&app_handle, &game_id, status, Some(gv));

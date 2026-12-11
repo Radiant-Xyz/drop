@@ -128,8 +128,10 @@ export default defineEventHandler(async (h3) => {
       sizes = casSizes;
     }
     if (platforms.size === 0) {
-      for (const launch of cas.launches) {
-        platforms.add(launch.platform);
+      for (const profile of cas.launchProfiles) {
+        for (const launch of profile.launches) {
+          platforms.add(launch.platform);
+        }
       }
     }
   }
