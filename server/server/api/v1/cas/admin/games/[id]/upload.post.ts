@@ -90,6 +90,8 @@ export default defineEventHandler(async (h3) => {
   await fsp.mkdir(uploadDir, { recursive: true });
   const stagedPath = path.join(uploadDir, filename);
 
+  let pipelineStarted = false;
+
   try {
     if (chunkOffset > 0) {
       const existing = await fsp.stat(stagedPath).catch(() => null);
@@ -97,6 +99,7 @@ export default defineEventHandler(async (h3) => {
         throw createError({
           statusCode: 409,
           message: `Chunk offset mismatch: expected ${existing?.size ?? 0}, got ${chunkOffset}`,
+          data: { expectedOffset: existing?.size ?? 0 },
         });
       }
 
@@ -131,6 +134,7 @@ export default defineEventHandler(async (h3) => {
       }
     }
 
+    pipelineStarted = true;
     await pipeline(
       h3.node.req,
       fs.createWriteStream(stagedPath, { flags: chunkOffset > 0 ? "a" : "w" }),
@@ -156,6 +160,10 @@ export default defineEventHandler(async (h3) => {
     if (chunkOffset === 0) {
       await fsp.rm(uploadDir, { recursive: true, force: true }).catch(() => {});
       await deleteStagedUploadRow(uploadId).catch(() => {});
+    } else if (pipelineStarted) {
+      // Roll back any partially written trailing bytes from an interrupted chunk
+      // so disk size and DB size stay in sync for subsequent resume attempts.
+      await fsp.truncate(stagedPath, chunkOffset).catch(() => {});
     }
     throw err;
   }

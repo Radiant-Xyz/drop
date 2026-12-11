@@ -45,6 +45,14 @@ function onBeforeUnload(e: BeforeUnloadEvent) {
   e.returnValue = "";
 }
 
+class ChunkOffsetMismatchError extends Error {
+  expectedOffset: number;
+  constructor(expectedOffset: number, message: string) {
+    super(message);
+    this.expectedOffset = expectedOffset;
+  }
+}
+
 export function useCasUploads() {
   const jobs = useState<CasUploadJob[]>("drop-cas-uploads", () => []);
 
@@ -87,6 +95,29 @@ export function useCasUploads() {
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve(JSON.parse(xhr.responseText));
         } else {
+          if (xhr.status === 409) {
+            try {
+              const parsed = JSON.parse(xhr.responseText) as {
+                data?: { expectedOffset?: number };
+                message?: string;
+              };
+              if (
+                typeof parsed?.data?.expectedOffset === "number" &&
+                Number.isFinite(parsed.data.expectedOffset) &&
+                parsed.data.expectedOffset >= 0
+              ) {
+                reject(
+                  new ChunkOffsetMismatchError(
+                    parsed.data.expectedOffset,
+                    parsed.message ?? xhr.responseText,
+                  ),
+                );
+                return;
+              }
+            } catch {
+              // fall through to generic error
+            }
+          }
           reject(new Error(`Upload failed (${xhr.status}): ${xhr.responseText}`));
         }
       };
@@ -136,6 +167,7 @@ export function useCasUploads() {
         let offset = initialOffset;
         let uploadId: string | undefined = opts.resumeUploadId;
         let verifyResumeHashes = Boolean(uploadId && offset > 0);
+        let offsetSyncRetries = 0;
 
         if (offset > job.totalSize) {
           throw new Error(
@@ -162,14 +194,32 @@ export function useCasUploads() {
             verifyResumeHashes = false;
           }
 
-          const res = await uploadChunk(
-            job,
-            chunk,
-            offset,
-            isFinal,
-            uploadId,
-            resumeHashes,
-          );
+          let res: { uploadId: string };
+          try {
+            res = await uploadChunk(
+              job,
+              chunk,
+              offset,
+              isFinal,
+              uploadId,
+              resumeHashes,
+            );
+          } catch (err) {
+            if (
+              err instanceof ChunkOffsetMismatchError &&
+              offsetSyncRetries < 2 &&
+              err.expectedOffset <= job.totalSize
+            ) {
+              offsetSyncRetries += 1;
+              offset = err.expectedOffset;
+              job.uploadedBytes = offset;
+              job.progress =
+                job.totalSize > 0 ? (offset / job.totalSize) * 100 : 0;
+              verifyResumeHashes = Boolean(uploadId && offset > 0);
+              continue;
+            }
+            throw err;
+          }
           uploadId = res.uploadId;
           job.serverUploadId = uploadId;
           offset = end;
