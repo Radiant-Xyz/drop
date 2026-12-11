@@ -13,6 +13,7 @@ import {
 } from "../library/providers/cas";
 import { logger } from "../logging";
 import {
+  deleteAllCasDbRowsForGame,
   deleteStagedUploadRow,
   getCachedCasStats,
   listExpiredStagedUploads,
@@ -514,5 +515,145 @@ export async function sweepExpiredStagedUploads(ttlHours = 48): Promise<void> {
     }
   } catch (err) {
     logger.warn(`[CAS] staged upload sweep skipped: ${err}`);
+  }
+}
+
+/**
+ * Permanently remove all CAS database rows, staged uploads, and stored CAS
+ * files belonging to `gameId`.
+ *
+ * - For `ContentAddressableStorage` (per-game), removes `<baseDir>/games/<gameId>`.
+ * - For `SharedContentAddressableStorage`, removes this game's namespaced refs
+ *   and any snapshots not referenced by another game, then runs `gc` to reclaim
+ *   unreferenced objects.
+ */
+export async function deleteCasGameData(gameId: string): Promise<void> {
+  try {
+    validateGameId(gameId);
+  } catch {
+    return;
+  }
+
+  let loc: ResolvedCasLocation;
+  try {
+    loc = await resolveGameCasLocation(gameId);
+  } catch {
+    return;
+  }
+
+  // 1. Remove any staged upload directories belonging to this game.
+  try {
+    const staged = await prisma.$queryRawUnsafe<
+      Array<{ upload_id: string; staged_path: string }>
+    >(
+      `SELECT upload_id, staged_path FROM drop_cas.staged_uploads WHERE game_id = $1`,
+      gameId,
+    );
+    for (const row of staged) {
+      try {
+        await fsp.rm(path.dirname(row.staged_path), {
+          recursive: true,
+          force: true,
+        });
+      } catch (err) {
+        logger.warn(
+          `[CAS] failed to remove staged upload ${row.upload_id} during game delete: ${err}`,
+        );
+      }
+    }
+  } catch (err) {
+    logger.warn(`[CAS] staged upload cleanup during game delete failed: ${err}`);
+  }
+
+  // 2. Capture this game's snapshots before wiping DB rows (needed for shared pool cleanup).
+  const gameSnaps = await prisma
+    .$queryRawUnsafe<Array<{ tree_hash: string }>>(
+      `SELECT tree_hash FROM drop_cas.snapshots WHERE game_id = $1`,
+      gameId,
+    )
+    .catch(() => [] as Array<{ tree_hash: string }>);
+
+  // 3. Delete all `drop_cas.*` rows for this game.
+  await deleteAllCasDbRowsForGame(gameId).catch((err) => {
+    logger.warn(`[CAS] failed to delete DB rows for game ${gameId}: ${err}`);
+  });
+
+  // 4. Clean up on-disk CAS store.
+  if (!fs.existsSync(loc.storeDir)) return;
+
+  if (loc.scope === "per-game") {
+    // Safety check: only ever remove a leaf directory named exactly `gameId` inside `games/`.
+    if (
+      path.basename(loc.storeDir) === gameId &&
+      path.basename(path.dirname(loc.storeDir)) === "games"
+    ) {
+      await fsp.rm(loc.storeDir, { recursive: true, force: true }).catch((err) => {
+        logger.warn(
+          `[CAS] failed to remove per-game store ${loc.storeDir}: ${err}`,
+        );
+      });
+    }
+    return;
+  }
+
+  // Shared CAS: remove this game's namespaced refs from refs.json and delete trees
+  // that are no longer referenced by any other game, then run GC.
+  const refsPath = path.join(loc.storeDir, "refs.json");
+  if (fs.existsSync(refsPath)) {
+    try {
+      const raw = await fsp.readFile(refsPath, "utf8");
+      const refs = JSON.parse(raw) as {
+        tracks?: Record<string, string>;
+        tags?: Record<string, string>;
+        snapshots?: Record<string, unknown>;
+      };
+      const prefix = `${gameId}__`;
+      if (refs.tracks) {
+        for (const k of Object.keys(refs.tracks)) {
+          if (k.startsWith(prefix)) delete refs.tracks[k];
+        }
+      }
+      if (refs.tags) {
+        for (const k of Object.keys(refs.tags)) {
+          if (k.startsWith(prefix)) delete refs.tags[k];
+        }
+      }
+      await fsp.writeFile(refsPath, JSON.stringify(refs, null, 2), "utf8");
+    } catch (err) {
+      logger.warn(
+        `[CAS] failed to prune shared refs.json for deleted game ${gameId}: ${err}`,
+      );
+    }
+  }
+
+  let deletedAnyTree = false;
+  for (const { tree_hash } of gameSnaps) {
+    const remaining = await prisma
+      .$queryRawUnsafe<Array<{ cnt: string }>>(
+        `SELECT COUNT(*)::text AS cnt FROM drop_cas.snapshots WHERE tree_hash = $1`,
+        tree_hash,
+      )
+      .catch(() => [{ cnt: "1" }]);
+    if (Number(remaining[0]?.cnt ?? "0") === 0) {
+      await runDownpourCas(
+        ["delete-snapshot", tree_hash, "--store", loc.storeDir],
+        () => {},
+      ).catch((err) => {
+        logger.warn(
+          `[CAS] failed to delete shared snapshot ${tree_hash} for game ${gameId}: ${err}`,
+        );
+      });
+      deletedAnyTree = true;
+    }
+  }
+
+  if (deletedAnyTree) {
+    await runDownpourCas(["gc", "--store", loc.storeDir], () => {}).catch(
+      (err) => {
+        logger.warn(
+          `[CAS] shared store GC after deleting game ${gameId} failed: ${err}`,
+        );
+      },
+    );
   }
 }

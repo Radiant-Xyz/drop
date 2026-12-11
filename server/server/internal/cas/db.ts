@@ -50,13 +50,40 @@ export async function ensureCasSchema(): Promise<void> {
 
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS drop_cas.snapshots (
-      tree_hash   TEXT PRIMARY KEY,
+      tree_hash   TEXT NOT NULL,
       game_id     TEXT NOT NULL,
       source_name TEXT,
       total_size  BIGINT NOT NULL,
       file_count  INTEGER NOT NULL,
-      created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+      created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (game_id, tree_hash)
     );
+  `);
+
+  // Idempotent migration: upgrade legacy single-column PRIMARY KEY (tree_hash)
+  // to composite PRIMARY KEY (game_id, tree_hash) so multiple games can reference
+  // identical snapshots safely.
+  await prisma.$executeRawUnsafe(`
+    DO $$
+    DECLARE
+      pk_name text;
+      pk_cols int;
+    BEGIN
+      SELECT c.conname, array_length(c.conkey, 1)
+        INTO pk_name, pk_cols
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname = 'drop_cas'
+        AND t.relname = 'snapshots'
+        AND c.contype = 'p'
+      LIMIT 1;
+
+      IF pk_name IS NOT NULL AND pk_cols = 1 THEN
+        EXECUTE format('ALTER TABLE drop_cas.snapshots DROP CONSTRAINT %I', pk_name);
+        ALTER TABLE drop_cas.snapshots ADD PRIMARY KEY (game_id, tree_hash);
+      END IF;
+    END $$;
   `);
 
   await prisma.$executeRawUnsafe(`
@@ -181,7 +208,7 @@ export async function upsertCasSnapshot(input: {
     `
     INSERT INTO drop_cas.snapshots (tree_hash, game_id, source_name, total_size, file_count)
     VALUES ($1, $2, $3, $4, $5)
-    ON CONFLICT (tree_hash) DO UPDATE SET
+    ON CONFLICT (game_id, tree_hash) DO UPDATE SET
       source_name = COALESCE(EXCLUDED.source_name, drop_cas.snapshots.source_name),
       total_size  = EXCLUDED.total_size,
       file_count  = EXCLUDED.file_count
@@ -252,6 +279,11 @@ export async function deleteCasTrack(
   await ensureCasSchema();
   const deleted = await prisma.$queryRawUnsafe<Array<{ is_default: boolean }>>(
     `DELETE FROM drop_cas.tracks WHERE game_id = $1 AND name = $2 RETURNING is_default`,
+    gameId,
+    name,
+  );
+  await prisma.$executeRawUnsafe(
+    `DELETE FROM drop_cas.launch_profile_assignments WHERE game_id = $1 AND ref_kind = 'track' AND ref_key = $2`,
     gameId,
     name,
   );
@@ -647,6 +679,45 @@ export async function deleteStagedUploadRow(uploadId: string): Promise<void> {
     `DELETE FROM drop_cas.staged_uploads WHERE upload_id = $1`,
     uploadId,
   );
+}
+
+/** Delete all `drop_cas.*` rows belonging to a game (used when a game is deleted). */
+export async function deleteAllCasDbRowsForGame(gameId: string): Promise<void> {
+  await ensureCasSchema();
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.launch_profile_assignments WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.game_launches WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.launch_profiles WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.tracks WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.tags WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.snapshots WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.staged_uploads WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.game_stats WHERE game_id = $1`,
+      gameId,
+    );
+  });
 }
 
 export async function listStagedUploadsForGame(gameId: string): Promise<

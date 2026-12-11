@@ -32,6 +32,11 @@ export default defineEventHandler(async (h3) => {
     gameId,
     treeHash,
   );
+  await prisma.$executeRawUnsafe(
+    `DELETE FROM drop_cas.launch_profile_assignments WHERE game_id = $1 AND ref_kind = 'snapshot' AND ref_key = $2`,
+    gameId,
+    treeHash,
+  );
 
   // Only delete the tree from disk if no other game in a shared pool still references it
   const remaining = await prisma.$queryRawUnsafe<Array<{ cnt: string }>>(
