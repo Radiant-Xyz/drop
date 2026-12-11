@@ -469,25 +469,13 @@
             {{ track.name }}
           </span>
           <span class="text-zinc-500 text-xs shrink-0">&rarr;</span>
-          <select
-            :value="track.headTreeHash"
+          <UiSelect
+            class="min-w-0 flex-1 max-w-full"
+            :model-value="track.headTreeHash"
+            :options="snapshotSelectOptions"
             :disabled="busy"
-            class="min-w-0 flex-1 max-w-full rounded bg-zinc-950 border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
-            @change="
-              onTrackTargetChange(
-                track.name,
-                ($event.target as HTMLSelectElement).value,
-              )
-            "
-          >
-            <option
-              v-for="s in snapshotOptions"
-              :key="s.treeHash"
-              :value="s.treeHash"
-            >
-              {{ s.label }}
-            </option>
-          </select>
+            @change="(val) => onTrackTargetChange(track.name, val)"
+          />
           <button
             type="button"
             class="shrink-0 rounded px-2 py-1 text-xs text-red-400 hover:bg-red-950/60 hover:text-red-300 disabled:opacity-50"
@@ -500,29 +488,24 @@
       </div>
 
       <!-- Create New Track -->
-      <div class="flex flex-wrap gap-2 pt-2 border-t border-zinc-800">
+      <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800">
         <input
           v-model="newTrackName"
           type="text"
           placeholder="New track name (e.g. main, beta)"
-          class="min-w-40 flex-1 rounded bg-zinc-900 border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+          class="min-w-40 flex-1 rounded-md border-0 bg-zinc-900 py-1.5 px-3 text-sm leading-6 text-zinc-100 shadow-sm ring-1 ring-inset ring-zinc-800 placeholder:text-zinc-500 focus:ring-2 focus:ring-inset focus:ring-blue-600"
           @keyup.enter="createTrack"
         />
-        <select
+        <UiSelect
           v-model="newTrackHash"
-          class="min-w-0 flex-1 max-w-full rounded bg-zinc-900 border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
-        >
-          <option
-            v-for="s in snapshotOptions"
-            :key="s.treeHash"
-            :value="s.treeHash"
-          >
-            {{ s.label }}
-          </option>
-        </select>
+          class="min-w-0 flex-1 max-w-full"
+          :options="snapshotSelectOptions"
+          placeholder="Select snapshot..."
+          surface="dark"
+        />
         <button
           type="button"
-          class="shrink-0 rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+          class="shrink-0 inline-flex min-h-9 items-center rounded-md bg-blue-600 px-3 py-1.5 text-sm font-semibold leading-6 text-white hover:bg-blue-500 disabled:opacity-50"
           :disabled="busy || !newTrackName.trim() || !newTrackHash"
           @click="createTrack"
         >
@@ -756,131 +739,6 @@
         </table>
       </div>
     </div>
-
-    <!-- Launch Options & Platforms -->
-    <div
-      v-if="casState"
-      class="rounded-lg bg-zinc-950 border border-zinc-800 p-5 space-y-4"
-    >
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h3 class="text-base font-semibold">Launch Options &amp; Platforms</h3>
-          <p class="text-xs text-zinc-400 mt-0.5">
-            Define how desktop clients launch this game and which platforms appear
-            in the Store. Configured once per game and carried across updates.
-          </p>
-        </div>
-        <button
-          type="button"
-          class="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-          :disabled="savingLaunches || !launchesDirty"
-          @click="saveLaunches"
-        >
-          {{ savingLaunches ? "Saving..." : "Save Launch Options" }}
-        </button>
-      </div>
-
-      <div
-        v-if="launchSavedMessage"
-        class="rounded border border-emerald-700/60 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-200"
-      >
-        {{ launchSavedMessage }}
-      </div>
-
-      <div v-if="launchDrafts.length === 0" class="text-xs text-zinc-500">
-        No launch options configured yet. Add one below so players can click Play
-        in the desktop client.
-      </div>
-
-      <div v-else class="space-y-2">
-        <div
-          v-for="(entry, idx) in launchDrafts"
-          :key="entry.launchId"
-          class="grid grid-cols-1 md:grid-cols-12 gap-2 items-center rounded-md bg-zinc-900/70 border border-zinc-800 p-3"
-        >
-          <div class="md:col-span-2">
-            <label class="block text-[11px] text-zinc-400 mb-1">Label</label>
-            <input
-              v-model="entry.name"
-              type="text"
-              placeholder="Play"
-              class="w-full rounded bg-zinc-950 border border-zinc-700 px-2 py-1 text-xs text-zinc-100"
-              @input="launchesDirty = true"
-            />
-          </div>
-          <div class="md:col-span-2">
-            <label class="block text-[11px] text-zinc-400 mb-1">Platform</label>
-            <select
-              v-model="entry.platform"
-              class="w-full rounded bg-zinc-950 border border-zinc-700 px-2 py-1 text-xs text-zinc-100"
-              @change="launchesDirty = true"
-            >
-              <option value="Windows">Windows</option>
-              <option value="Linux">Linux</option>
-              <option value="macOS">macOS</option>
-            </select>
-          </div>
-          <div class="md:col-span-5">
-            <label class="block text-[11px] text-zinc-400 mb-1">
-              Executable Path (relative to install folder)
-            </label>
-            <input
-              v-model="entry.command"
-              type="text"
-              placeholder="e.g. Game.exe or start.sh"
-              class="w-full rounded bg-zinc-950 border border-zinc-700 px-2 py-1 text-xs font-mono text-zinc-100"
-              @input="launchesDirty = true"
-            />
-          </div>
-          <div class="md:col-span-2">
-            <label class="block text-[11px] text-zinc-400 mb-1">
-              UMU ID (optional)
-            </label>
-            <input
-              v-model="entry.umuIdOverride"
-              type="text"
-              placeholder="e.g. umu-..."
-              class="w-full rounded bg-zinc-950 border border-zinc-700 px-2 py-1 text-xs text-zinc-100"
-              @input="launchesDirty = true"
-            />
-          </div>
-          <div class="md:col-span-1 flex justify-end pt-4 md:pt-4">
-            <button
-              type="button"
-              class="rounded bg-red-900/60 px-2 py-1 text-xs text-red-200 hover:bg-red-800/80"
-              @click="removeLaunchDraft(idx)"
-            >
-              Remove
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Quick Add Row -->
-      <div class="flex flex-wrap items-center gap-2 pt-1">
-        <select
-          v-if="casState.detectedExecutables.length > 0"
-          v-model="selectedDetectedExe"
-          class="rounded bg-zinc-900 border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-200 max-w-md"
-        >
-          <option value="">Pick detected executable from latest snapshot...</option>
-          <option
-            v-for="exe in casState.detectedExecutables"
-            :key="exe"
-            :value="exe"
-          >
-            {{ exe }}
-          </option>
-        </select>
-        <button
-          type="button"
-          class="rounded bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-100 ring-1 ring-inset ring-zinc-700 hover:bg-zinc-700"
-          @click="addLaunchDraft"
-        >
-          + Add Launch Option
-        </button>
-      </div>
-    </div>
   </div>
 </template>
 
@@ -913,14 +771,6 @@ interface CasGameResponse {
     status: string;
     createdAt: string;
   }>;
-  launches: Array<{
-    launchId: string;
-    name: string;
-    command: string;
-    platform: "Windows" | "Linux" | "macOS";
-    umuIdOverride: string | null;
-  }>;
-  detectedExecutables: string[];
 }
 
 const game = defineModel<SerializeObject<AdminFetchGameType>>({
@@ -945,93 +795,6 @@ const isTaskRunning = computed(
 );
 const cancellingTask = ref(false);
 const showCleanupConfirm = ref(false);
-const launchDrafts = ref<
-  Array<{
-    launchId: string;
-    name: string;
-    command: string;
-    platform: "Windows" | "Linux" | "macOS";
-    umuIdOverride: string;
-  }>
->([]);
-const launchesDirty = ref(false);
-const savingLaunches = ref(false);
-const launchSavedMessage = ref<string | null>(null);
-const selectedDetectedExe = ref("");
-
-watch(
-  () => casState.value?.launches,
-  (launches) => {
-    if (!launches || launchesDirty.value) return;
-    launchDrafts.value = launches.map((l) => ({
-      launchId: l.launchId,
-      name: l.name,
-      command: l.command,
-      platform: l.platform,
-      umuIdOverride: l.umuIdOverride ?? "",
-    }));
-  },
-  { immediate: true },
-);
-
-function addLaunchDraft() {
-  const exe = selectedDetectedExe.value.trim();
-  const lower = exe.toLowerCase();
-  const platform: "Windows" | "Linux" | "macOS" = lower.endsWith(".exe")
-    ? "Windows"
-    : lower.endsWith(".sh") ||
-        lower.endsWith(".x86_64") ||
-        lower.endsWith(".appimage")
-      ? "Linux"
-      : "Windows";
-  launchDrafts.value.push({
-    launchId: crypto.randomUUID(),
-    name: launchDrafts.value.length === 0 ? "Play" : "Launch",
-    command: exe,
-    platform,
-    umuIdOverride: "",
-  });
-  selectedDetectedExe.value = "";
-  launchesDirty.value = true;
-  launchSavedMessage.value = null;
-}
-
-function removeLaunchDraft(idx: number) {
-  launchDrafts.value.splice(idx, 1);
-  launchesDirty.value = true;
-  launchSavedMessage.value = null;
-}
-
-async function saveLaunches() {
-  savingLaunches.value = true;
-  errorMessage.value = null;
-  launchSavedMessage.value = null;
-  try {
-    await $fetch(
-      `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/launches`,
-      {
-        method: "PUT",
-        body: {
-          launches: launchDrafts.value.map((l) => ({
-            launchId: l.launchId,
-            name: l.name.trim() || "Play",
-            command: l.command.trim(),
-            platform: l.platform,
-            umuIdOverride: l.umuIdOverride.trim() || null,
-          })),
-        },
-      },
-    );
-    launchesDirty.value = false;
-    launchSavedMessage.value =
-      "Launch options saved and synced to connected clients.";
-    await refreshState();
-  } catch (err: unknown) {
-    errorMessage.value = String(err);
-  } finally {
-    savingLaunches.value = false;
-  }
-}
 const recentTaskLogs = computed(() => {
   const logs = activeTask.value?.log ?? [];
   return logs.slice(-50);
@@ -1266,6 +1029,13 @@ const snapshotOptions = computed(() => {
     };
   });
 });
+
+const snapshotSelectOptions = computed(() =>
+  snapshotOptions.value.map((s) => ({
+    value: s.treeHash,
+    label: s.label,
+  })),
+);
 
 function toggleTagEditor(treeHash: string) {
   if (activeTagHash.value === treeHash) {

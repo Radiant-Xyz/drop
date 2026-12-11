@@ -23,47 +23,30 @@
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
           <label
-            for="cas-game-library"
             class="block text-sm font-medium text-zinc-200 mb-1"
           >
             Library
           </label>
-          <select
-            id="cas-game-library"
+          <UiSelect
             v-model="selectedLibraryId"
-            required
-            class="block w-full rounded-md border-0 py-2 px-3 bg-zinc-800 text-zinc-100 ring-1 ring-inset ring-zinc-700 focus:ring-2 focus:ring-inset focus:ring-blue-600 sm:text-sm"
-          >
-            <option
-              v-for="lib in casLibraries"
-              :key="lib.id"
-              :value="lib.id"
-            >
-              {{ lib.name }} ({{
-                lib.backend === "SharedContentAddressableStorage"
-                  ? "Shared CAS"
-                  : "Per-Game CAS"
-              }})
-            </option>
-          </select>
+            :options="libraryOptions"
+            size="sm"
+            surface="dark"
+          />
         </div>
 
         <div>
           <label
-            for="cas-game-type"
             class="block text-sm font-medium text-zinc-200 mb-1"
           >
             Type
           </label>
-          <select
-            id="cas-game-type"
+          <UiSelect
             v-model="gameType"
-            class="block w-full rounded-md border-0 py-2 px-3 bg-zinc-800 text-zinc-100 ring-1 ring-inset ring-zinc-700 focus:ring-2 focus:ring-inset focus:ring-blue-600 sm:text-sm"
-          >
-            <option value="Game">Game</option>
-            <option value="Emulator">Emulator</option>
-            <option value="Dependency">Dependency</option>
-          </select>
+            :options="gameTypeOptions"
+            size="sm"
+            surface="dark"
+          />
         </div>
       </div>
 
@@ -81,12 +64,12 @@
             type="text"
             required
             placeholder="e.g. Hollow Knight"
-            class="block w-full rounded-md border-0 py-2 px-3 bg-zinc-800 text-zinc-100 ring-1 ring-inset ring-zinc-700 placeholder:text-zinc-500 focus:ring-2 focus:ring-inset focus:ring-blue-600 sm:text-sm"
+            class="block w-full rounded-md border-0 py-1.5 px-3 bg-zinc-800 text-sm leading-6 text-zinc-100 shadow-sm ring-1 ring-inset ring-zinc-700 placeholder:text-zinc-500 focus:ring-2 focus:ring-inset focus:ring-blue-600"
           />
           <button
             type="button"
             :disabled="searching || !gameName.trim()"
-            class="shrink-0 rounded-md bg-zinc-800 px-3 py-2 text-xs font-semibold text-zinc-200 ring-1 ring-inset ring-zinc-700 hover:bg-zinc-700 disabled:opacity-50"
+            class="shrink-0 inline-flex min-h-9 items-center rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold leading-6 text-zinc-200 ring-1 ring-inset ring-zinc-700 hover:bg-zinc-700 disabled:opacity-50"
             @click="searchMetadata"
           >
             {{ searching ? "Searching..." : "Search Metadata" }}
@@ -191,6 +174,19 @@ const emit = defineEmits<{
 const selectedLibraryId = ref("");
 const gameName = ref("");
 const gameType = ref<"Game" | "Emulator" | "Dependency">("Game");
+
+const libraryOptions = computed(() =>
+  props.casLibraries.map((lib) => ({
+    value: lib.id,
+    label: `${lib.name} (${lib.backend === "SharedContentAddressableStorage" ? "Shared CAS" : "Per-Game CAS"})`,
+  })),
+);
+
+const gameTypeOptions = [
+  { value: "Game", label: "Game" },
+  { value: "Emulator", label: "Emulator" },
+  { value: "Dependency", label: "Dependency" },
+];
 const searching = ref(false);
 const searchError = ref("");
 const searchResults = ref<MetadataSearchResult[]>([]);

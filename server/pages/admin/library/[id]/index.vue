@@ -7,7 +7,12 @@
     >
       <!--start-->
       <div>
-        <Listbox v-model="currentMode" as="div" class="sm:hidden mb-2">
+        <Listbox
+          :model-value="currentMode"
+          as="div"
+          class="sm:hidden mb-2"
+          @update:model-value="(v) => switchMode(v as GameEditorMode)"
+        >
           <div class="relative mt-2">
             <ListboxButton
               class="min-w-[10vw] w-full cursor-default inline-flex items-center gap-x-2 rounded-md bg-zinc-900 py-1.5 pr-2 pl-3 text-left text-zinc-200 outline-1 -outline-offset-1 outline-zinc-700 focus:outline-2 focus:-outline-offset-2 focus:outline-blue-600 sm:text-sm/6"
@@ -75,15 +80,20 @@
           >
             <button
               :class="[
-                'inline-flex items-center gap-x-1 py-2 px-3 rounded-t-md font-semibold text-sm',
+                'inline-flex items-center gap-x-1.5 py-2 px-3 rounded-t-md font-semibold text-sm',
                 value == currentMode
                   ? 'bg-zinc-900 text-zinc-100'
                   : 'bg-transparent text-zinc-500',
               ]"
-              @click="() => (currentMode = value as GameEditorMode)"
+              @click="() => switchMode(value as GameEditorMode)"
             >
               <component :is="icon" class="size-4" />
               {{ value }}
+              <span
+                v-if="value === GameEditorMode.Launch && launchDirty"
+                title="Unsaved changes"
+                class="inline-block size-2 rounded-full bg-amber-400"
+              />
             </button>
           </div>
         </div>
@@ -108,6 +118,7 @@
         :is="components[currentMode].editor"
         v-model="game"
         :unimported-versions="unimportedVersions"
+        @dirty-change="(d: boolean) => (launchDirty = d)"
       />
     </KeepAlive>
   </div>
@@ -122,6 +133,7 @@ import {
 } from "@headlessui/vue";
 import { ChevronUpDownIcon } from "@heroicons/vue/16/solid";
 import {
+  GameEditorCasLaunch,
   GameEditorMetadata,
   GameEditorVersion,
 } from "#components";
@@ -129,6 +141,7 @@ import {
   ArrowTopRightOnSquareIcon,
   DocumentIcon,
   PencilIcon,
+  RocketLaunchIcon,
   ServerStackIcon,
 } from "@heroicons/vue/24/outline";
 import type { Component } from "vue";
@@ -148,19 +161,63 @@ definePageMeta({
 enum GameEditorMode {
   Metadata = "Metadata",
   Versions = "Versions",
+  Launch = "Launch",
 }
 
-const components: {
-  [key in GameEditorMode]: { editor: Component; icon: Component };
-} = {
-  [GameEditorMode.Metadata]: { editor: GameEditorMetadata, icon: DocumentIcon },
-  [GameEditorMode.Versions]: {
-    editor: GameEditorVersion,
-    icon: ServerStackIcon,
-  },
-};
+const isCasGame = computed(() => (game.value.versions?.length ?? 0) === 0);
+
+const components = computed((): Record<string, { editor: Component; icon: Component }> => {
+  const map: Record<string, { editor: Component; icon: Component }> = {
+    [GameEditorMode.Metadata]: {
+      editor: GameEditorMetadata,
+      icon: DocumentIcon,
+    },
+    [GameEditorMode.Versions]: {
+      editor: GameEditorVersion,
+      icon: ServerStackIcon,
+    },
+  };
+  if (isCasGame.value) {
+    map[GameEditorMode.Launch] = {
+      editor: GameEditorCasLaunch,
+      icon: RocketLaunchIcon,
+    };
+  }
+  return map;
+});
 
 const currentMode = ref<GameEditorMode>(GameEditorMode.Metadata);
+const launchDirty = ref(false);
+
+function switchMode(next: GameEditorMode) {
+  if (next === currentMode.value) return;
+  currentMode.value = next;
+}
+
+function onBeforeUnload(e: BeforeUnloadEvent) {
+  if (!launchDirty.value) return;
+  e.preventDefault();
+  e.returnValue = "";
+}
+
+onBeforeRouteLeave(() => {
+  if (!launchDirty.value) return true;
+  return window.confirm(
+    "You have unsaved launch configuration changes. Leave this page without saving?",
+  );
+});
+
+onMounted(() => {
+  if (import.meta.client) {
+    window.addEventListener("beforeunload", onBeforeUnload);
+  }
+});
+
+onUnmounted(() => {
+  if (import.meta.client) {
+    window.removeEventListener("beforeunload", onBeforeUnload);
+  }
+});
 
 useHead({
   // To do a title with the game name in it, we need some sort of watch
