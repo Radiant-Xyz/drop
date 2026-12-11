@@ -839,6 +839,29 @@ export async function deleteStagedUploadRow(uploadId: string): Promise<void> {
   );
 }
 
+export async function setStagedUploadStatus(
+  uploadId: string,
+  status: "uploading" | "ready" | "ingesting",
+): Promise<void> {
+  await ensureCasSchema();
+  await prisma.$executeRawUnsafe(
+    `UPDATE drop_cas.staged_uploads SET status = $2 WHERE upload_id = $1`,
+    uploadId,
+    status,
+  );
+}
+
+/**
+ * Called ONCE on server startup (never inside `ensureCasSchema`) to recover
+ * any staged uploads that were mid-ingest when the server stopped.
+ */
+export async function recoverInterruptedCasIngests(): Promise<void> {
+  await ensureCasSchema();
+  await prisma.$executeRawUnsafe(
+    `UPDATE drop_cas.staged_uploads SET status = 'ready' WHERE status = 'ingesting'`,
+  );
+}
+
 /** Delete all `drop_cas.*` rows belonging to a game (used when a game is deleted). */
 export async function deleteAllCasDbRowsForGame(gameId: string): Promise<void> {
   await ensureCasSchema();

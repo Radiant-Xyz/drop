@@ -316,7 +316,7 @@
       <input
         ref="resumeFileInputRef"
         type="file"
-        accept=".zip"
+        accept=".zip,.7z,.rar,.tar,.tgz,.tar.gz,.tar.zst,.tzst,.tar.xz,.txz,.tar.bz2,.tbz2"
         class="hidden"
         @change="onResumeFileSelected"
       />
@@ -428,12 +428,12 @@
 
       <div v-else class="space-y-2">
         <label class="block text-xs text-zinc-400"
-          >Select game archive (.zip) to upload first, then ingest in the
-          background</label
+          >Select game archive (.zip, .7z, .rar, .tar.*) to upload first, then
+          ingest in the background</label
         >
         <input
           type="file"
-          accept=".zip"
+          accept=".zip,.7z,.rar,.tar,.tgz,.tar.gz,.tar.zst,.tzst,.tar.xz,.txz,.tar.bz2,.tbz2"
           class="block w-full text-sm text-zinc-300 file:mr-4 file:rounded-md file:border-0 file:bg-zinc-800 file:px-3 file:py-2 file:text-sm file:font-semibold file:text-zinc-100 hover:file:bg-zinc-700"
           @change="onFileSelected"
         />
@@ -517,7 +517,7 @@
         <div
           v-for="track in casState.tracks"
           :key="track.name"
-          class="rounded-md bg-zinc-900/70 border border-zinc-800 overflow-hidden"
+          class="rounded-md bg-zinc-900/70 border border-zinc-800"
         >
           <div
             class="flex flex-wrap sm:flex-nowrap items-center gap-2 px-3 py-2 text-sm"
@@ -578,7 +578,7 @@
           <!-- Expanded Ordered Snapshots in Track -->
           <div
             v-if="expandedTracks[track.name]"
-            class="border-t border-zinc-800 bg-zinc-950/60 px-3 py-3 space-y-2.5"
+            class="border-t border-zinc-800 rounded-b-md bg-zinc-950/60 px-3 py-3 space-y-2.5"
           >
             <div class="space-y-1.5">
               <div
@@ -1104,10 +1104,20 @@ const visibleStagedUploads = computed(() => {
   const uploads = casState.value?.stagedUploads ?? [];
   const activeIds = new Set(
     casUploadJobs.value
-      .filter((j) => j.status === "uploading" && j.serverUploadId)
+      .filter(
+        (j) =>
+          j.serverUploadId &&
+          (j.status === "uploading" ||
+            (j.status === "ingesting" &&
+              (!j.taskId ||
+                (j.taskId === lastTaskId.value &&
+                  !activeTask.value?.error)))),
+      )
       .map((j) => j.serverUploadId),
   );
-  return uploads.filter((u) => !activeIds.has(u.uploadId));
+  return uploads.filter(
+    (u) => u.status !== "ingesting" && !activeIds.has(u.uploadId),
+  );
 });
 
 const resumeFileInputRef = ref<HTMLInputElement | null>(null);

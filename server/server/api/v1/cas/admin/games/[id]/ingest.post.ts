@@ -5,6 +5,7 @@ import aclManager from "~/server/internal/acls";
 import {
   deleteStagedUploadRow,
   getStagedUpload,
+  setStagedUploadStatus,
 } from "~/server/internal/cas/db";
 import {
   refreshGameCasStats,
@@ -95,6 +96,9 @@ export default defineEventHandler(async (h3) => {
   }
 
   const label = path.basename(sourcePath);
+  if (cleanupUploadId) {
+    await setStagedUploadStatus(cleanupUploadId, "ingesting");
+  }
   const taskRef: { id?: string } = {};
   const taskId = await taskHandler.create({
     taskGroup: "cas:ingest",
@@ -106,40 +110,47 @@ export default defineEventHandler(async (h3) => {
       progress(2);
 
       let ingestedTreeHash: string | undefined;
-      await runDownpourCas(
-        args,
-        (line) => {
-          logger.info(line);
-          const treeMatch = line.match(
-            /Ingested snapshot \(tree\):\s+([0-9a-f]{64})/,
-          );
-          if (treeMatch) {
-            ingestedTreeHash = treeMatch[1];
-          }
-          const match = line.match(/\[(\d+)\/(\d+)\]/);
-          if (match) {
-            const done = Number(match[1]);
-            const total = Number(match[2]);
-            if (total > 0) {
-              progress(Math.min(95, Math.round((done / total) * 90) + 2));
+      try {
+        await runDownpourCas(
+          args,
+          (line) => {
+            logger.info(line);
+            const treeMatch = line.match(
+              /Ingested snapshot \(tree\):\s+([0-9a-f]{64})/,
+            );
+            if (treeMatch) {
+              ingestedTreeHash = treeMatch[1];
             }
-          }
-        },
-        { gameId, taskRef },
-      );
+            const match = line.match(/\[(\d+)\/(\d+)\]/);
+            if (match) {
+              const done = Number(match[1]);
+              const total = Number(match[2]);
+              if (total > 0) {
+                progress(Math.min(95, Math.round((done / total) * 90) + 2));
+              }
+            }
+          },
+          { gameId, taskRef },
+        );
 
-      await syncGameRefsToDb(gameId, ingestedTreeHash, { track, tags });
-      progress(97);
-      await refreshGameCasStats(gameId);
+        await syncGameRefsToDb(gameId, ingestedTreeHash, { track, tags });
+        progress(97);
+        await refreshGameCasStats(gameId);
 
-      // Delete staged upload archive ONLY after CAS ingest and DB sync succeeded.
-      if (cleanupUploadDir && cleanupUploadId) {
-        await fsp.rm(cleanupUploadDir, { recursive: true, force: true });
-        await deleteStagedUploadRow(cleanupUploadId);
-        logger.info("Cleaned up staged upload archive.");
+        // Delete staged upload archive ONLY after CAS ingest and DB sync succeeded.
+        if (cleanupUploadDir && cleanupUploadId) {
+          await fsp.rm(cleanupUploadDir, { recursive: true, force: true });
+          await deleteStagedUploadRow(cleanupUploadId);
+          logger.info("Cleaned up staged upload archive.");
+        }
+
+        progress(100);
+      } catch (err) {
+        if (cleanupUploadId) {
+          await setStagedUploadStatus(cleanupUploadId, "ready").catch(() => {});
+        }
+        throw err;
       }
-
-      progress(100);
     },
   });
   taskRef.id = taskId;

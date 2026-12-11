@@ -347,7 +347,7 @@
             </div>
           </div>
 
-          <div class="space-y-1.5 max-h-80 overflow-y-auto pr-1">
+          <div class="space-y-1.5">
             <div
               v-for="snap in state.snapshots"
               :key="snap.treeHash"
