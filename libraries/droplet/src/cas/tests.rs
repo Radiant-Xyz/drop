@@ -605,3 +605,60 @@ fn test_repack_flattens_chains_and_retroactively_deltas_whole_files() {
         last_bytes
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_libarchive_tar_gz_matches_directory_tree_hash() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("game_src");
+    fs::create_dir_all(src_dir.join("sub")).unwrap();
+    fs::write(src_dir.join("readme.txt"), b"hello drop cas archive\n").unwrap();
+    fs::write(src_dir.join("sub/data.bin"), prng_bytes(42, 128_000)).unwrap();
+
+    let tar_path = tmp.path().join("game.tar.gz");
+    let status = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&src_dir)
+        .arg(".")
+        .status()
+        .expect("tar command must be available on Linux");
+    assert!(status.success(), "tar -czf failed");
+
+    let store_dir = LocalCasStore::open(tmp.path().join("cas_dir")).unwrap();
+    let store_tar = LocalCasStore::open(tmp.path().join("cas_tar")).unwrap();
+
+    let (_, stats_dir) = ingest_snapshot(
+        &store_dir,
+        &src_dir,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    let (tree_tar, stats_tar) = ingest_snapshot(
+        &store_tar,
+        &tar_path,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+
+    assert_eq!(stats_tar.total_files, 2);
+    assert_eq!(
+        stats_dir.tree_hash, stats_tar.tree_hash,
+        "libarchive .tar.gz ingest must produce the exact same deterministic tree_hash as raw directory ingest"
+    );
+    assert!(fsck(&store_tar, true).unwrap().is_ok());
+
+    let out = tmp.path().join("out");
+    checkout_or_patch(&store_tar, &tree_tar, &out, |_, _, _| {}).unwrap();
+    assert_eq!(
+        fs::read(out.join("sub/data.bin")).unwrap(),
+        fs::read(src_dir.join("sub/data.bin")).unwrap()
+    );
+}
