@@ -1,5 +1,6 @@
 <template>
-  <PanelWidget class="flex-col gap-y-2">
+  <PanelWidget class="flex-col gap-y-2 max-h-[80svh] overflow-y-auto">
+    <CasUploadNotifications />
     <div class="border-b border-zinc-700 pb-3 p-2">
       <div
         class="-ml-4 -mt-2 flex flex-wrap items-center justify-between sm:flex-nowrap"
@@ -37,7 +38,7 @@
       />
     </div>
     <div
-      v-if="props.notifications.length == 0"
+      v-if="props.notifications.length == 0 && uploadJobs.length === 0"
       class="text-sm text-zinc-400 p-3 text-center w-full"
     >
       {{ $t("account.notifications.none") }}
@@ -49,6 +50,7 @@
 import type { SerializeObject } from "nitropack";
 import type { NotificationModel } from "~/prisma/client/models";
 
+const { jobs: uploadJobs } = useCasUploads();
 const props = defineProps<{
   notifications: Array<SerializeObject<NotificationModel>>;
 }>();

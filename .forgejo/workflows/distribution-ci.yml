@@ -25,6 +25,10 @@ jobs:
       - uses: https://github.com/actions/setup-node@v7
         with:
           node-version: 24
+      - name: Verify archive upload manifest and locking
+        run: node --test server/tests/archive-parts.test.mjs
+      - name: Verify CAS engine and multipart decoders
+        run: docker build --target cas-tests --tag drop:cas-tests .
       - name: Build runtime image
         run: docker build --build-arg BUILD_GIT_REF="$(git rev-parse --short HEAD)" --tag drop:smoke .
       - name: Exercise packaged runtime

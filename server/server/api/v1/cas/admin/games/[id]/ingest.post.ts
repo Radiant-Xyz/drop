@@ -1,3 +1,6 @@
+import crypto from "node:crypto";
+import { withUploadLock } from "~/utils/upload-lock";
+import { orderArchiveFiles } from "~/utils/archive-parts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -6,6 +9,8 @@ import {
   deleteStagedUploadRow,
   getStagedUpload,
   setStagedUploadStatus,
+  saveStagedIngestOptions,
+  casTrackExists,
 } from "~/server/internal/cas/db";
 import { broadcastClientEvent } from "~/server/internal/clients/events";
 import {
@@ -20,6 +25,8 @@ import prisma from "~/server/internal/db/database";
 import taskHandler from "~/server/internal/tasks";
 
 interface IngestBody {
+  advanceTrackHead?: boolean;
+  password?: string;
   sourcePath?: string;
   uploadId?: string;
   track?: string;
@@ -41,125 +48,233 @@ export default defineEventHandler(async (h3) => {
   }
 
   const body = (await readBody<IngestBody>(h3)) ?? {};
-  const track = body.track?.trim() ? validateRefName(body.track.trim()) : undefined;
-  const tags = (body.tags ?? [])
+  if (
+    (body.advanceTrackHead !== undefined &&
+      typeof body.advanceTrackHead !== "boolean") ||
+    (body.password !== undefined &&
+      (typeof body.password !== "string" ||
+        Buffer.byteLength(body.password, "utf8") > 4096)) ||
+    (body.uploadId !== undefined &&
+      (typeof body.uploadId !== "string" ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(
+          body.uploadId,
+        ))) ||
+    (body.sourcePath !== undefined && typeof body.sourcePath !== "string") ||
+    (body.track !== undefined && typeof body.track !== "string") ||
+    (body.tags !== undefined &&
+      (!Array.isArray(body.tags) ||
+        body.tags.some((tag) => typeof tag !== "string"))) ||
+    (body.skipSpaceCheck !== undefined &&
+      typeof body.skipSpaceCheck !== "boolean")
+  )
+    throw createError({ statusCode: 400, message: "Invalid ingest request" });
+  let track = body.track?.trim()
+    ? validateRefName(body.track.trim())
+    : undefined;
+  let tags = (body.tags ?? [])
     .map((t) => t.trim())
     .filter(Boolean)
     .map(validateRefName);
 
-  let sourcePath: string;
-  let cleanupUploadDir: string | null = null;
-  let cleanupUploadId: string | null = null;
+  let advanceTrackHead = body.advanceTrackHead === true;
+  const uploadLockId = body.uploadId || crypto.randomUUID();
+  return withUploadLock(uploadLockId, async () => {
+    let volumes: string[] = [];
+    let sourcePath: string;
+    let cleanupUploadDir: string | null = null;
+    let cleanupUploadId: string | null = null;
 
-  if (body.uploadId) {
-    const staged = await getStagedUpload(body.uploadId, gameId);
-    if (!staged || !fs.existsSync(staged.staged_path)) {
-      throw createError({
-        statusCode: 404,
-        message: "Staged upload not found or already cleaned up",
-      });
-    }
-    sourcePath = staged.staged_path;
-    cleanupUploadDir = path.dirname(staged.staged_path);
-    cleanupUploadId = staged.upload_id;
-  } else if (body.sourcePath?.trim()) {
-    sourcePath = body.sourcePath.trim();
-    if (!fs.existsSync(sourcePath)) {
+    if (body.uploadId) {
+      const staged = await getStagedUpload(body.uploadId, gameId);
+      if (!staged) {
+        throw createError({
+          statusCode: 404,
+          message: "Staged upload not found or already cleaned up",
+        });
+      }
+      if (body.advanceTrackHead === undefined)
+        advanceTrackHead = staged.options?.advanceTrackHead === true;
+      if (body.track === undefined && staged.options?.track)
+        track = validateRefName(staged.options.track);
+      if (body.tags === undefined && staged.options?.tags)
+        tags = staged.options.tags.map(validateRefName);
+      if (staged.status !== "ready")
+        throw createError({
+          statusCode: 409,
+          message: "All archive parts must finish uploading before ingestion.",
+        });
+      if (staged.parts) {
+        const files = orderArchiveFiles(staged.parts);
+        for (const file of files) {
+          const fullPath = path.join(
+            path.dirname(staged.staged_path),
+            file.filename,
+          );
+          const size = (await fsp.stat(fullPath).catch(() => null))?.size;
+          if (!file.complete || size !== file.totalSize)
+            throw createError({
+              statusCode: 409,
+              message: `Archive part is incomplete or missing: ${file.filename}`,
+            });
+        }
+        volumes = files.map((file) =>
+          path.join(path.dirname(staged.staged_path), file.filename),
+        );
+      }
+      sourcePath = volumes[0] ?? staged.staged_path;
+      if (!fs.existsSync(sourcePath))
+        throw createError({
+          statusCode: 404,
+          message: "Staged archive file is missing",
+        });
+      cleanupUploadDir = path.dirname(staged.staged_path);
+      cleanupUploadId = staged.upload_id;
+    } else if (body.sourcePath?.trim()) {
+      sourcePath = body.sourcePath.trim();
+      if (!fs.existsSync(sourcePath)) {
+        throw createError({
+          statusCode: 400,
+          message: `Source path does not exist on server: ${sourcePath}`,
+        });
+      }
+    } else {
       throw createError({
         statusCode: 400,
-        message: `Source path does not exist on server: ${sourcePath}`,
+        message: "Either sourcePath or uploadId is required",
       });
     }
-  } else {
-    throw createError({
-      statusCode: 400,
-      message: "Either sourcePath or uploadId is required",
-    });
-  }
 
-  const loc = await resolveGameCasLocation(gameId);
-  const casDir = loc.storeDir;
-  await fsp.mkdir(casDir, { recursive: true });
+    if (advanceTrackHead && !track)
+      throw createError({
+        statusCode: 400,
+        message: "Choose a track before requesting promotion.",
+      });
+    if (track && !advanceTrackHead && !(await casTrackExists(gameId, track)))
+      throw createError({
+        statusCode: 400,
+        message:
+          "This track does not exist. Create it first, or explicitly select this snapshot as its active version.",
+      });
+    const isZip = /\.zip(?:\.\d{3,})?$/i.test(sourcePath);
+    if (body.password !== undefined && !isZip)
+      throw createError({
+        statusCode: 400,
+        message: "Passwords are currently supported only for ZIP archives.",
+      });
+    // Kept only in this task closure, never in the staged-upload row or task metadata.
+    let passwordInput =
+      body.password === undefined ? undefined : JSON.stringify(body.password);
+    delete body.password;
+    const loc = await resolveGameCasLocation(gameId);
+    const casDir = loc.storeDir;
+    await fsp.mkdir(casDir, { recursive: true });
 
-  const args = ["ingest", sourcePath, "--store", casDir];
-  // In per-game stores, also write tracks/tags into refs.json; in shared stores,
-  // per-game tracks/tags are stored exclusively in drop_cas.* so games never collide.
-  if (loc.scope === "per-game") {
-    if (track) {
-      args.push("--track", track);
-    }
-    for (const tag of tags) {
-      args.push("--tag", tag);
-    }
-  }
-  if (body.skipSpaceCheck) {
-    args.push("--skip-space-check");
-  }
-
-  const label = path.basename(sourcePath);
-  if (cleanupUploadId) {
-    await setStagedUploadStatus(cleanupUploadId, "ingesting");
-  }
-  const taskRef: { id?: string } = {};
-  const taskId = await taskHandler.create({
-    taskGroup: "cas:ingest",
-    acls: ["system:game:read"],
-    name: `CAS ingest ${label} for ${game.mName}`,
-    initialActions: [`Open Game:/admin/library/${gameId}`],
-    async run({ progress, logger }) {
-      logger.info(`Starting CAS ingest for ${game.mName} from ${sourcePath}`);
-      progress(2);
-
-      let ingestedTreeHash: string | undefined;
-      try {
-        await runDownpourCas(
-          args,
-          (line) => {
-            logger.info(line);
-            const treeMatch = line.match(
-              /Ingested snapshot \(tree\):\s+([0-9a-f]{64})/,
-            );
-            if (treeMatch) {
-              ingestedTreeHash = treeMatch[1];
-            }
-            const match = line.match(/\[(\d+)\/(\d+)\]/);
-            if (match) {
-              const done = Number(match[1]);
-              const total = Number(match[2]);
-              if (total > 0) {
-                progress(Math.min(95, Math.round((done / total) * 90) + 2));
-              }
-            }
-          },
-          { gameId, taskRef },
-        );
-
-        await syncGameRefsToDb(gameId, ingestedTreeHash, { track, tags });
-        progress(97);
-        await refreshGameCasStats(gameId);
-        broadcastClientEvent({
-          type: "version_available",
-          gameId,
-          versionId: ingestedTreeHash,
-        });
-
-        // Delete staged upload archive ONLY after CAS ingest and DB sync succeeded.
-        if (cleanupUploadDir && cleanupUploadId) {
-          await fsp.rm(cleanupUploadDir, { recursive: true, force: true });
-          await deleteStagedUploadRow(cleanupUploadId);
-          logger.info("Cleaned up staged upload archive.");
-        }
-
-        progress(100);
-      } catch (err) {
-        if (cleanupUploadId) {
-          await setStagedUploadStatus(cleanupUploadId, "ready").catch(() => {});
-        }
-        throw err;
+    const args = ["ingest", sourcePath, "--store", casDir];
+    if (passwordInput !== undefined) args.push("--password-stdin");
+    for (const volume of volumes.slice(1)) args.push("--volume", volume);
+    // In per-game stores, also write tracks/tags into refs.json; in shared stores,
+    // per-game tracks/tags are stored exclusively in drop_cas.* so games never collide.
+    if (loc.scope === "per-game") {
+      if (track && advanceTrackHead) {
+        args.push("--track", track);
       }
-    },
-  });
-  taskRef.id = taskId;
+      for (const tag of tags) {
+        args.push("--tag", tag);
+      }
+    }
+    if (body.skipSpaceCheck) {
+      args.push("--skip-space-check");
+    }
 
-  return { taskId };
+    const label = path.basename(sourcePath);
+    if (cleanupUploadId) {
+      await saveStagedIngestOptions(cleanupUploadId, {
+        track,
+        tags,
+        advanceTrackHead,
+      });
+      await setStagedUploadStatus(cleanupUploadId, "ingesting");
+    }
+    const taskRef: { id?: string } = {};
+    let taskId: string;
+    try {
+      taskId = await taskHandler.create({
+        taskGroup: "cas:ingest",
+        acls: ["system:game:read"],
+        name: `CAS ingest ${label} for ${game.mName}`,
+        initialActions: [`Open Game:/admin/library/${gameId}`],
+        async run({ progress, logger }) {
+          logger.info(
+            `Starting CAS ingest for ${game.mName} from ${sourcePath}`,
+          );
+          progress(2);
+
+          let ingestedTreeHash: string | undefined;
+          try {
+            await runDownpourCas(
+              args,
+              (line) => {
+                logger.info(line);
+                const treeMatch = line.match(
+                  /Ingested snapshot \(tree\):\s+([0-9a-f]{64})/,
+                );
+                if (treeMatch) {
+                  ingestedTreeHash = treeMatch[1];
+                }
+                const match = line.match(/\[(\d+)\/(\d+)\]/);
+                if (match) {
+                  const done = Number(match[1]);
+                  const total = Number(match[2]);
+                  if (total > 0) {
+                    progress(Math.min(95, Math.round((done / total) * 90) + 2));
+                  }
+                }
+              },
+              { gameId, taskRef },
+              passwordInput,
+            );
+
+            passwordInput = undefined;
+            await syncGameRefsToDb(gameId, ingestedTreeHash, {
+              track,
+              tags,
+              advanceTrackHead,
+            });
+            progress(97);
+            await refreshGameCasStats(gameId);
+            if (advanceTrackHead)
+              broadcastClientEvent({
+                type: "version_available",
+                gameId,
+                versionId: ingestedTreeHash,
+              });
+
+            // Delete staged upload archive ONLY after CAS ingest and DB sync succeeded.
+            if (cleanupUploadDir && cleanupUploadId) {
+              await fsp.rm(cleanupUploadDir, { recursive: true, force: true });
+              await deleteStagedUploadRow(cleanupUploadId);
+              logger.info("Cleaned up staged upload archive.");
+            }
+
+            progress(100);
+          } catch (err) {
+            passwordInput = undefined;
+            if (cleanupUploadId) {
+              await setStagedUploadStatus(cleanupUploadId, "ready").catch(
+                () => {},
+              );
+            }
+            throw err;
+          }
+        },
+      });
+    } catch (error) {
+      if (cleanupUploadId)
+        await setStagedUploadStatus(cleanupUploadId, "ready");
+      throw error;
+    }
+    taskRef.id = taskId;
+
+    return { taskId };
+  });
 });

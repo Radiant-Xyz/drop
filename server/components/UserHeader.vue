@@ -29,30 +29,7 @@
         </li>
 
         <li>
-          <Menu as="div" class="relative inline-block">
-            <MenuButton>
-              <UserHeaderWidget :notifications="unreadNotifications.length">
-                <BellIcon class="h-5" />
-              </UserHeaderWidget>
-            </MenuButton>
-
-            <transition
-              enter-active-class="transition ease-out duration-100"
-              enter-from-class="transform opacity-0 scale-95"
-              enter-to-class="transform opacity-100 scale-100"
-              leave-active-class="transition ease-in duration-75"
-              leave-from-class="transform opacity-100 scale-100"
-              leave-to-class="transform opacity-0 scale-95"
-            >
-              <MenuItems
-                class="absolute inset-x-0 -translate-x-1/2 top-10 z-50 w-96 focus:outline-none shadow-md"
-              >
-                <UserHeaderNotificationWidgetPanel
-                  :notifications="unreadNotifications"
-                />
-              </MenuItems>
-            </transition>
-          </Menu>
+          <UserHeaderNotifications />
         </li>
         <UserHeaderUserWidget />
       </ol>
@@ -68,6 +45,7 @@
 
     <div class="flex gap-x-4 lg:gap-x-6">
       <div class="flex items-center gap-x-3">
+        <UserHeaderNotifications />
         <!-- Profile dropdown -->
         <UserHeaderUserWidget />
 
@@ -167,12 +145,7 @@
                     </UserHeaderWidget>
                   </li>
                   <li class="w-full">
-                    <UserHeaderWidget
-                      class="w-full"
-                      :notifications="unreadNotifications.length"
-                    >
-                      <BellIcon class="h-5" />
-                    </UserHeaderWidget>
+                    <UserHeaderNotifications />
                   </li>
                   <li class="w-full">
                     <UserHeaderWidget class="w-full" />
@@ -188,15 +161,12 @@
 </template>
 
 <script setup lang="ts">
-import { BellIcon, UserGroupIcon } from "@heroicons/vue/16/solid";
+import { UserGroupIcon } from "@heroicons/vue/16/solid";
 import {
   Dialog,
   DialogPanel,
   TransitionChild,
   TransitionRoot,
-  Menu,
-  MenuButton,
-  MenuItems,
 } from "@headlessui/vue";
 import type { NavigationItem } from "../composables/types";
 import { Bars3Icon } from "@heroicons/vue/24/outline";
@@ -230,11 +200,6 @@ const navigation: Ref<Array<NavigationItem>> = computed(() => [
 ]);
 
 const currentPageIndex = useCurrentNavigationIndex(navigation.value);
-
-const notifications = useNotifications();
-const unreadNotifications = computed(() =>
-  notifications.value.filter((e) => !e.read),
-);
 
 const sidebarOpen = ref(false);
 router.afterEach(() => (sidebarOpen.value = false));

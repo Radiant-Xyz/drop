@@ -1,3 +1,4 @@
+import { uploadFixture } from "./upload-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -17,20 +18,26 @@ const postgres =
 const script = (name) => fileURLToPath(new URL(name, import.meta.url));
 const containers = [];
 let networkCreated = false;
-function call(args, required = true) {
+const secrets = [password];
+const redact = (text) =>
+  secrets.reduce(
+    (value, secret) => value.replaceAll(secret, "[redacted]"),
+    text,
+  );
+function call(args, required = true, input) {
   const result = spawnSync(engine, [...prefix, ...args], {
     encoding: "utf8",
+    input,
     timeout: 300_000,
     maxBuffer: 8 * 1024 * 1024,
   });
   if (required) {
-    if (result.error) throw result.error;
+    if (result.error) throw new Error(redact(result.error.message));
     assert.equal(
       result.status,
       0,
-      `${engine} ${args[0]} failed:\n${result.stdout}\n${result.stderr}`.replaceAll(
-        password,
-        "[redacted]",
+      redact(
+        `${engine} ${args[0]} failed:\n${result.stdout}\n${result.stderr}`,
       ),
     );
   }
@@ -115,8 +122,18 @@ try {
       ).status === 0,
   );
   await ready("client certificate authority", () => clientAuthorityReady(app));
-  for (const name of ["web.mjs", "cas.mjs"])
+  for (const name of ["web.mjs", "cas.mjs", "uploads.mjs"])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
+  call([
+    "cp",
+    script("../../libraries/droplet/src/cas/fixtures"),
+    `${app}:/tmp/drop-cas-fixtures`,
+  ]);
+  call([
+    "cp",
+    script("archive-fixtures.mjs"),
+    `${app}:/tmp/archive-fixtures.mjs`,
+  ]);
   process.stdout.write(call(["exec", app, "node", "/tmp/drop-web.mjs"]).stdout);
   call([
     "exec",
@@ -136,8 +153,41 @@ try {
     "const fs=require('node:fs'); if(process.env.DROP_DOWNPOUR_BIN!=='/usr/local/bin/downpour'||!fs.existsSync(process.env.DROP_DOWNPOUR_BIN)||fs.existsSync('/app/torrential'))process.exit(1)",
   ]);
   process.stdout.write(
-    call(["exec", app, "node", "/tmp/drop-cas.mjs", "/usr/local/bin/downpour"])
-      .stdout,
+    call([
+      "exec",
+      app,
+      "node",
+      "/tmp/drop-cas.mjs",
+      "/usr/local/bin/downpour",
+      "/tmp/drop-cas-fixtures",
+    ]).stdout,
+  );
+  // Authentication fixtures exist only in this throwaway database. No real user
+  // account, password, cookie, or configured app data is read or changed.
+  const { config: fixture, sql: seed } = uploadFixture();
+  secrets.push(fixture.token, fixture.readToken);
+  call(
+    [
+      "exec",
+      "-i",
+      db,
+      "psql",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+    ],
+    true,
+    seed,
+  );
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-uploads.mjs"],
+      true,
+      JSON.stringify(fixture),
+    ).stdout,
   );
   call([
     "exec",
@@ -228,9 +278,10 @@ try {
 } catch (error) {
   const logs = call(["logs", app], false);
   process.stderr.write(
-    ((logs.stdout ?? "") + (logs.stderr ?? ""))
-      .replaceAll(password, "[redacted]")
-      .replace(/([?&]token=)[^\s]+/g, "$1[redacted]"),
+    redact((logs.stdout ?? "") + (logs.stderr ?? "")).replace(
+      /([?&]token=)[^\s]+/g,
+      "$1[redacted]",
+    ),
   );
   throw error;
 } finally {

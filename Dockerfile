@@ -36,6 +36,11 @@ ENV CARGO_TARGET_DIR=/build/target
 RUN cargo build --locked --release --manifest-path ./torrential/Cargo.toml \
     && cargo build --locked --release --manifest-path ./cli/Cargo.toml
 
+### CAS ENGINE REGRESSION TESTS (explicit CI target; not part of runtime)
+FROM rust-build AS cas-tests
+RUN cargo test --locked --manifest-path ./libraries/droplet/Cargo.toml --lib cas:: \
+    && cargo test --locked --manifest-path ./cli/Cargo.toml password_tests
+
 ### BUILD APP
 FROM base AS build-system
 
