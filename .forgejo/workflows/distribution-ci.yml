@@ -1,0 +1,31 @@
+name: Distribution checks
+
+on:
+  push:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "server/**"
+      - "torrential/**"
+      - "libraries/**"
+      - "scripts/smoke/**"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "package.json"
+      - ".forgejo/workflows/distribution-ci.yml"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: https://github.com/actions/checkout@v7
+      - uses: https://github.com/actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build runtime image
+        run: docker build --build-arg BUILD_GIT_REF="$(git rev-parse --short HEAD)" --tag drop:smoke .
+      - name: Exercise packaged runtime
+        run: node scripts/smoke/container.mjs drop:smoke
+
