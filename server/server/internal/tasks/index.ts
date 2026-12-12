@@ -7,6 +7,7 @@ import { ArkErrors, type } from "arktype";
 import pino from "pino";
 import { logger } from "~/server/internal/logging";
 import { Writable } from "node:stream";
+import { taskLogUpdate } from "../../../utils/task-subscriptions";
 
 import cleanupInvites from "./registry/invitations";
 import cleanupSessions from "./registry/sessions";
@@ -37,7 +38,7 @@ type FinishedTask = {
 
 // a currently running task in the pool
 type TaskPoolEntry = FinishedTask & {
-  clients: Map<string, boolean>;
+  clients: Map<string, number>;
 };
 
 /**
@@ -88,7 +89,6 @@ class TaskHandler {
 
     let updateCollectTimeout: NodeJS.Timeout | undefined;
     let updateCollectResolves: Array<(value: unknown) => void> = [];
-    let logOffset: number = 0;
 
     // if taskgroup disallows concurrency
     if (!taskGroups[task.taskGroup].concurrency) {
@@ -123,16 +123,21 @@ class TaskHandler {
             success: taskEntry.success,
             progress: taskEntry.progress,
             error: taskEntry.error,
-            log: taskEntry.log.slice(logOffset),
+            log: taskEntry.log,
             reset,
             actions: taskEntry.actions,
           };
-          logOffset = taskEntry.log.length;
 
           for (const clientId of taskEntry.clients.keys()) {
             const client = this.clientRegistry.get(clientId);
             if (!client) continue;
-            client.send(JSON.stringify(taskMessage));
+            const update = taskLogUpdate(
+              taskMessage,
+              taskEntry.clients.get(clientId) ?? 0,
+              reset,
+            );
+            client.send(JSON.stringify(update));
+            taskEntry.clients.set(clientId, taskEntry.log.length);
           }
           updateCollectTimeout = undefined;
 
@@ -307,11 +312,12 @@ class TaskHandler {
 
     this.clientRegistry.set(clientId, peer);
     if ("clients" in task) {
-      task.clients.set(clientId, true); // Uniquely insert client to avoid sending duplicate traffic
+      task.clients.set(clientId, task.log.length); // The catch-up below includes all current logs.
     }
 
     const catchupMessage: TaskMessage = {
       id: taskId,
+      reset: true,
       name: task.name,
       success: task.success,
       error: task.error as unknown as

@@ -1,72 +1,60 @@
 import type { NuxtError } from "#app";
+import {
+  ReconnectingWebSocket,
+  type SocketState,
+} from "../utils/reconnecting-websocket";
 
 export type WebSocketCallback = (message: string) => void;
 export type WebSocketErrorHandler = (error: NuxtError<unknown>) => void;
 
 export class WebSocketHandler {
-  private listeners: Array<WebSocketCallback> = [];
-
-  private outQueue: Array<string> = [];
-  private inQueue: Array<string> = [];
-
-  private ws: WebSocket | undefined = undefined;
-  private connected: boolean = false;
-
-  private errorHandler: WebSocketErrorHandler | undefined = undefined;
+  private transport: ReconnectingWebSocket | undefined;
+  private errorHandler: WebSocketErrorHandler | undefined;
 
   constructor(route: string) {
     if (import.meta.server) return;
-    const isSecure = location.protocol === "https:";
-    const url = (isSecure ? "wss://" : "ws://") + location.host + route;
-    this.ws = new WebSocket(url);
-
-    this.ws.onopen = () => {
-      this.connected = true;
-      for (const message of this.outQueue) {
-        this.ws?.send(message);
-      }
-    };
-
-    this.ws.onmessage = (e) => {
-      const message = e.data;
-      switch (message) {
-        case "unauthenticated": {
-          const error = createError({
+    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const transport = new ReconnectingWebSocket(
+      `${protocol}//${location.host}${route}`,
+    );
+    this.transport = transport;
+    transport.listenState((state) => {
+      if (state === "unauthenticated" && this.errorHandler) {
+        this.errorHandler(
+          createError({
             statusCode: 403,
             statusMessage: "Unable to connect to websocket - unauthenticated",
-          });
-          if (this.errorHandler) {
-            return this.errorHandler(error);
-          } else {
-            throw error;
-          }
-        }
+          }),
+        );
       }
-      if (this.listeners.length == 0) {
-        this.inQueue.push(message);
-        return;
-      }
-
-      for (const listener of this.listeners) {
-        listener(message);
-      }
-    };
+    });
+    const reconnect = () => transport.reconnect();
+    window.addEventListener("online", reconnect);
+    if (import.meta.hot)
+      import.meta.hot.dispose(() => {
+        window.removeEventListener("online", reconnect);
+        transport.dispose();
+      });
   }
 
   error(handler: WebSocketErrorHandler) {
     this.errorHandler = handler;
   }
-
   listen(callback: WebSocketCallback) {
-    this.listeners.push(callback);
+    return this.transport?.listen(callback) ?? (() => {});
   }
-
+  listenState(callback: (state: SocketState) => void) {
+    if (this.transport) return this.transport.listenState(callback);
+    callback("connecting");
+    return () => {};
+  }
   send(message: string) {
-    if (!this.connected || !this.ws) {
-      this.outQueue.push(message);
-      return;
-    }
-
-    this.ws.send(message);
+    this.transport?.send(message);
+  }
+  subscribe(key: string, message: string) {
+    this.transport?.subscribe(key, message);
+  }
+  unsubscribe(key: string, message?: string) {
+    this.transport?.unsubscribe(key, message);
   }
 }
