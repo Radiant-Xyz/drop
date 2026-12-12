@@ -13,6 +13,8 @@ env:
 
 jobs:
   build:
+    outputs:
+      today: ${{ steps.get_final_ver.outputs.today }}
     strategy:
       fail-fast: false
       matrix:
@@ -61,7 +63,7 @@ jobs:
       - name: Determine final version
         id: get_final_ver
         run: |
-          BASE_VER=v$(jq -r '.version' package.json)
+          BASE_VER=v$(jq -r '.version' server/package.json)
           TODAY=$(date +'%Y.%m.%d')
 
           echo "Today will be: $TODAY"
@@ -76,7 +78,25 @@ jobs:
           echo "Drop's release tag will be: $FINAL_VER"
           echo "final_ver=$FINAL_VER" >> $GITHUB_OUTPUT
 
-      - name: Build and push by digest
+      - name: Build runtime for smoke tests
+        uses: docker/build-push-action@v7
+        with:
+          platforms: ${{ matrix.platform }}
+          tags: drop:smoke
+          load: true
+          build-args: |
+            BUILD_DROP_VERSION=${{ steps.get_final_ver.outputs.final_ver }}
+            BUILD_GIT_REF=${{ github.sha }}
+
+      - name: Set up Node.js for smoke tests
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Test packaged runtime before publishing
+        run: node scripts/smoke/container.mjs drop:smoke
+
+      - name: Push tested image by digest
         id: build
         uses: docker/build-push-action@v7
         with:
@@ -136,7 +156,7 @@ jobs:
             ghcr.io/drop-OSS/drop
           tags: |
             type=schedule,pattern=nightly
-            type=schedule,pattern=nightly.${{ steps.get_final_ver.outputs.today }}
+            type=schedule,pattern=nightly.${{ needs.build.outputs.today }}
             type=semver,pattern=v{{version}}
             type=semver,pattern=v{{major}}.{{minor}}
             type=semver,pattern=v{{major}}

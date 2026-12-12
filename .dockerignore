@@ -6,3 +6,21 @@
 
 /.pnpm-store
 **/target
+
+# Keep local builds, test storage, credentials, and logs out of the image context.
+**/.git
+**/.output
+**/.nuxt
+**/.nitro
+**/.cache
+**/.data
+**/.env
+**/.env.*
+!**/.env.example
+**/logs
+**/*.log
+CAS_ROADMAP.md
+
+# Generated from Prisma schemas and protobuf sources during the build.
+/server/prisma/client
+/server/server/internal/proto
