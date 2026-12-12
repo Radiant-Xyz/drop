@@ -108,8 +108,8 @@ fn test_stratified_compression_probe_handles_mixed_files() {
     );
 
     // Highly compressible text/JSON -> compressible (Some(level))
-    let text = b"{\"asset_id\": 12345, \"name\": \"character_mesh\", \"lod\": [0, 1, 2]}\n"
-        .repeat(20_000);
+    let text =
+        b"{\"asset_id\": 12345, \"name\": \"character_mesh\", \"lod\": [0, 1, 2]}\n".repeat(20_000);
     let p_text = probe_compression(&text);
     assert!(
         p_text.zstd_level.is_some(),
@@ -185,7 +185,10 @@ fn test_adaptive_recipes_cross_patching_and_recovery() {
     )
     .unwrap();
 
-    assert_eq!(s2.exact_reused_files, 1, "renamed.blk should be exact-reused");
+    assert_eq!(
+        s2.exact_reused_files, 1,
+        "renamed.blk should be exact-reused"
+    );
     assert!(
         s2.chunked_reused_raw_bytes > 400_000,
         "sound.pck should reuse most chunks via FastCDC, got {}",
@@ -301,8 +304,10 @@ fn test_renamed_and_modified_binary_uses_sketch_delta() {
     shifted.extend_from_slice(&make_simulated_binary(123, 512_000, 1));
     fs::write(v2_dir.join("bin/engine_v2_renamed.dll"), &shifted).unwrap();
 
-    let (t1, _) = ingest_snapshot(&store, &v1_dir, &cfg, None, &["v1".into()], |_, _, _| {}).unwrap();
-    let (t2, s2) = ingest_snapshot(&store, &v2_dir, &cfg, None, &["v2".into()], |_, _, _| {}).unwrap();
+    let (t1, _) =
+        ingest_snapshot(&store, &v1_dir, &cfg, None, &["v1".into()], |_, _, _| {}).unwrap();
+    let (t2, s2) =
+        ingest_snapshot(&store, &v2_dir, &cfg, None, &["v2".into()], |_, _, _| {}).unwrap();
 
     assert_eq!(
         s2.delta_renamed_matches, 1,
@@ -448,8 +453,15 @@ fn test_tree_hash_is_deterministic_across_dir_zip_and_time() {
 
     // Server A ingests from directory
     let store_a = LocalCasStore::open(tmp.path().join("cas_a")).unwrap();
-    let (_, stats_a) =
-        ingest_snapshot(&store_a, &dir, &cfg, Some("main"), &["v1".into()], |_, _, _| {}).unwrap();
+    let (_, stats_a) = ingest_snapshot(
+        &store_a,
+        &dir,
+        &cfg,
+        Some("main"),
+        &["v1".into()],
+        |_, _, _| {},
+    )
+    .unwrap();
 
     // Wait briefly so timestamps differ, then pack the exact same files into a .zip
     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -468,8 +480,7 @@ fn test_tree_hash_is_deterministic_across_dir_zip_and_time() {
 
     // Server B ingests from .zip into a completely separate CAS store
     let store_b = LocalCasStore::open(tmp.path().join("cas_b")).unwrap();
-    let (_, stats_b) =
-        ingest_snapshot(&store_b, &zip_path, &cfg, None, &[], |_, _, _| {}).unwrap();
+    let (_, stats_b) = ingest_snapshot(&store_b, &zip_path, &cfg, None, &[], |_, _, _| {}).unwrap();
 
     assert_eq!(
         stats_a.tree_hash, stats_b.tree_hash,
@@ -492,14 +503,25 @@ fn test_preflight_disk_check_and_gc_temp_cleanup() {
         ..Default::default()
     };
     let err = ingest_snapshot(&store, &src, &impossible_cfg, None, &[], |_, _, _| {});
-    assert!(err.is_err(), "preflight disk check must reject impossible space requirement");
+    assert!(
+        err.is_err(),
+        "preflight disk check must reject impossible space requirement"
+    );
     assert!(
         store.list_object_hashes().unwrap().is_empty(),
         "failed preflight must not write any objects"
     );
 
     // Normal ingest succeeds
-    ingest_snapshot(&store, &src, &IngestConfig::default(), None, &[], |_, _, _| {}).unwrap();
+    ingest_snapshot(
+        &store,
+        &src,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
 
     // Simulate a leftover `.tmp` file from a crashed ingest and verify `gc` sweeps it!
     let leftover = store.root().join("objects/.tmp_crashed_write");
@@ -661,4 +683,299 @@ fn test_libarchive_tar_gz_matches_directory_tree_hash() {
         fs::read(out.join("sub/data.bin")).unwrap(),
         fs::read(src_dir.join("sub/data.bin")).unwrap()
     );
+}
+
+#[test]
+fn test_split_zip_matches_single_archive_and_rejects_missing_volume() {
+    use crate::cas::ingest_snapshot_with_volumes;
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("game.zip");
+    let data = prng_bytes(1234, 100_000);
+    let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    writer
+        .start_file("game.bin", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(&data).unwrap();
+    writer.finish().unwrap();
+    let bytes = fs::read(&archive).unwrap();
+    let paths: Vec<_> = bytes
+        .chunks(32_000)
+        .enumerate()
+        .map(|(index, part)| {
+            let path = tmp.path().join(format!("game.zip.{:03}", index + 1));
+            fs::write(&path, part).unwrap();
+            path
+        })
+        .collect();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let (_, single) = ingest_snapshot(
+        &store,
+        &archive,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    let (_, split) = ingest_snapshot_with_volumes(
+        &store,
+        &paths[0],
+        &paths[1..],
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(single.tree_hash, split.tree_hash);
+    let broken = LocalCasStore::open(tmp.path().join("broken")).unwrap();
+    assert!(
+        ingest_snapshot_with_volumes(
+            &broken,
+            &paths[0],
+            &paths[2..],
+            &IngestConfig::default(),
+            Some("must-not-publish"),
+            &[],
+            |_, _, _| {}
+        )
+        .is_err()
+    );
+    assert!(broken.resolve_ref("must-not-publish").is_err());
+}
+
+#[cfg(target_os = "linux")]
+fn rar_fixture_parts(directory: &Path) -> Vec<std::path::PathBuf> {
+    let sources = [
+        include_str!("fixtures/test_read_format_rar5_multiarchive_solid.part01.rar.uu"),
+        include_str!("fixtures/test_read_format_rar5_multiarchive_solid.part02.rar.uu"),
+        include_str!("fixtures/test_read_format_rar5_multiarchive_solid.part03.rar.uu"),
+        include_str!("fixtures/test_read_format_rar5_multiarchive_solid.part04.rar.uu"),
+    ];
+    sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| {
+            let mut bytes = Vec::new();
+            for line in source
+                .lines()
+                .skip_while(|line| !line.starts_with("begin "))
+                .skip(1)
+                .take_while(|line| *line != "end")
+            {
+                let line = line.as_bytes();
+                if line.is_empty() {
+                    continue;
+                }
+                let length = ((line[0].wrapping_sub(32)) & 63) as usize;
+                let mut decoded = Vec::new();
+                for block in line[1..].chunks_exact(4) {
+                    let a = [block[0], block[1], block[2], block[3]]
+                        .map(|byte| byte.wrapping_sub(32) & 63);
+                    decoded.extend_from_slice(&[
+                        (a[0] << 2) | (a[1] >> 4),
+                        (a[1] << 4) | (a[2] >> 2),
+                        (a[2] << 6) | a[3],
+                    ]);
+                }
+                bytes.extend_from_slice(&decoded[..length]);
+            }
+            let path = directory.join(format!("game.part{}.rar", index + 1));
+            fs::write(&path, bytes).unwrap();
+            path
+        })
+        .collect()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_solid_rar_volumes_verify_every_file_and_reject_incomplete_sets() {
+    use crate::cas::{ingest_snapshot_with_volumes, reconstruct_file_bytes};
+    let tmp = TempDir::new().unwrap();
+    let paths = rar_fixture_parts(tmp.path());
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let (tree, _) = ingest_snapshot_with_volumes(
+        &store,
+        &paths[0],
+        &paths[1..],
+        &IngestConfig::default(),
+        Some("complete"),
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    let expected = [
+        ("cebula.txt", 0x7e5ec49e),
+        ("test.bin", 0x7cca70cd),
+        ("test1.bin", 0x7e13b2c6),
+        ("test2.bin", 0xf166afcb),
+        ("test3.bin", 0x9fb123d9),
+        ("test4.bin", 0x10c43ed4),
+        ("test5.bin", 0xb9d155f2),
+        ("test6.bin", 0x36a448ff),
+        ("elf-Linux-ARMv7-ls", 0x886f91eb),
+    ];
+    assert_eq!(tree.files.len(), expected.len());
+    for (name, expected_crc) in expected {
+        let entry = tree.files.iter().find(|file| file.path == name).unwrap();
+        let record = store.get_recipe(&entry.file_hash).unwrap();
+        let data =
+            reconstruct_file_bytes(&store, &store.build_file_index().unwrap(), &record).unwrap();
+        let mut crc: u32 = !0;
+        for byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb88320u32.wrapping_mul(crc & 1));
+            }
+        }
+        assert_eq!(!crc, expected_crc, "{name}");
+    }
+    for remaining in [&paths[1..3], &paths[2..], &[][..]] {
+        let broken =
+            LocalCasStore::open(tmp.path().join(format!("broken-{}", remaining.len()))).unwrap();
+        assert!(
+            ingest_snapshot_with_volumes(
+                &broken,
+                &paths[0],
+                remaining,
+                &IngestConfig::default(),
+                Some("must-not-publish"),
+                &[],
+                |_, _, _| {}
+            )
+            .is_err()
+        );
+        assert!(broken.resolve_ref("must-not-publish").is_err());
+    }
+}
+
+#[test]
+fn encrypted_zip_ingestion_verifies_password_and_integrity_including_split_streams() {
+    use crate::cas::ingest_snapshot_with_password;
+    use zip::unstable::write::FileOptionsExt;
+    let tmp = TempDir::new().unwrap();
+    let key = " ZIP fixture \n ü ";
+    let payload = prng_bytes(812, 120_000);
+    let directory = tmp.path().join("source");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("clear.txt"), b"unencrypted entry").unwrap();
+    fs::write(directory.join("secret.bin"), &payload).unwrap();
+    let reference = LocalCasStore::open(tmp.path().join("reference")).unwrap();
+    let (_, expected) = ingest_snapshot(
+        &reference,
+        &directory,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    for (mode, aes) in [
+        ("zipcrypto", None),
+        ("aes128", Some(zip::AesMode::Aes128)),
+        ("aes256", Some(zip::AesMode::Aes256)),
+    ] {
+        let source = tmp.path().join(format!("{mode}.zip"));
+        let mut writer = zip::ZipWriter::new(fs::File::create(&source).unwrap());
+        let plain = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .unix_permissions(0o644);
+        writer.start_file("clear.txt", plain).unwrap();
+        writer.write_all(b"unencrypted entry").unwrap();
+        let encrypted = match aes {
+            Some(aes) => plain.with_aes_encryption(aes, key),
+            None => plain.with_deprecated_encryption(key.as_bytes()),
+        };
+        writer.start_file("secret.bin", encrypted).unwrap();
+        writer.write_all(&payload).unwrap();
+        writer.finish().unwrap();
+        for stream in [false, true] {
+            let cfg = IngestConfig {
+                max_delta_file_size: if stream { 32 } else { 1024 * 1024 },
+                ..Default::default()
+            };
+            let store = LocalCasStore::open(tmp.path().join(format!("{mode}-{stream}"))).unwrap();
+            for attempt in [None, Some(b"incorrect fixture key".as_slice())] {
+                assert!(
+                    ingest_snapshot_with_password(
+                        &store,
+                        &source,
+                        &[],
+                        attempt,
+                        &cfg,
+                        Some("main"),
+                        &["test".into()],
+                        |_, _, _| {}
+                    )
+                    .is_err()
+                );
+                assert!(store.load_refs().unwrap().snapshots.is_empty());
+                assert!(store.resolve_ref("main").is_err());
+            }
+            // Retry the same archive with a corrected password, without recreating the store.
+            let (manifest, tree) = ingest_snapshot_with_password(
+                &store,
+                &source,
+                &[],
+                Some(key.as_bytes()),
+                &cfg,
+                None,
+                &[],
+                |_, _, _| {},
+            )
+            .unwrap();
+            assert_eq!(tree.tree_hash, expected.tree_hash);
+            let dest = tmp.path().join(format!("checkout-{mode}-{stream}"));
+            checkout_or_patch(&store, &manifest, &dest, |_, _, _| {}).unwrap();
+            assert_dirs_identical(&directory, &dest);
+        }
+        let mut archive = zip::ZipArchive::new(fs::File::open(&source).unwrap()).unwrap();
+        let entry = archive.by_index_raw(1).unwrap();
+        let bad_offset = (entry.data_start() + entry.compressed_size() - 1) as usize;
+        let mut data = fs::read(&source).unwrap();
+        data[bad_offset] ^= 1;
+        let corrupt = tmp.path().join(format!("corrupt-{mode}.zip"));
+        fs::write(&corrupt, data).unwrap();
+        for stream in [false, true] {
+            let cfg = IngestConfig {
+                max_delta_file_size: if stream { 32 } else { 1024 * 1024 },
+                ..Default::default()
+            };
+            let store =
+                LocalCasStore::open(tmp.path().join(format!("corrupt-{mode}-{stream}"))).unwrap();
+            assert!(
+                ingest_snapshot_with_password(
+                    &store,
+                    &corrupt,
+                    &[],
+                    Some(key.as_bytes()),
+                    &cfg,
+                    None,
+                    &[],
+                    |_, _, _| {}
+                )
+                .is_err()
+            );
+            assert!(store.load_refs().unwrap().snapshots.is_empty());
+        }
+        let data = fs::read(&source).unwrap();
+        let midpoint = data.len() / 2;
+        let first = tmp.path().join(format!("{mode}.zip.001"));
+        let second = tmp.path().join(format!("{mode}.zip.002"));
+        fs::write(&first, &data[..midpoint]).unwrap();
+        fs::write(&second, &data[midpoint..]).unwrap();
+        let store = LocalCasStore::open(tmp.path().join(format!("split-{mode}"))).unwrap();
+        let (_, tree) = ingest_snapshot_with_password(
+            &store,
+            &first,
+            &[second],
+            Some(key.as_bytes()),
+            &IngestConfig::default(),
+            None,
+            &[],
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(tree.tree_hash, expected.tree_hash);
+    }
 }

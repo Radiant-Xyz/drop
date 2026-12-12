@@ -1,13 +1,13 @@
+use super::volumes::ArchiveVolumes;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use droplet_types::{
-    CAS_TREE_FORMAT, ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, TreeFileEntry,
-    TreeManifest,
+    CAS_TREE_FORMAT, ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, TreeFileEntry, TreeManifest,
 };
 use fastcdc::v2020::{FastCDC, StreamCDC};
 #[cfg(target_os = "linux")]
@@ -125,11 +125,73 @@ pub fn ingest_snapshot<F>(
     config: &IngestConfig,
     track: Option<&str>,
     tags: &[String],
+    on_progress: F,
+) -> Result<(TreeManifest, IngestStats)>
+where
+    F: FnMut(usize, usize, &str),
+{
+    ingest_snapshot_with_volumes(store, source, &[], config, track, tags, on_progress)
+}
+
+pub fn ingest_snapshot_with_volumes<F>(
+    store: &LocalCasStore,
+    source: &Path,
+    additional_volumes: &[PathBuf],
+    config: &IngestConfig,
+    track: Option<&str>,
+    tags: &[String],
+    on_progress: F,
+) -> Result<(TreeManifest, IngestStats)>
+where
+    F: FnMut(usize, usize, &str),
+{
+    ingest_snapshot_with_password(
+        store,
+        source,
+        additional_volumes,
+        None,
+        config,
+        track,
+        tags,
+        on_progress,
+    )
+}
+
+/// Passwords are used only while reading ZIP entries and are never stored in CAS metadata.
+pub fn ingest_snapshot_with_password<F>(
+    store: &LocalCasStore,
+    source: &Path,
+    additional_volumes: &[PathBuf],
+    password: Option<&[u8]>,
+    config: &IngestConfig,
+    track: Option<&str>,
+    tags: &[String],
     mut on_progress: F,
 ) -> Result<(TreeManifest, IngestStats)>
 where
     F: FnMut(usize, usize, &str),
 {
+    let volumes: Vec<PathBuf> = std::iter::once(source.to_path_buf())
+        .chain(additional_volumes.iter().cloned())
+        .collect();
+    if source.is_dir() && !additional_volumes.is_empty() {
+        bail!("Archive volumes cannot be used with a directory");
+    }
+    let is_zip = source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        || (source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.len() >= 3 && ext.bytes().all(|c| c.is_ascii_digit()))
+            && source
+                .file_stem()
+                .and_then(|stem| Path::new(stem).extension())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")));
+    if password.is_some() && (source.is_dir() || !is_zip) {
+        bail!("Archive passwords are currently supported only for ZIP archives");
+    }
+    super::rar_volumes::validate_rar_volumes(&volumes)?;
     let mut index = store.build_file_index()?;
     let mut stats = IngestStats::default();
     let mut files = Vec::new();
@@ -168,26 +230,13 @@ where
                 let data = fs::read(&full_path)
                     .with_context(|| format!("failed to read {}", full_path.display()))?;
                 ingest_file_bytes(
-                    store,
-                    &mut index,
-                    &rel_path,
-                    executable,
-                    &data,
-                    config,
-                    &mut stats,
+                    store, &mut index, &rel_path, executable, &data, config, &mut stats,
                 )?
             } else {
                 let file = File::open(&full_path)
                     .with_context(|| format!("failed to open {}", full_path.display()))?;
                 ingest_large_stream(
-                    store,
-                    &mut index,
-                    &rel_path,
-                    size,
-                    executable,
-                    file,
-                    config,
-                    &mut stats,
+                    store, &mut index, &rel_path, size, executable, file, config, &mut stats,
                 )?
             };
             files.push(tree_entry);
@@ -196,15 +245,27 @@ where
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        || (source
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.len() >= 3 && e.bytes().all(|c| c.is_ascii_digit()))
+            && source
+                .file_stem()
+                .and_then(|s| Path::new(s).extension())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip")))
     {
-        let file = File::open(source)
-            .with_context(|| format!("failed to open zip archive {}", source.display()))?;
+        let file = ArchiveVolumes::open(&volumes).with_context(|| {
+            format!(
+                "failed to open zip archive volumes for {}",
+                source.display()
+            )
+        })?;
         let mut archive = zip::ZipArchive::new(file)
             .with_context(|| format!("failed to parse zip archive {}", source.display()))?;
 
         let mut zip_entries: Vec<(String, usize, u64, bool)> = Vec::new();
         for i in 0..archive.len() {
-            let entry = archive.by_index(i)?;
+            let entry = archive.by_index_raw(i)?;
             if entry.is_dir() {
                 continue;
             }
@@ -220,36 +281,36 @@ where
         let total = zip_entries.len();
         for (idx, (rel_path, zip_idx, size, executable)) in zip_entries.into_iter().enumerate() {
             on_progress(idx + 1, total, &rel_path);
-            let mut entry = archive.by_index(zip_idx)?;
+            let mut entry = match password {
+                Some(key) => archive.by_index_decrypt(zip_idx, key),
+                None => archive.by_index(zip_idx),
+            }
+            .context("Cannot open ZIP entry: a password may be required or incorrect")?;
             let tree_entry = if size <= config.max_delta_file_size {
                 let mut data = Vec::with_capacity(size as usize);
-                entry.read_to_end(&mut data)?;
+                entry.read_to_end(&mut data).context("ZIP integrity check failed: the password may be incorrect or the archive damaged")?;
+                if data.len() as u64 != size {
+                    bail!("ZIP entry is truncated");
+                }
                 ingest_file_bytes(
-                    store,
-                    &mut index,
-                    &rel_path,
-                    executable,
-                    &data,
-                    config,
-                    &mut stats,
+                    store, &mut index, &rel_path, executable, &data, config, &mut stats,
                 )?
             } else {
                 ingest_large_stream(
-                    store,
-                    &mut index,
-                    &rel_path,
-                    size,
-                    executable,
-                    entry,
-                    config,
-                    &mut stats,
+                    store, &mut index, &rel_path, size, executable, entry, config, &mut stats,
                 )?
             };
             files.push(tree_entry);
         }
-    } else if is_supported_libarchive_file(source) {
+    } else if is_supported_libarchive_file(source)
+        || !additional_volumes.is_empty()
+        || source
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.len() >= 3 && e.bytes().all(|c| c.is_ascii_digit()))
+    {
         ingest_libarchive_file(
-            source,
+            &volumes,
             store,
             &mut index,
             config,
@@ -278,9 +339,7 @@ where
     };
 
     let tree_hash = store.put_tree(&tree)?;
-    let source_name = source
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string());
+    let source_name = source.file_name().map(|n| n.to_string_lossy().to_string());
     store.register_snapshot(&tree_hash, &tree, created_at, source_name, track, tags)?;
 
     stats.tree_hash = tree_hash;
@@ -309,7 +368,9 @@ fn ingest_file_bytes(
     if index.by_file_hash.contains_key(&file_hash) {
         stats.exact_reused_files += 1;
         stats.exact_reused_bytes += size;
-        index.by_path.insert(rel_path.to_string(), file_hash.clone());
+        index
+            .by_path
+            .insert(rel_path.to_string(), file_hash.clone());
         return Ok(TreeFileEntry {
             path: rel_path.to_string(),
             size,
@@ -783,7 +844,7 @@ impl Read for LibArchiveEntryReader<'_> {
 
 #[cfg(target_os = "linux")]
 fn ingest_libarchive_file<F>(
-    source: &Path,
+    volumes: &[PathBuf],
     store: &LocalCasStore,
     index: &mut CasFileIndex,
     config: &IngestConfig,
@@ -808,9 +869,12 @@ where
             .support_compression(ReadCompression::All)
             .map_err(|e| anyhow::anyhow!("libarchive compression init failed: {e}"))?;
         let mut scan = scan_builder
-            .open_file(source)
-            .map_err(|e| anyhow::anyhow!("failed to open archive {}: {e}", source.display()))?;
-        while let Some(header) = scan.next_header() {
+            .open_files(volumes)
+            .map_err(|e| anyhow::anyhow!("failed to open archive {}: {e}", volumes[0].display()))?;
+        while let Some(header) = scan
+            .try_next_header()
+            .map_err(|e| anyhow::anyhow!("Archive header error: {e}"))?
+        {
             if matches!(header.filetype(), LibArchiveFileType::RegularFile) {
                 total_entries += 1;
                 if header.size() > 0 {
@@ -831,11 +895,14 @@ where
         .support_compression(ReadCompression::All)
         .map_err(|e| anyhow::anyhow!("libarchive compression init failed: {e}"))?;
     let mut archive = builder
-        .open_file(source)
-        .map_err(|e| anyhow::anyhow!("failed to open archive {}: {e}", source.display()))?;
+        .open_files(volumes)
+        .map_err(|e| anyhow::anyhow!("failed to open archive {}: {e}", volumes[0].display()))?;
 
     let mut idx = 0usize;
-    while let Some(header) = archive.next_header() {
+    while let Some(header) = archive
+        .try_next_header()
+        .map_err(|e| anyhow::anyhow!("Archive header error: {e}"))?
+    {
         if !matches!(header.filetype(), LibArchiveFileType::RegularFile) {
             continue;
         }
@@ -851,6 +918,12 @@ where
             reader
                 .read_to_end(&mut data)
                 .with_context(|| format!("failed to extract '{rel_path}' from archive"))?;
+            if data.len() as u64 != size {
+                bail!(
+                    "Archive entry '{rel_path}' is truncated: expected {size} bytes, got {}",
+                    data.len()
+                );
+            }
             ingest_file_bytes(store, index, &rel_path, false, &data, config, stats)?
         } else {
             ingest_large_stream(store, index, &rel_path, size, false, reader, config, stats)?
@@ -863,7 +936,7 @@ where
 
 #[cfg(not(target_os = "linux"))]
 fn ingest_libarchive_file<F>(
-    source: &Path,
+    volumes: &[PathBuf],
     _store: &LocalCasStore,
     _index: &mut CasFileIndex,
     _config: &IngestConfig,
@@ -876,6 +949,6 @@ where
 {
     bail!(
         "libarchive extraction for '{}' is currently only supported on Linux",
-        source.display()
+        volumes[0].display()
     );
 }

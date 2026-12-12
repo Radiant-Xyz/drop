@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::default::Default;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::{self, Read};
 use std::mem;
 use std::path::Path;
@@ -32,6 +32,18 @@ unsafe extern "C" fn stream_read_callback(
     }
 }
 
+fn volume_error<T: Handle + ?Sized>(handle: &T) -> ArchiveError {
+    let message = unsafe {
+        let ptr = ffi::archive_error_string(handle.handle());
+        if ptr.is_null() {
+            "Unknown archive volume error".into()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    };
+    ArchiveError::Sys(handle.err_code(), message)
+}
+
 pub trait Reader: Handle {
     fn entry(&mut self) -> &mut ReaderEntry;
 
@@ -41,10 +53,17 @@ pub trait Reader: Handle {
 
     fn next_header(&mut self) -> Option<&mut ReaderEntry> {
         let res = unsafe { ffi::archive_read_next_header(self.handle(), &mut self.entry().handle) };
-        if res == 0 {
-            Some(self.entry())
-        } else {
-            None
+        if res == 0 { Some(self.entry()) } else { None }
+    }
+
+    /// Distinguish a verified end-of-archive from damaged or missing headers.
+    fn try_next_header(&mut self) -> ArchiveResult<Option<&mut ReaderEntry>> {
+        let result =
+            unsafe { ffi::archive_read_next_header(self.handle(), &mut self.entry().handle) };
+        match result {
+            ffi::ARCHIVE_OK => Ok(Some(self.entry())),
+            ffi::ARCHIVE_EOF => Ok(None),
+            _ => Err(volume_error(self)),
         }
     }
 
@@ -120,6 +139,40 @@ impl FileReader {
                     Ok(Self::new(builder.handle()))
                 }
                 _ => Err(ArchiveError::from(&builder as &dyn Handle)),
+            }
+        }
+    }
+
+    pub fn open_files<T: AsRef<Path>>(mut builder: Builder, files: &[T]) -> ArchiveResult<Self> {
+        builder.check_consumed()?;
+        let invalid = || {
+            ArchiveError::Sys(
+                ::error::ErrCode(libc::EINVAL),
+                "Invalid archive volume path".into(),
+            )
+        };
+        if files.is_empty() {
+            return Err(invalid());
+        }
+        let names: Vec<CString> = files
+            .iter()
+            .map(|file| {
+                CString::new(file.as_ref().to_string_lossy().as_bytes()).map_err(|_| invalid())
+            })
+            .collect::<ArchiveResult<_>>()?;
+        let mut pointers: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+        pointers.push(ptr::null());
+        unsafe {
+            match ffi::archive_read_open_filenames(
+                builder.handle(),
+                pointers.as_mut_ptr(),
+                BLOCK_SIZE,
+            ) {
+                ffi::ARCHIVE_OK => {
+                    builder.consume();
+                    Ok(Self::new(builder.handle()))
+                }
+                _ => Err(volume_error(&builder)),
             }
         }
     }
@@ -316,6 +369,11 @@ impl Builder {
     pub fn open_file<T: AsRef<Path>>(self, file: T) -> ArchiveResult<FileReader> {
         self.check_consumed()?;
         FileReader::open(self, file)
+    }
+
+    /// Opens an explicitly ordered volume list; libarchive owns copies of the paths.
+    pub fn open_files<T: AsRef<Path>>(self, files: &[T]) -> ArchiveResult<FileReader> {
+        FileReader::open_files(self, files)
     }
 
     pub fn open_stream<T: Any + Read>(self, src: T) -> ArchiveResult<StreamReader> {
