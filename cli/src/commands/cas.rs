@@ -1,4 +1,4 @@
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use clap::Subcommand;
 use droplet_rs::cas::{
     IngestConfig, LocalCasStore, RepackConfig, cas_stats, checkout_or_patch, fsck_with_progress,
-    gc, ingest_snapshot, rebuild_refs_from_trees, repack_with_progress,
+    gc, ingest_snapshot_with_password, rebuild_refs_from_trees, repack_with_progress,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 
@@ -16,6 +16,12 @@ pub enum CasCommands {
     Ingest {
         /// Path to a game folder or ZIP, 7z, RAR, or tar archive
         source: PathBuf,
+        /// Additional archive volume in numeric order (repeat for every remaining part)
+        #[arg(long = "volume")]
+        volumes: Vec<PathBuf>,
+        /// Read the ZIP password as a JSON string from stdin (never from arguments)
+        #[arg(long)]
+        password_stdin: bool,
         /// Path to the CAS store directory
         #[arg(short, long)]
         store: PathBuf,
@@ -174,6 +180,8 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
     match cmd {
         CasCommands::Ingest {
             source,
+            volumes,
+            password_stdin,
             store: store_path,
             track,
             tags,
@@ -185,9 +193,16 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                 check_disk_space: !skip_space_check,
                 ..Default::default()
             };
-            let (_tree, stats) = ingest_snapshot(
+            let password = if password_stdin {
+                Some(read_zip_password(std::io::stdin().lock())?)
+            } else {
+                None
+            };
+            let (_tree, stats) = ingest_snapshot_with_password(
                 &store,
                 &source,
+                &volumes,
+                password.as_ref().map(|value| value.as_bytes()),
                 &config,
                 track.as_deref(),
                 &tags,
@@ -392,7 +407,11 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
             let mut last_pct: usize = usize::MAX;
             let mut last_phase = String::new();
             let report = repack_with_progress(&store, &cfg, |phase, done, total| {
-                let pct = if total == 0 { 100 } else { (done * 100) / total };
+                let pct = if total == 0 {
+                    100
+                } else {
+                    (done * 100) / total
+                };
                 if phase != last_phase || pct != last_pct {
                     last_phase = phase.to_string();
                     last_pct = pct;
@@ -460,4 +479,37 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// JSON preserves whitespace/newlines and EOF terminates the private password pipe.
+fn read_zip_password(input: impl Read) -> Result<String> {
+    let mut encoded = Vec::new();
+    input.take(32769).read_to_end(&mut encoded)?;
+    if encoded.len() > 32768 {
+        bail!("ZIP password input is too large");
+    }
+    let value: String = serde_json::from_slice(&encoded)
+        .map_err(|_| anyhow::anyhow!("ZIP password stdin must contain a JSON string"))?;
+    if value.len() > 4096 {
+        bail!("ZIP password must be at most 4096 UTF-8 bytes");
+    }
+    Ok(value)
+}
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+    #[test]
+    fn password_pipe_preserves_whitespace_and_rejects_invalid_input() {
+        let key = " space \n ü ";
+        assert_eq!(
+            read_zip_password(serde_json::to_string(key).unwrap().as_bytes()).unwrap(),
+            key
+        );
+        assert!(read_zip_password(b"{}".as_slice()).is_err());
+        assert!(read_zip_password(vec![b'x'; 32769].as_slice()).is_err());
+        assert!(
+            read_zip_password(serde_json::to_string(&"x".repeat(4097)).unwrap().as_bytes())
+                .is_err()
+        );
+    }
 }

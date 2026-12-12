@@ -2,14 +2,19 @@ pub mod delta;
 pub mod ingest;
 pub mod maintenance;
 pub mod patch;
+mod rar_volumes;
 pub mod similarity;
 pub mod store;
+mod volumes;
 
 #[cfg(test)]
 mod tests;
 
 pub use delta::{apply_delta, decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes};
-pub use ingest::{IngestConfig, IngestStats, ingest_snapshot, normalize_rel_path};
+pub use ingest::{
+    IngestConfig, IngestStats, ingest_snapshot, ingest_snapshot_with_password,
+    ingest_snapshot_with_volumes, normalize_rel_path,
+};
 pub use maintenance::{
     CasStats, FsckReport, GcReport, RepackConfig, RepackReport, cas_stats, fsck,
     fsck_with_progress, gc, rebuild_refs_from_trees, repack, repack_with_progress,

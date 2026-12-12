@@ -36,7 +36,7 @@ test-generator = "0.3.1"
 blake3 = "1.8"
 fastcdc = "3.2"
 zstd = "0.13"
-zip = { version = "2.6", default-features = false, features = ["deflate"] }
+zip = { version = "2.6", default-features = false, features = ["deflate", "aes-crypto"] }
 walkdir = "2.5"
 tempfile = "3.19"
 libc = "0.2"
