@@ -2,7 +2,7 @@
 
 # Pinned to bookworm so the glibc here matches the torrential build stage
 # and the libarchive runtime package is named `libarchive13` (trixie renames it to libarchive13t64).
-FROM node:lts-bookworm-slim AS base
+FROM docker.io/library/node:lts-bookworm-slim AS base
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 WORKDIR /app
@@ -12,15 +12,14 @@ COPY package.json ./
 RUN PNPM_VERSION="$(node -p "require('./package.json').packageManager.split('@')[1].split('+')[0]")" \
     && npm install -g "pnpm@$PNPM_VERSION"
 
-COPY . .
-
 ### INSTALL DEPS ONCE
 FROM base AS deps
+COPY . .
 RUN pnpm install --frozen-lockfile --ignore-scripts
 
 ### BUILD TORRENTIAL
 # Bookworm-pinned to match the runtime image's glibc (a trixie build would not run on bookworm).
-FROM rustlang/rust:nightly-bookworm-slim AS rust-build
+FROM docker.io/rustlang/rust:nightly-bookworm-slim AS rust-build
 ## libarchive-dev + pkg-config let libarchive3-sys link libarchive dynamically (glibc).
 ## protobuf-compiler is kept for parity (torrential's build.rs uses a vendored protoc).
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -30,7 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
-COPY . .
+COPY libraries ./libraries
+COPY torrential ./torrential
+COPY cli ./cli
 ENV CARGO_TARGET_DIR=/build/target
 RUN cargo build --locked --release --manifest-path ./torrential/Cargo.toml \
     && cargo build --locked --release --manifest-path ./cli/Cargo.toml
@@ -41,7 +42,7 @@ FROM base AS build-system
 ENV NODE_ENV=production
 ENV NUXT_TELEMETRY_DISABLED=1
 
-## add git so drop can determine its git ref at build
+## git is available to build tools; pass the revision using BUILD_GIT_REF.
 RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
@@ -51,7 +52,7 @@ COPY --from=deps /app/node_modules ./node_modules
 
 
 ARG BUILD_DROP_VERSION
-ARG BUILD_GIT_REF
+ARG BUILD_GIT_REF=unknown
 
 ## build
 RUN pnpm run --filter=drop postinstall && pnpm run --filter=drop build
@@ -62,14 +63,6 @@ FROM base AS run-system
 
 ENV NODE_ENV=production
 ENV NUXT_TELEMETRY_DISABLED=1
-
-# The base stage's `COPY . .` puts the whole repo into the runtime WORKDIR (/app),
-# but at runtime only the artifacts copied explicitly below are needed. Drop the
-# inherited `torrential` source dir: the service resolves the binary by scanning
-# the cwd for `torrential`, and a directory there is spawned as ./torrential and
-# fails with EACCES. With it gone, resolution falls through to the `torrential`
-# binary installed on PATH (/usr/bin/torrential) below.
-RUN rm -rf /app/torrential
 
 # RUN --mount=type=cache,target=/root/.yarn YARN_CACHE_FOLDER=/root/.yarn yarn add --network-timeout 1000000 --no-lockfile --ignore-scripts prisma@6.11.1
 ## runtime deps:

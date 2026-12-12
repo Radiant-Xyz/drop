@@ -49,6 +49,10 @@ export class TorrentialService extends Service<unknown> {
     super(
       "torrential",
       () => {
+        // An explicitly configured executable takes precedence over source-tree detection.
+        const envPath = process.env.TORRENTIAL_PATH;
+        if (envPath) return spawn(envPath, [], {});
+
         const torrentialDir = "../torrential";
         if (fs.existsSync(torrentialDir)) {
           const stat = fs.statSync(torrentialDir);
@@ -74,9 +78,6 @@ export class TorrentialService extends Service<unknown> {
         if (localDir.includes("torrential")) {
           return spawn("./torrential", [], {});
         }
-
-        const envPath = process.env.TORRENTIAL_PATH;
-        if (envPath) return spawn(envPath, [], {});
 
         return spawn("torrential", [], {});
       },

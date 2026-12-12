@@ -5,6 +5,14 @@ on:
     branches: [develop]
     paths:
       - "server/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "cli/**"
+      - "libraries/droplet/**"
+      - "libraries/droplet_types/**"
+      - "libraries/libarchive/**"
+      - "torrential/**"
+      - "scripts/smoke/**"
       - "libraries/base/**"
       - "package.json"
       - "pnpm-lock.yaml"
@@ -14,6 +22,14 @@ on:
     branches: [develop]
     paths:
       - "server/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "cli/**"
+      - "libraries/droplet/**"
+      - "libraries/droplet_types/**"
+      - "libraries/libarchive/**"
+      - "torrential/**"
+      - "scripts/smoke/**"
       - "libraries/base/**"
       - "package.json"
       - "pnpm-lock.yaml"
@@ -33,6 +49,19 @@ jobs:
         with:
           node-version: 24
       - run: node --test server/tests/task-reconnection.test.mjs
+
+  container-smoke:
+    name: Container build and smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build runtime image
+        run: docker build --build-arg BUILD_GIT_REF="$GITHUB_SHA" --tag drop:smoke .
+      - name: Exercise packaged runtime
+        run: node scripts/smoke/container.mjs drop:smoke
 
   typecheck:
     name: Typecheck
