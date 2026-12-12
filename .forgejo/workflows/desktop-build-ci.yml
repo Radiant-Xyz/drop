@@ -1,0 +1,18 @@
+name: Desktop build checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  desktop-build-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: https://github.com/actions/checkout@v7
+      - uses: https://github.com/pnpm/action-setup@v6
+      - uses: https://github.com/actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: node --test desktop/build.test.mjs
