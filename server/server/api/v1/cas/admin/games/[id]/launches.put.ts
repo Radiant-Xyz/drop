@@ -4,6 +4,7 @@ import { readDropValidatedBody, throwingArktype } from "~/server/arktype";
 import aclManager from "~/server/internal/acls";
 import { replaceCasLaunchConfig } from "~/server/internal/cas/db";
 import { validateGameId } from "~/server/internal/cas/store";
+import { broadcastClientEvent } from "~/server/internal/clients/events";
 
 const LaunchEntry = type({
   "launchId?": "string",
@@ -101,6 +102,7 @@ export default defineEventHandler<{ body: typeof PutCasLaunchesBody.infer }>(
       cleanedProfiles,
       cleanedAssignments,
     );
+    broadcastClientEvent({ type: "game_updated", gameId });
 
     return { ok: true, ...result };
   },

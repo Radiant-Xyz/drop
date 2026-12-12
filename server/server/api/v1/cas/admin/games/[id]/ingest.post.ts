@@ -7,6 +7,7 @@ import {
   getStagedUpload,
   setStagedUploadStatus,
 } from "~/server/internal/cas/db";
+import { broadcastClientEvent } from "~/server/internal/clients/events";
 import {
   refreshGameCasStats,
   resolveGameCasLocation,
@@ -136,6 +137,11 @@ export default defineEventHandler(async (h3) => {
         await syncGameRefsToDb(gameId, ingestedTreeHash, { track, tags });
         progress(97);
         await refreshGameCasStats(gameId);
+        broadcastClientEvent({
+          type: "version_available",
+          gameId,
+          versionId: ingestedTreeHash,
+        });
 
         // Delete staged upload archive ONLY after CAS ingest and DB sync succeeded.
         if (cleanupUploadDir && cleanupUploadId) {
