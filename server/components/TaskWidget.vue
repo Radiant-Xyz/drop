@@ -10,7 +10,10 @@
           <XMarkIcon v-else-if="task.error" class="size-5 text-red-600" />
           <div
             v-else
-            class="size-2 bg-blue-600 rounded-full animate-pulse m-1"
+            class="size-2 rounded-full m-1"
+            :class="
+              live === false ? 'bg-zinc-500' : 'bg-blue-600 animate-pulse'
+            "
           />
         </div>
         <h3 class="truncate text-sm font-medium text-zinc-100">
@@ -60,5 +63,9 @@
 import { CheckCircleIcon, XMarkIcon } from "@heroicons/vue/24/solid";
 import type { TaskMessage } from "~/server/internal/tasks";
 
-defineProps<{ task: TaskMessage | undefined; active?: boolean }>();
+defineProps<{
+  task: TaskMessage | undefined;
+  active?: boolean;
+  live?: boolean;
+}>();
 </script>

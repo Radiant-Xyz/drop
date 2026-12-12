@@ -28,6 +28,9 @@ export default defineWebSocketHandler({
       taskHandler.connect(peer.id, id, peer, headers);
       return;
     }
+    if (text.startsWith("disconnect/")) {
+      taskHandler.disconnect(peer.id, text.substring("disconnect/".length));
+    }
   },
   close(peer, _details) {
     if (!peer.id) return;

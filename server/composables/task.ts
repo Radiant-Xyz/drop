@@ -1,79 +1,64 @@
+import { computed, getCurrentScope, onScopeDispose, shallowRef } from "vue";
 import type { TaskMessage } from "~/server/internal/tasks";
 import { WebSocketHandler } from "./ws";
+import {
+  TaskSubscriptions,
+  type TaskSyncState,
+} from "../utils/task-subscriptions";
+import type { SocketState } from "../utils/reconnecting-websocket";
 
 const websocketHandler = new WebSocketHandler("/api/v1/task");
-// const taskStates: { [key: string]:  } = {};
-const taskStates = new Map<string, Ref<TaskMessage | undefined>>();
-
-function handleUpdateMessage(msg: TaskMessage) {
-  const taskStates = useTaskStates();
-  const state = taskStates.get(msg.id);
-  if (!state) return;
-  if (!state.value || msg.reset) {
-    state.value = msg;
-    return;
-  }
-  state.value.log.push(...msg.log);
-
-  Object.assign(state.value, { ...msg, log: state.value.log });
-}
-
-websocketHandler.listen((message) => {
-  try {
-    // If it's an object, it's an update message
-    const msg = JSON.parse(message) as TaskMessage;
-    handleUpdateMessage(msg);
-  } catch {
-    // Otherwise it's control message
-    const taskStates = useTaskStates();
-
-    const [action, ...data] = message.split("/");
-
-    switch (action) {
-      case "connect": {
-        const taskReady = useTaskReady();
-        taskReady.value = true;
-        break;
-      }
-      case "disconnect": {
-        const disconnectTaskId = data[0];
-        taskStates.delete(disconnectTaskId);
-        console.log(`disconnected from ${disconnectTaskId}`);
-        break;
-      }
-      case "error": {
-        const [taskId, title, description] = data;
-        const state = taskStates.get(taskId);
-        if (!state) break;
-        state.value ??= {
-          id: taskId,
-          name: "Unknown task",
-          success: false,
-          progress: 0,
-          error: undefined,
-          log: [],
-          actions: [],
-        };
-        state.value.error = { title, description };
-        break;
-      }
-    }
-  }
+const subscriptions = new TaskSubscriptions(websocketHandler);
+const connection = shallowRef<SocketState>("connecting");
+websocketHandler.listenState((state) => {
+  connection.value = state;
 });
 
-const useTaskStates = () => taskStates;
+export const useTaskReady = () =>
+  computed(() => connection.value === "connected");
+export const useTaskConnectionState = () => computed(() => connection.value);
 
-export const useTaskReady = () => useState("taskready", () => false);
+export const useTaskMonitor = (taskId: string) => {
+  const task = shallowRef<TaskMessage | undefined>();
+  const state = shallowRef<TaskSyncState>("loading");
+  const message = shallowRef<string | undefined>();
+  if (import.meta.server) return { task, state, message, stop: () => {} };
+  const release = subscriptions.watch(taskId, (view) => {
+    task.value = view.task;
+    state.value = view.state;
+    message.value = view.message;
+  });
+  let released = false;
+  const stop = () => {
+    if (released) return;
+    released = true;
+    release();
+  };
+  if (getCurrentScope()) onScopeDispose(stop);
+  return { task, state, message, stop };
+};
 
-export const useTask = (taskId: string): Ref<TaskMessage | undefined> => {
-  if (import.meta.server) return ref(undefined);
-  const taskStates = useTaskStates();
-  const task = taskStates.get(taskId);
-  if (task && task.value && !task.value.error) return task;
+// Preserve the existing composable API for task tables and other consumers.
+export const useTask = (taskId: string): Ref<TaskMessage | undefined> =>
+  useTaskMonitor(taskId).task;
 
-  taskStates.set(taskId, ref(undefined));
-  console.log("connecting to " + taskId);
-  websocketHandler.send(`connect/${taskId}`);
-  // TODO: this may have changed behavior
-  return taskStates.get(taskId) ?? ref(undefined);
+export const useTaskStatusText = () => {
+  const { t } = useI18n();
+  const labels = computed(() => ({
+    completed: t("tasks.liveStatus.completed"),
+    failed: t("tasks.liveStatus.failed"),
+    running: t("tasks.liveStatus.running"),
+    loading: t("tasks.liveStatus.loading"),
+    disconnected: t("tasks.liveStatus.disconnected"),
+    unauthenticated: t("tasks.liveStatus.unauthenticated"),
+    unavailable: t("tasks.liveStatus.unavailable"),
+  }));
+  const descriptions = computed(() => ({
+    ready: "",
+    loading: t("tasks.liveStatus.messages.loading"),
+    disconnected: t("tasks.liveStatus.messages.disconnected"),
+    unauthenticated: t("tasks.liveStatus.messages.unauthenticated"),
+    unavailable: t("tasks.liveStatus.messages.unavailable"),
+  }));
+  return { labels, descriptions };
 };

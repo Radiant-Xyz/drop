@@ -24,6 +24,16 @@ permissions:
   contents: read
 
 jobs:
+  task-reconnection:
+    name: Task WebSocket recovery regressions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: node --test server/tests/task-reconnection.test.mjs
+
   typecheck:
     name: Typecheck
     runs-on: ubuntu-latest

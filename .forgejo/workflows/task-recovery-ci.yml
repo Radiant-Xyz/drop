@@ -1,0 +1,16 @@
+name: Task recovery checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  task-reconnection:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: https://github.com/actions/checkout@v7
+      - uses: https://github.com/actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: node --test server/tests/task-reconnection.test.mjs
