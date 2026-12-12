@@ -1,3 +1,4 @@
+import { isCasRefName } from "~/utils/archive-parts";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -21,11 +22,11 @@ import {
   upsertCasSnapshot,
   upsertCasTag,
   upsertCasTrack,
+  addSnapshotToCasTrack,
 } from "./db";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
 const GAME_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
-const REF_NAME_RE = /^[a-zA-Z0-9._:/-]{1,128}$/;
 
 export function validateCasHash(hash: string): string {
   if (!HASH_RE.test(hash)) {
@@ -48,7 +49,7 @@ export function validateGameId(gameId: string): string {
 }
 
 export function validateRefName(name: string): string {
-  if (!REF_NAME_RE.test(name) || name.includes("..")) {
+  if (!isCasRefName(name)) {
     throw createError({
       statusCode: 400,
       message:
@@ -60,7 +61,9 @@ export function validateRefName(name: string): string {
 
 /** Root directory for CAS storage, completely outside upstream's LIBRARY scan path. */
 export function getCasRootDir(): string {
-  return process.env.DROP_CAS_DIR ?? path.join(systemConfig.getDataFolder(), "cas");
+  return (
+    process.env.DROP_CAS_DIR ?? path.join(systemConfig.getDataFolder(), "cas")
+  );
 }
 
 export interface ResolvedCasLocation {
@@ -160,7 +163,9 @@ export interface CasDiskStats {
 }
 
 /** Compute and persist fresh CAS stats in `drop_cas.game_stats`. */
-export async function refreshGameCasStats(gameId: string): Promise<CasDiskStats> {
+export async function refreshGameCasStats(
+  gameId: string,
+): Promise<CasDiskStats> {
   const stats = await readGameCasStats(gameId);
   await upsertCachedCasStats(gameId, stats);
   return stats;
@@ -311,7 +316,9 @@ export async function resolveCasObjectPath(
 }
 
 /** Check available free bytes on the filesystem containing `targetDir`. */
-export async function getAvailableDiskBytes(targetDir: string): Promise<number> {
+export async function getAvailableDiskBytes(
+  targetDir: string,
+): Promise<number> {
   await fsp.mkdir(targetDir, { recursive: true });
   const stat = await fsp.statfs(targetDir);
   return Number(stat.bavail) * Number(stat.bsize);
@@ -343,16 +350,26 @@ export function runDownpourCas(
   args: string[],
   onOutput: (line: string) => void,
   context?: { gameId: string; taskRef: { id?: string } },
+  input?: string,
 ): Promise<string[]> {
   return new Promise((resolve, reject) => {
     const bin = resolveDownpourBin();
     const child = spawn(bin, ["cas", ...args], {
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     });
 
+    // Password input never enters process arguments, environment, task data or logs.
+    child.stdin.on("error", reject);
+    child.stdin.end(input);
+
     const activeRun: ActiveCasRun | null = context
-      ? { gameId: context.gameId, taskRef: context.taskRef, child, cancelled: false }
+      ? {
+          gameId: context.gameId,
+          taskRef: context.taskRef,
+          child,
+          cancelled: false,
+        }
       : null;
     if (activeRun) activeCasRuns.add(activeRun);
 
@@ -372,9 +389,7 @@ export function runDownpourCas(
     child.on("error", (err) => {
       if (activeRun) activeCasRuns.delete(activeRun);
       reject(
-        new Error(
-          `Failed to launch downpour binary '${bin}': ${err.message}`,
-        ),
+        new Error(`Failed to launch downpour binary '${bin}': ${err.message}`),
       );
     });
 
@@ -399,7 +414,7 @@ export function runDownpourCas(
 export async function syncGameRefsToDb(
   gameId: string,
   onlyTreeHash?: string,
-  extraRefs?: { track?: string; tags?: string[] },
+  extraRefs?: { track?: string; tags?: string[]; advanceTrackHead?: boolean },
 ): Promise<void> {
   const loc = await resolveGameCasLocation(gameId);
   const refsPath = path.join(loc.storeDir, "refs.json");
@@ -433,7 +448,9 @@ export async function syncGameRefsToDb(
         });
       }
       if (extraRefs?.track) {
-        await upsertCasTrack(gameId, extraRefs.track, onlyTreeHash);
+        if (extraRefs.advanceTrackHead)
+          await upsertCasTrack(gameId, extraRefs.track, onlyTreeHash);
+        else await addSnapshotToCasTrack(gameId, extraRefs.track, onlyTreeHash);
       }
       for (const tag of extraRefs?.tags ?? []) {
         await upsertCasTag(gameId, tag, onlyTreeHash);
@@ -454,6 +471,8 @@ export async function syncGameRefsToDb(
   for (const [name, headHash] of Object.entries(refs.tracks ?? {})) {
     await upsertCasTrack(gameId, name, headHash);
   }
+  if (onlyTreeHash && extraRefs?.track && !extraRefs.advanceTrackHead)
+    await addSnapshotToCasTrack(gameId, extraRefs.track, onlyTreeHash);
   for (const [name, treeHash] of Object.entries(refs.tags ?? {})) {
     await upsertCasTag(gameId, name, treeHash);
   }
@@ -489,7 +508,9 @@ export async function detectCasExecutables(
         candidates.push({ depth, path: p });
       }
     }
-    candidates.sort((a, b) => a.depth - b.depth || a.path.localeCompare(b.path));
+    candidates.sort(
+      (a, b) => a.depth - b.depth || a.path.localeCompare(b.path),
+    );
     return candidates.slice(0, 60).map((c) => c.path);
   } catch {
     return [];
@@ -562,15 +583,16 @@ export async function deleteCasGameData(gameId: string): Promise<void> {
       }
     }
   } catch (err) {
-    logger.warn(`[CAS] staged upload cleanup during game delete failed: ${err}`);
+    logger.warn(
+      `[CAS] staged upload cleanup during game delete failed: ${err}`,
+    );
   }
 
   // 2. Capture this game's snapshots before wiping DB rows (needed for shared pool cleanup).
   const gameSnaps = await prisma
-    .$queryRawUnsafe<Array<{ tree_hash: string }>>(
-      `SELECT tree_hash FROM drop_cas.snapshots WHERE game_id = $1`,
-      gameId,
-    )
+    .$queryRawUnsafe<
+      Array<{ tree_hash: string }>
+    >(`SELECT tree_hash FROM drop_cas.snapshots WHERE game_id = $1`, gameId)
     .catch(() => [] as Array<{ tree_hash: string }>);
 
   // 3. Delete all `drop_cas.*` rows for this game.
@@ -587,11 +609,13 @@ export async function deleteCasGameData(gameId: string): Promise<void> {
       path.basename(loc.storeDir) === gameId &&
       path.basename(path.dirname(loc.storeDir)) === "games"
     ) {
-      await fsp.rm(loc.storeDir, { recursive: true, force: true }).catch((err) => {
-        logger.warn(
-          `[CAS] failed to remove per-game store ${loc.storeDir}: ${err}`,
-        );
-      });
+      await fsp
+        .rm(loc.storeDir, { recursive: true, force: true })
+        .catch((err) => {
+          logger.warn(
+            `[CAS] failed to remove per-game store ${loc.storeDir}: ${err}`,
+          );
+        });
     }
     return;
   }
@@ -629,10 +653,9 @@ export async function deleteCasGameData(gameId: string): Promise<void> {
   let deletedAnyTree = false;
   for (const { tree_hash } of gameSnaps) {
     const remaining = await prisma
-      .$queryRawUnsafe<Array<{ cnt: string }>>(
-        `SELECT COUNT(*)::text AS cnt FROM drop_cas.snapshots WHERE tree_hash = $1`,
-        tree_hash,
-      )
+      .$queryRawUnsafe<
+        Array<{ cnt: string }>
+      >(`SELECT COUNT(*)::text AS cnt FROM drop_cas.snapshots WHERE tree_hash = $1`, tree_hash)
       .catch(() => [{ cnt: "1" }]);
     if (Number(remaining[0]?.cnt ?? "0") === 0) {
       await runDownpourCas(

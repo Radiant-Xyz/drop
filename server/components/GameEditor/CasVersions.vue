@@ -270,6 +270,11 @@
           <div class="flex flex-wrap items-center gap-2">
             <span class="font-semibold text-zinc-100">{{ u.filename }}</span>
             <span
+              v-if="u.parts && u.parts.length > 1"
+              class="text-xs text-zinc-400"
+              >{{ $t("casUploads.parts", { count: u.parts.length }) }}</span
+            >
+            <span
               v-if="u.status === 'uploading'"
               class="inline-flex items-center rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-medium text-red-300 ring-1 ring-inset ring-red-500/30"
             >
@@ -286,12 +291,18 @@
               {{ new Date(u.createdAt).toLocaleString() }}
             </span>
           </div>
+          <CasIngestOptionsFields
+            v-if="resumeDrafts[u.uploadId]"
+            v-model="resumeDrafts[u.uploadId]!"
+            class="w-full"
+            :zip="/\.zip(?:\.\d{3,})?$/i.test(u.filename)"
+          />
           <div class="flex gap-2">
             <button
               v-if="u.status === 'uploading'"
               type="button"
               class="rounded bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-              :disabled="busy || Boolean(activeGameUpload)"
+              :disabled="busy"
               @click="triggerResumeUpload(u)"
             >
               Resume Upload
@@ -319,8 +330,9 @@
       <input
         ref="resumeFileInputRef"
         type="file"
-        accept=".zip,.7z,.rar,.tar,.tgz,.tar.gz,.tar.zst,.tzst,.tar.xz,.txz,.tar.bz2,.tbz2"
+        multiple
         class="hidden"
+        :aria-label="$t('casUploads.resume')"
         @change="onResumeFileSelected"
       />
     </div>
@@ -400,7 +412,7 @@
             ]"
             @click="ingestMode = 'upload'"
           >
-            Upload Archive (.zip)
+            {{ $t("casUploads.uploadArchive") }}
           </button>
           <button
             type="button"
@@ -418,9 +430,9 @@
       </div>
 
       <div v-if="ingestMode === 'path'" class="space-y-2">
-        <label class="block text-xs text-zinc-400"
-          >Path on Drop server (folder or .zip archive)</label
-        >
+        <label class="block text-xs text-zinc-400">{{
+          $t("casUploads.pathLabel")
+        }}</label>
         <input
           v-model="sourcePath"
           type="text"
@@ -429,74 +441,78 @@
         />
       </div>
 
-      <div v-else class="space-y-2">
-        <label class="block text-xs text-zinc-400"
-          >Select game archive (.zip, .7z, .rar, .tar.*) to upload first, then
-          ingest in the background</label
-        >
-        <input
-          type="file"
-          accept=".zip,.7z,.rar,.tar,.tgz,.tar.gz,.tar.zst,.tzst,.tar.xz,.txz,.tar.bz2,.tbz2"
-          class="block w-full text-sm text-zinc-300 file:mr-4 file:rounded-md file:border-0 file:bg-zinc-800 file:px-3 file:py-2 file:text-sm file:font-semibold file:text-zinc-100 hover:file:bg-zinc-700"
-          @change="onFileSelected"
-        />
-        <div v-if="activeGameUpload" class="space-y-1">
-          <div class="flex justify-between text-xs text-zinc-400">
-            <span>
-              Uploading {{ activeGameUpload.filename }} to staging (you can
-              safely navigate within the admin panel)&hellip;
-            </span>
-            <span>{{ activeGameUpload.progress.toFixed(1) }}%</span>
+      <CasUploadComposer
+        v-show="ingestMode === 'upload'"
+        :game-id="game.id"
+        :game-name="game.mName"
+        @ingest-started="attachTask($event, 'CAS ingest task')"
+      />
+      <div v-if="ingestMode === 'path'" class="space-y-4">
+        <div class="space-y-1">
+          <label :for="zipPasswordId" class="block text-xs text-zinc-400">{{
+            $t("casUploads.zipKeyLabel")
+          }}</label>
+          <input
+            :id="zipPasswordId"
+            v-model="zipPassword"
+            type="password"
+            autocomplete="off"
+            :spellcheck="false"
+            class="w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none"
+          />
+          <p class="text-xs text-zinc-400">
+            {{ $t("casUploads.zipKeyHint") }}
+          </p>
+        </div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-zinc-400 mb-1"
+              >Release Track / Branch (optional)</label
+            >
+            <input
+              v-model="ingestTrack"
+              type="text"
+              placeholder="e.g. main, beta, nightly"
+              class="w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100"
+            />
           </div>
-          <div class="w-full h-2 rounded bg-zinc-800 overflow-hidden">
-            <div
-              class="h-full bg-blue-500 transition-all"
-              :style="{ width: `${activeGameUpload.progress}%` }"
+          <div>
+            <label class="block text-xs text-zinc-400 mb-1"
+              >Tags / Version Strings (comma-separated, optional)</label
+            >
+            <input
+              v-model="ingestTags"
+              type="text"
+              placeholder="e.g. 1.2.0, 2026-01-15"
+              class="w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100"
             />
           </div>
         </div>
-      </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-        <div>
-          <label class="block text-xs text-zinc-400 mb-1"
-            >Release Track / Branch (optional)</label
-          >
+        <label class="flex items-start gap-2 text-sm text-zinc-300">
           <input
-            v-model="ingestTrack"
-            type="text"
-            placeholder="e.g. main, beta, nightly"
-            class="w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100"
+            v-model="advanceTrackHead"
+            type="checkbox"
+            :disabled="!ingestTrack.trim()"
+            class="mt-1"
           />
-        </div>
-        <div>
-          <label class="block text-xs text-zinc-400 mb-1"
-            >Tags / Version Strings (comma-separated, optional)</label
+          <span
+            >{{ $t("casUploads.advanceHead")
+            }}<span class="mt-1 block text-xs text-zinc-400">{{
+              $t("casUploads.advanceHeadHint")
+            }}</span></span
           >
-          <input
-            v-model="ingestTags"
-            type="text"
-            placeholder="e.g. 1.2.0, 2026-01-15"
-            class="w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100"
-          />
+        </label>
+        <div class="flex justify-end">
+          <button
+            type="button"
+            class="rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+            :disabled="busy || !sourcePath.trim()"
+            @click="startIngest"
+          >
+            Start Ingest Task
+          </button>
         </div>
-      </div>
-
-      <div class="flex justify-end">
-        <button
-          type="button"
-          class="rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-          :disabled="
-            busy || (ingestMode === 'path' ? !sourcePath.trim() : !selectedFile)
-          "
-          @click="startIngest"
-        >
-          {{
-            ingestMode === "upload"
-              ? "Upload & Start Ingest Task"
-              : "Start Ingest Task"
-          }}
-        </button>
       </div>
     </div>
 
@@ -983,6 +999,13 @@
 </template>
 
 <script setup lang="ts">
+import {
+  orderArchiveFiles,
+  ingestOptionsFromDraft,
+  type ArchiveIngestOptions,
+  type ArchiveIngestDraft,
+  type ArchiveUploadPart,
+} from "~/utils/archive-parts";
 import type { SerializeObject } from "nitropack";
 import type { AdminFetchGameType } from "~/server/api/v1/admin/game/[id]/index.get";
 import type { TaskMessage } from "~/server/internal/tasks";
@@ -1024,6 +1047,8 @@ interface CasGameResponse {
     sizeBytes: number;
     status: string;
     createdAt: string;
+    parts: ArchiveUploadPart[] | null;
+    options: ArchiveIngestOptions | null;
   }>;
 }
 
@@ -1123,12 +1148,6 @@ watch(
 );
 
 const { jobs: casUploadJobs, startArchiveUpload } = useCasUploads();
-const activeGameUpload = computed(() =>
-  casUploadJobs.value.find(
-    (j) => j.gameId === game.value.id && j.status === "uploading",
-  ),
-);
-
 const visibleStagedUploads = computed(() => {
   const uploads = casState.value?.stagedUploads ?? [];
   const activeIds = new Set(
@@ -1136,7 +1155,8 @@ const visibleStagedUploads = computed(() => {
       .filter(
         (j) =>
           j.serverUploadId &&
-          (j.status === "uploading" ||
+          (j.status === "queued" ||
+            j.status === "uploading" ||
             (j.status === "ingesting" &&
               (!j.taskId ||
                 (j.taskId === lastTaskId.value &&
@@ -1150,19 +1170,48 @@ const visibleStagedUploads = computed(() => {
   );
 });
 
+const resumeDrafts = reactive<Record<string, ArchiveIngestDraft>>({});
+watch(
+  () => casState.value?.stagedUploads,
+  (uploads) => {
+    if (!uploads) return;
+    const present = new Set(uploads.map((upload) => upload.uploadId));
+    for (const id of Object.keys(resumeDrafts))
+      if (!present.has(id)) Reflect.deleteProperty(resumeDrafts, id);
+    for (const upload of uploads)
+      if (!resumeDrafts[upload.uploadId])
+        resumeDrafts[upload.uploadId] = {
+          track: upload.options?.track ?? "",
+          tags: upload.options?.tags.join(", ") ?? "",
+          password: "",
+          advanceTrackHead: upload.options?.advanceTrackHead ?? false,
+        };
+  },
+  { immediate: true },
+);
+
 const resumeFileInputRef = ref<HTMLInputElement | null>(null);
 const pendingResumeTarget = ref<{
   uploadId: string;
   filename: string;
   sizeBytes: number;
+  parts?: ArchiveUploadPart[] | null;
+  options: ArchiveIngestOptions;
+  password?: string;
 } | null>(null);
 
 function triggerResumeUpload(u: {
   uploadId: string;
   filename: string;
   sizeBytes: number;
+  parts?: ArchiveUploadPart[] | null;
 }) {
-  pendingResumeTarget.value = u;
+  const draft = resumeDrafts[u.uploadId]!;
+  pendingResumeTarget.value = {
+    ...u,
+    options: ingestOptionsFromDraft(draft),
+    password: draft.password || undefined,
+  };
   if (resumeFileInputRef.value) {
     resumeFileInputRef.value.value = "";
     resumeFileInputRef.value.click();
@@ -1171,35 +1220,65 @@ function triggerResumeUpload(u: {
 
 function onResumeFileSelected(e: Event) {
   const input = e.target as HTMLInputElement;
-  const file = input.files?.[0];
+  let files = Array.from(input.files ?? []);
   const target = pendingResumeTarget.value;
   pendingResumeTarget.value = null;
-  if (!file || !target) return;
-
-  if (file.size < target.sizeBytes) {
-    errorMessage.value = `Selected file (${formatBytes(file.size)}) is smaller than the partial upload on disk (${formatBytes(target.sizeBytes)}). Please select the original '${target.filename}'.`;
+  if (!files.length || !target) return;
+  try {
+    if (target.parts) {
+      files = orderArchiveFiles(
+        files.map((file) => ({
+          filename: file.name,
+          totalSize: file.size,
+          file,
+        })),
+      ).map((part) => part.file);
+      if (
+        files.length !== target.parts.length ||
+        target.parts.some(
+          (part) =>
+            !files.some(
+              (file) =>
+                file.name === part.filename && file.size === part.totalSize,
+            ),
+        )
+      )
+        throw new Error(
+          "Select every original part, with the original filenames and sizes.",
+        );
+    } else {
+      if (files.length !== 1 || files[0]!.size < target.sizeBytes)
+        throw new Error("Select the complete original archive file.");
+      if (files[0]!.name !== target.filename) {
+        if (
+          !window.confirm(
+            `The original archive is named "${target.filename}". Resume with this file? Its contents will be verified.`,
+          )
+        )
+          return;
+        files = [
+          new File([files[0]!], target.filename, {
+            lastModified: files[0]!.lastModified,
+          }),
+        ];
+      }
+    }
+  } catch (error) {
+    errorMessage.value = String(error);
     return;
   }
-  if (file.name !== target.filename) {
-    const proceed = window.confirm(
-      `Selected file is named "${file.name}", while the partial upload is "${target.filename}". Continue resuming anyway? (The server will still verify the file matches.)`,
-    );
-    if (!proceed) return;
-  }
-
   errorMessage.value = null;
   const resumeJob = startArchiveUpload({
     gameId: game.value.id,
     gameName: game.value.mName,
-    file,
+    files,
+    resumeParts: target.parts ?? undefined,
+    password: target.password,
     resumeUploadId: target.uploadId,
     resumeOffset: target.sizeBytes,
-    getTrack: () => ingestTrack.value,
-    getTags: () =>
-      ingestTags.value
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+    getTrack: () => target.options.track ?? "",
+    getTags: () => target.options.tags,
+    advanceTrackHead: target.options.advanceTrackHead,
     onIngestStarted: (taskId) => {
       attachTask(taskId, "CAS ingest task");
       void refreshState();
@@ -1215,9 +1294,11 @@ function onResumeFileSelected(e: Event) {
   );
 }
 
+const zipPassword = ref("");
+const zipPasswordId = useId();
 const ingestMode = ref<"path" | "upload">("upload");
 const sourcePath = ref("");
-const selectedFile = ref<File | null>(null);
+const advanceTrackHead = ref(false);
 const ingestTrack = ref("");
 const ingestTags = ref("");
 
@@ -1505,32 +1586,8 @@ async function refreshState() {
   }
 }
 
-function onFileSelected(ev: Event) {
-  const input = ev.target as HTMLInputElement;
-  selectedFile.value = input.files?.[0] ?? null;
-}
-
 async function startIngest() {
   errorMessage.value = null;
-  if (ingestMode.value === "upload") {
-    if (!selectedFile.value) return;
-    startArchiveUpload({
-      gameId: game.value.id,
-      gameName: game.value.mName,
-      file: selectedFile.value,
-      getTrack: () => ingestTrack.value,
-      getTags: () =>
-        ingestTags.value
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean),
-      onIngestStarted: (taskId) => {
-        attachTask(taskId, "CAS ingest task");
-      },
-    });
-    return;
-  }
-
   busy.value = true;
   try {
     const tags = ingestTags.value
@@ -1544,7 +1601,9 @@ async function startIngest() {
         method: "POST",
         body: {
           sourcePath: sourcePath.value.trim(),
+          password: zipPassword.value || undefined,
           track: ingestTrack.value.trim() || undefined,
+          advanceTrackHead: advanceTrackHead.value,
           tags,
         },
       },
@@ -1770,18 +1829,17 @@ async function resumeStagedUpload(uploadId: string) {
   busy.value = true;
   errorMessage.value = null;
   try {
-    const tags = ingestTags.value
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const draft = resumeDrafts[uploadId]!;
+    const options = ingestOptionsFromDraft(draft);
     const { taskId } = await $fetch<{ taskId: string }>(
       `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/ingest`,
       {
         method: "POST",
         body: {
           uploadId,
-          track: ingestTrack.value.trim() || undefined,
-          tags,
+          password: draft.password || undefined,
+          ...options,
+          track: options.track ?? "",
         },
       },
     );

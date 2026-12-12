@@ -1,3 +1,4 @@
+import { withUploadLock } from "~/utils/upload-lock";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import aclManager from "~/server/internal/acls";
@@ -17,16 +18,27 @@ export default defineEventHandler(async (h3) => {
     throw createError({ statusCode: 400, message: "Missing uploadId" });
   }
 
-  const staged = await getStagedUpload(uploadId, gameId);
-  if (!staged) {
-    throw createError({ statusCode: 404, message: "Staged upload not found" });
-  }
+  return withUploadLock(uploadId, async () => {
+    const staged = await getStagedUpload(uploadId, gameId);
+    if (!staged) {
+      throw createError({
+        statusCode: 404,
+        message: "Staged upload not found",
+      });
+    }
 
-  await fsp.rm(path.dirname(staged.staged_path), {
-    recursive: true,
-    force: true,
+    if (staged.status === "ingesting")
+      throw createError({
+        statusCode: 409,
+        message: "Cancel the running ingest before discarding its archive.",
+      });
+
+    await fsp.rm(path.dirname(staged.staged_path), {
+      recursive: true,
+      force: true,
+    });
+    await deleteStagedUploadRow(uploadId);
+
+    return { ok: true };
   });
-  await deleteStagedUploadRow(uploadId);
-
-  return { ok: true };
 });

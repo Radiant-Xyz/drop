@@ -1,3 +1,9 @@
+import { withUploadLock } from "~/utils/upload-lock";
+import path from "node:path";
+import type {
+  ArchiveIngestOptions,
+  ArchiveUploadPart,
+} from "~/utils/archive-parts";
 import fsp from "node:fs/promises";
 import prisma from "../db/database";
 
@@ -34,6 +40,8 @@ export interface CasTagRow {
 }
 
 export interface CasStagedUploadRow {
+  options: ArchiveIngestOptions | null;
+  parts: ArchiveUploadPart[] | null;
   upload_id: string;
   game_id: string;
   filename: string;
@@ -161,6 +169,10 @@ export async function ensureCasSchema(): Promise<void> {
       created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
     );
   `);
+
+  await prisma.$executeRawUnsafe(
+    `ALTER TABLE drop_cas.staged_uploads ADD COLUMN IF NOT EXISTS parts JSONB, ADD COLUMN IF NOT EXISTS ingest_options JSONB;`,
+  );
 
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS drop_cas.game_stats (
@@ -706,37 +718,38 @@ export async function listCasGameState(gameId: string): Promise<{
 }> {
   await ensureCasSchema();
 
-  const [snapshots, tracks, trackSnapshots, tags, launchCfg] = await Promise.all([
-    prisma.$queryRawUnsafe<CasSnapshotRow[]>(
-      `SELECT tree_hash, game_id, source_name, total_size::text AS total_size, file_count, created_at
+  const [snapshots, tracks, trackSnapshots, tags, launchCfg] =
+    await Promise.all([
+      prisma.$queryRawUnsafe<CasSnapshotRow[]>(
+        `SELECT tree_hash, game_id, source_name, total_size::text AS total_size, file_count, created_at
        FROM drop_cas.snapshots
        WHERE game_id = $1
        ORDER BY created_at DESC`,
-      gameId,
-    ),
-    prisma.$queryRawUnsafe<CasTrackRow[]>(
-      `SELECT game_id, name, head_tree_hash, is_default, updated_at
+        gameId,
+      ),
+      prisma.$queryRawUnsafe<CasTrackRow[]>(
+        `SELECT game_id, name, head_tree_hash, is_default, updated_at
        FROM drop_cas.tracks
        WHERE game_id = $1
        ORDER BY is_default DESC, name ASC`,
-      gameId,
-    ),
-    prisma.$queryRawUnsafe<CasTrackSnapshotRow[]>(
-      `SELECT game_id, track_name, tree_hash, sort_order, added_at
+        gameId,
+      ),
+      prisma.$queryRawUnsafe<CasTrackSnapshotRow[]>(
+        `SELECT game_id, track_name, tree_hash, sort_order, added_at
        FROM drop_cas.track_snapshots
        WHERE game_id = $1
        ORDER BY sort_order ASC, added_at DESC`,
-      gameId,
-    ),
-    prisma.$queryRawUnsafe<CasTagRow[]>(
-      `SELECT game_id, name, tree_hash, created_at
+        gameId,
+      ),
+      prisma.$queryRawUnsafe<CasTagRow[]>(
+        `SELECT game_id, name, tree_hash, created_at
        FROM drop_cas.tags
        WHERE game_id = $1
        ORDER BY created_at DESC`,
-      gameId,
-    ),
-    listCasLaunchConfig(gameId),
-  ]);
+        gameId,
+      ),
+      listCasLaunchConfig(gameId),
+    ]);
 
   const trackMembersByName = new Map<
     string,
@@ -796,16 +809,20 @@ export async function recordStagedUpload(input: {
   stagedPath: string;
   sizeBytes: number;
   status?: "uploading" | "ready";
+  options?: ArchiveIngestOptions;
+  parts?: ArchiveUploadPart[] | null;
 }): Promise<void> {
   await ensureCasSchema();
   const status = input.status ?? "ready";
   await prisma.$executeRawUnsafe(
     `
-    INSERT INTO drop_cas.staged_uploads (upload_id, game_id, filename, staged_path, size_bytes, status)
-    VALUES ($1, $2, $3, $4, $5, $6)
+    INSERT INTO drop_cas.staged_uploads AS staged (upload_id, game_id, filename, staged_path, size_bytes, status, parts, ingest_options)
+    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)
     ON CONFLICT (upload_id) DO UPDATE SET
       size_bytes = EXCLUDED.size_bytes,
-      status     = EXCLUDED.status
+      status     = EXCLUDED.status,
+      parts      = EXCLUDED.parts,
+      ingest_options = COALESCE(EXCLUDED.ingest_options, staged.ingest_options)
     `,
     input.uploadId,
     input.gameId,
@@ -813,6 +830,8 @@ export async function recordStagedUpload(input: {
     input.stagedPath,
     input.sizeBytes,
     status,
+    input.parts ? JSON.stringify(input.parts) : null,
+    input.options ? JSON.stringify(input.options) : null,
   );
 }
 
@@ -822,7 +841,7 @@ export async function getStagedUpload(
 ): Promise<CasStagedUploadRow | null> {
   await ensureCasSchema();
   const rows = await prisma.$queryRawUnsafe<CasStagedUploadRow[]>(
-    `SELECT upload_id, game_id, filename, staged_path, size_bytes::text AS size_bytes, status, created_at
+    `SELECT upload_id, game_id, filename, staged_path, size_bytes::text AS size_bytes, status, created_at, parts, ingest_options AS options
      FROM drop_cas.staged_uploads
      WHERE upload_id = $1 AND game_id = $2`,
     uploadId,
@@ -912,11 +931,13 @@ export async function listStagedUploadsForGame(gameId: string): Promise<
     sizeBytes: number;
     status: string;
     createdAt: string;
+    options: ArchiveIngestOptions | null;
+    parts: ArchiveUploadPart[] | null;
   }>
 > {
   await ensureCasSchema();
   const rows = await prisma.$queryRawUnsafe<CasStagedUploadRow[]>(
-    `SELECT upload_id, game_id, filename, staged_path, size_bytes::text AS size_bytes, status, created_at
+    `SELECT upload_id, game_id, filename, staged_path, size_bytes::text AS size_bytes, status, created_at, parts, ingest_options AS options
      FROM drop_cas.staged_uploads
      WHERE game_id = $1
      ORDER BY created_at DESC`,
@@ -928,28 +949,71 @@ export async function listStagedUploadsForGame(gameId: string): Promise<
     sizeBytes: number;
     status: string;
     createdAt: string;
+    options: ArchiveIngestOptions | null;
+    parts: ArchiveUploadPart[] | null;
   }> = [];
 
-  for (const r of rows) {
-    const dbSize = Number(r.size_bytes);
-    const diskStat = await fsp.stat(r.staged_path).catch(() => null);
-    const liveSize = diskStat ? diskStat.size : dbSize;
-    if (diskStat && diskStat.size !== dbSize) {
-      await prisma
-        .$executeRawUnsafe(
-          `UPDATE drop_cas.staged_uploads SET size_bytes = $2 WHERE upload_id = $1`,
-          r.upload_id,
-          diskStat.size,
-        )
-        .catch(() => {});
-    }
-    result.push({
-      uploadId: r.upload_id,
-      filename: r.filename,
-      sizeBytes: liveSize,
-      status: r.status,
-      createdAt: new Date(r.created_at).toISOString(),
+  for (const snapshot of rows) {
+    const entry = await withUploadLock(snapshot.upload_id, async () => {
+      const r = await getStagedUpload(snapshot.upload_id, gameId);
+      if (!r) return null;
+      if (r.parts && r.status !== "ingesting") {
+        let changed = false;
+        for (const part of r.parts) {
+          const disk = await fsp
+            .stat(path.join(path.dirname(r.staged_path), part.filename))
+            .catch(() => null);
+          const size = disk?.size ?? 0;
+          if (part.uploadedBytes !== size) {
+            part.uploadedBytes = size;
+            changed = true;
+          }
+          if (part.complete && size !== part.totalSize) {
+            part.complete = false;
+            changed = true;
+          }
+        }
+        if (changed) {
+          const size = r.parts.reduce(
+            (sum, part) => sum + part.uploadedBytes,
+            0,
+          );
+          await prisma.$executeRawUnsafe(
+            `UPDATE drop_cas.staged_uploads SET parts=$2::jsonb,size_bytes=$3,status=$4 WHERE upload_id=$1`,
+            r.upload_id,
+            JSON.stringify(r.parts),
+            size,
+            r.parts.every((part) => part.complete) ? r.status : "uploading",
+          );
+          if (!r.parts.every((part) => part.complete)) r.status = "uploading";
+          r.size_bytes = String(size);
+        }
+      }
+      const dbSize = Number(r.size_bytes);
+      const diskStat = r.parts
+        ? null
+        : await fsp.stat(r.staged_path).catch(() => null);
+      const liveSize = diskStat ? diskStat.size : dbSize;
+      if (diskStat && diskStat.size !== dbSize) {
+        await prisma
+          .$executeRawUnsafe(
+            `UPDATE drop_cas.staged_uploads SET size_bytes = $2 WHERE upload_id = $1`,
+            r.upload_id,
+            diskStat.size,
+          )
+          .catch(() => {});
+      }
+      return {
+        uploadId: r.upload_id,
+        filename: r.filename,
+        sizeBytes: liveSize,
+        status: r.status,
+        createdAt: new Date(r.created_at).toISOString(),
+        parts: r.parts,
+        options: r.options,
+      };
     });
+    if (entry) result.push(entry);
   }
 
   return result;
@@ -1035,7 +1099,7 @@ export async function listExpiredStagedUploads(
 ): Promise<CasStagedUploadRow[]> {
   await ensureCasSchema();
   return prisma.$queryRawUnsafe<CasStagedUploadRow[]>(
-    `SELECT upload_id, game_id, filename, staged_path, size_bytes::text AS size_bytes, status, created_at
+    `SELECT upload_id, game_id, filename, staged_path, size_bytes::text AS size_bytes, status, created_at, parts, ingest_options AS options
      FROM drop_cas.staged_uploads
      WHERE created_at < now() - ($1 || ' hours')::interval`,
     String(ttlHours),
@@ -1058,4 +1122,29 @@ export async function getCasGameIdsWithSnapshots(
     gameIds,
   );
   return new Set(rows.map((r) => r.game_id));
+}
+
+export async function saveStagedIngestOptions(
+  uploadId: string,
+  options: ArchiveIngestOptions,
+): Promise<void> {
+  await ensureCasSchema();
+  await prisma.$executeRawUnsafe(
+    `UPDATE drop_cas.staged_uploads SET ingest_options=$2::jsonb WHERE upload_id=$1`,
+    uploadId,
+    JSON.stringify(options),
+  );
+}
+
+export async function casTrackExists(
+  gameId: string,
+  name: string,
+): Promise<boolean> {
+  await ensureCasSchema();
+  const rows = await prisma.$queryRawUnsafe<Array<{ name: string }>>(
+    `SELECT name FROM drop_cas.tracks WHERE game_id=$1 AND name=$2 LIMIT 1`,
+    gameId,
+    name,
+  );
+  return rows.length > 0;
 }

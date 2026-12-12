@@ -1,3 +1,4 @@
+import { rarFixtureParts } from "./archive-fixtures.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -10,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Runs against an installed binary, not a Cargo build tree. All writes are test-owned.
 const binary = process.argv[2] ?? "downpour";
@@ -55,6 +57,84 @@ try {
     assert.equal(
       JSON.parse(readFileSync(path.join(store, "refs.json"))).tags[extension],
       first,
+    );
+  }
+  // Byte-split ZIP/7z must have the same tree as the unsplit source.
+  for (const extension of ["zip", "7z"]) {
+    const bytes = readFileSync(path.join(root, `game.${extension}`));
+    const size = Math.ceil(bytes.length / 3);
+    const parts = [];
+    for (let offset = 0; offset < bytes.length; offset += size) {
+      const filename = path.join(
+        root,
+        `split.${extension}.${String(parts.length + 1).padStart(3, "0")}`,
+      );
+      writeFileSync(filename, bytes.subarray(offset, offset + size));
+      parts.push(filename);
+    }
+    cas(
+      "ingest",
+      parts[0],
+      ...parts.slice(1).flatMap((part) => ["--volume", part]),
+      "--store",
+      store,
+      "--tag",
+      `split-${extension}`,
+    );
+    assert.equal(
+      JSON.parse(readFileSync(path.join(store, "refs.json"))).tags[
+        `split-${extension}`
+      ],
+      first,
+    );
+  }
+  // Licensed real solid-RAR volumes exercise the installed decoder, not a mock.
+  const fixtures =
+    process.argv[3] ??
+    fileURLToPath(
+      new URL("../../libraries/droplet/src/cas/fixtures", import.meta.url),
+    );
+  const rar = rarFixtureParts(fixtures).map((part) => {
+    const filename = path.join(root, part.filename);
+    writeFileSync(filename, part.data);
+    return filename;
+  });
+  const rarStore = path.join(root, "rar-store");
+  cas(
+    "ingest",
+    rar[0],
+    ...rar.slice(1).flatMap((part) => ["--volume", part]),
+    "--store",
+    rarStore,
+    "--tag",
+    "rar",
+  );
+  cas("verify", "--deep", "--store", rarStore);
+  const rarCheckout = path.join(root, "rar-checkout");
+  cas("checkout", "rar", rarCheckout, "--store", rarStore);
+  assert.equal(readFileSync(path.join(rarCheckout, "cebula.txt")).length, 814);
+  for (const parts of [rar.slice(0, -1), [rar[0], ...rar.slice(2)], [rar[0]]]) {
+    const broken = path.join(root, `bad-rar-${parts.length}`);
+    const result = spawnSync(
+      binary,
+      [
+        "cas",
+        "ingest",
+        parts[0],
+        ...parts.slice(1).flatMap((part) => ["--volume", part]),
+        "--store",
+        broken,
+      ],
+      { encoding: "utf8" },
+    );
+    assert.ok(
+      result.status !== null && result.status !== 0,
+      "incomplete RAR volume set accepted",
+    );
+    assert.equal(
+      readdirSync(path.join(broken, "trees")).length,
+      0,
+      "incomplete RAR published a tree",
     );
   }
   const tar = path.join(root, "game.tar.gz");
@@ -105,7 +185,7 @@ try {
   );
   assert.equal(readdirSync(path.join(badStore, "trees")).length, 0);
   console.log(
-    "CAS smoke passed: installed CLI, ZIP/solid 7z/tar.gz, matching hashes, checkout, cross-patch, rollback, deep verification, GC, repack, truncated archive rejection.",
+    "CAS smoke passed: installed CLI, ZIP/solid 7z/tar.gz and multipart ZIP/7z/RAR, missing-volume rejection, matching hashes, checkout, cross-patch, rollback, deep verification, GC, repack, truncated archive rejection.",
   );
 } finally {
   rmSync(root, { recursive: true, force: true });
