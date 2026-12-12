@@ -773,6 +773,21 @@
       "utilityTitle": "Utility tasks",
       "viewTask": "View {arrow}",
       "weeklyScheduledTitle": "Weekly scheduled tasks"
+    },
+    "liveStatus": {
+      "completed": "Completed",
+      "disconnected": "Disconnected — reconnecting…",
+      "failed": "Failed",
+      "loading": "Loading task status…",
+      "messages": {
+        "disconnected": "Live task updates are disconnected. Reconnecting automatically; any progress shown is the last received status.",
+        "loading": "Loading the latest task status from the server…",
+        "unauthenticated": "Live task updates require a signed-in session. Reload this page after signing in.",
+        "unavailable": "The task could not be found or you no longer have permission to view it."
+      },
+      "running": "Running…",
+      "unauthenticated": "Sign-in required",
+      "unavailable": "Task unavailable"
     }
   },
   "title": "Drop",

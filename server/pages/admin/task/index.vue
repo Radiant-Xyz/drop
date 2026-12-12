@@ -1,5 +1,6 @@
 <template>
   <div>
+    <TaskConnectionNotice :state="liveConnection" class="mb-4" />
     <div>
       <h2 class="text-sm font-medium text-zinc-400">
         {{ $t("tasks.admin.runningTasksTitle") }}
@@ -10,10 +11,24 @@
       >
         <li
           v-for="task in liveRunningTasks"
-          :key="task.value?.id"
+          :key="task.id"
           class="col-span-1 divide-y divide-gray-200 rounded-lg bg-zinc-800 border border-zinc-700 shadow-sm"
         >
-          <TaskWidget :task="task.value" :active="true" />
+          <TaskWidget
+            v-if="task.task.value"
+            :task="task.task.value"
+            :live="task.state.value === 'ready'"
+            :active="
+              task.state.value === 'ready' &&
+              !task.task.value.success &&
+              !task.task.value.error
+            "
+          />
+          <TaskConnectionNotice
+            v-else
+            :state="task.state.value"
+            :message="task.message.value"
+          />
         </li>
       </ul>
       <div
@@ -222,13 +237,31 @@ definePageMeta({
 });
 
 const { t } = useI18n();
+const connection = useTaskConnectionState();
+const liveConnection = computed(() =>
+  connection.value === "connected"
+    ? "ready"
+    : connection.value === "connecting"
+      ? "loading"
+      : connection.value,
+);
 
 const { runningTasks, historicalTasks, dailyTasks, weeklyTasks, other } =
   await $dropFetch("/api/v1/admin/task");
 
-const liveRunningTasks = ref(
-  await Promise.all(runningTasks.map((e) => useTask(e))),
-);
+let mounted = true;
+const taskStops = new Set<() => void>();
+onUnmounted(() => {
+  mounted = false;
+  for (const stop of taskStops) stop();
+  taskStops.clear();
+});
+function monitorTask(id: string) {
+  const monitor = useTaskMonitor(id);
+  taskStops.add(monitor.stop);
+  return { id, ...monitor };
+}
+const liveRunningTasks = shallowRef(runningTasks.map(monitorTask));
 
 const scheduledTasks: {
   [key in TaskGroup]: { name: string; description: string };
@@ -290,7 +323,7 @@ async function startTask(taskGroup: string) {
     body: { taskGroup },
     failTitle: "Failed to start task",
   });
-  const taskRef = await useTask(task.id);
-  liveRunningTasks.value.push(taskRef);
+  if (!mounted) return;
+  liveRunningTasks.value = [...liveRunningTasks.value, monitorTask(task.id)];
 }
 </script>
