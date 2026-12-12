@@ -20,17 +20,20 @@ RUN pnpm install --frozen-lockfile --ignore-scripts
 
 ### BUILD TORRENTIAL
 # Bookworm-pinned to match the runtime image's glibc (a trixie build would not run on bookworm).
-FROM rustlang/rust:nightly-bookworm-slim AS torrential-build
+FROM rustlang/rust:nightly-bookworm-slim AS rust-build
 ## libarchive-dev + pkg-config let libarchive3-sys link libarchive dynamically (glibc).
 ## protobuf-compiler is kept for parity (torrential's build.rs uses a vendored protoc).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     libarchive-dev \
+    libssl-dev \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY . .
-RUN cargo build --release --manifest-path ./torrential/Cargo.toml
+ENV CARGO_TARGET_DIR=/build/target
+RUN cargo build --locked --release --manifest-path ./torrential/Cargo.toml \
+    && cargo build --locked --release --manifest-path ./cli/Cargo.toml
 
 ### BUILD APP
 FROM base AS build-system
@@ -91,7 +94,9 @@ COPY --from=build-system /app/server/.output ./app
 COPY --from=build-system /app/server/prisma ./prisma
 COPY --from=build-system /app/server/build ./startup
 COPY --from=build-system /app/server/build/nginx.conf /nginx.conf
-COPY --from=torrential-build /build/torrential/target/release/torrential /usr/bin/
+COPY --from=rust-build /build/target/release/torrential /usr/bin/
+COPY --from=rust-build /build/target/release/downpour /usr/local/bin/
+ENV DROP_DOWNPOUR_BIN=/usr/local/bin/downpour
 
 ENV LIBRARY="/library"
 ENV DATA="/data"

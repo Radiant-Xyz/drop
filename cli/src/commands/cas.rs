@@ -12,9 +12,9 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 #[derive(Subcommand)]
 pub enum CasCommands {
-    /// Ingest a game directory or .zip archive into the CAS
+    /// Ingest a game directory or ZIP, 7z, RAR, or tar archive into the CAS
     Ingest {
-        /// Path to game folder or .zip archive
+        /// Path to a game folder or ZIP, 7z, RAR, or tar archive
         source: PathBuf,
         /// Path to the CAS store directory
         #[arg(short, long)]
