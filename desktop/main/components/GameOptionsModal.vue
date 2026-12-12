@@ -96,7 +96,14 @@ const props = defineProps<{
 }>();
 const game = await useGame(props.gameId);
 
-const configuration: Ref<GameVersion["userConfiguration"]> = ref(game.version.value!.userConfiguration);
+const configuration: Ref<GameVersion["userConfiguration"]> = ref(
+  game.version.value!.userConfiguration,
+);
+watch(open, (isOpen) => {
+  if (isOpen && game.version.value) {
+    configuration.value = { ...game.version.value.userConfiguration };
+  }
+});
 
 const hasWindows = !!(
   game.version.value!.setups.find((v) => v.platform === "Windows") ??
@@ -136,6 +143,12 @@ async function save() {
       gameId: game.game.id,
       options: configuration.value,
     });
+    if (game.version.value) {
+      game.version.value = {
+        ...game.version.value,
+        userConfiguration: { ...configuration.value },
+      };
+    }
     open.value = false;
     saveError.value = undefined;
   } catch (e) {
