@@ -999,6 +999,7 @@
 </template>
 
 <script setup lang="ts">
+import { CasTaskRefresh } from "~/utils/cas-task-refresh";
 import {
   orderArchiveFiles,
   archiveSupportsPassword,
@@ -1089,7 +1090,7 @@ const recentTaskLogs = computed(() => {
   const logs = activeTask.value?.log ?? [];
   return logs.slice(-50);
 });
-const refreshedTaskIds = new Set<string>();
+const taskRefresh = new CasTaskRefresh();
 let recoveringTaskStatus = false;
 watch(taskSyncState, (state) => {
   if (state === "disconnected") recoveringTaskStatus = true;
@@ -1134,21 +1135,21 @@ function dismissTask() {
   }
 }
 
+const { jobs: casUploadJobs, startArchiveUpload } = useCasUploads();
 watch(
-  () => activeTask.value?.success,
-  (succeeded) => {
-    if (
-      succeeded &&
-      lastTaskId.value &&
-      !refreshedTaskIds.has(lastTaskId.value)
-    ) {
-      refreshedTaskIds.add(lastTaskId.value);
-      void refreshState();
-    }
+  () => ({
+    gameId: game.value.id,
+    active: { id: lastTaskId.value, task: activeTask.value },
+    uploads: casUploadJobs.value.map(({ gameId, taskId, status }) => ({
+      gameId,
+      taskId,
+      status,
+    })),
+  }),
+  ({ gameId, active, uploads }) => {
+    if (taskRefresh.observe(gameId, active, uploads)) void refreshState();
   },
 );
-
-const { jobs: casUploadJobs, startArchiveUpload } = useCasUploads();
 const visibleStagedUploads = computed(() => {
   const uploads = casState.value?.stagedUploads ?? [];
   const activeIds = new Set(
