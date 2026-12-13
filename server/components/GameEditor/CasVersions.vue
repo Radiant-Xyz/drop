@@ -296,6 +296,7 @@
             v-model="resumeDrafts[u.uploadId]!"
             class="w-full"
             :password-supported="archiveSupportsPassword(u.filename)"
+            :tracks="trackNames"
           />
           <div class="flex gap-2">
             <button
@@ -445,64 +446,15 @@
         v-show="ingestMode === 'upload'"
         :game-id="game.id"
         :game-name="game.mName"
+        :tracks="trackNames"
         @ingest-started="attachTask($event, 'CAS ingest task')"
       />
       <div v-if="ingestMode === 'path'" class="space-y-4">
-        <div class="space-y-1">
-          <label :for="archivePasswordId" class="block text-xs text-zinc-400">{{
-            $t("casUploads.archiveKeyLabel")
-          }}</label>
-          <input
-            :id="archivePasswordId"
-            v-model="archivePassword"
-            type="password"
-            autocomplete="off"
-            :spellcheck="false"
-            class="w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none"
-          />
-          <p class="text-xs text-zinc-400">
-            {{ $t("casUploads.archiveKeyHint") }}
-          </p>
-        </div>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div>
-            <label class="block text-xs text-zinc-400 mb-1"
-              >Release Track / Branch (optional)</label
-            >
-            <input
-              v-model="ingestTrack"
-              type="text"
-              placeholder="e.g. main, beta, nightly"
-              class="w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100"
-            />
-          </div>
-          <div>
-            <label class="block text-xs text-zinc-400 mb-1"
-              >Tags / Version Strings (comma-separated, optional)</label
-            >
-            <input
-              v-model="ingestTags"
-              type="text"
-              placeholder="e.g. 1.2.0, 2026-01-15"
-              class="w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100"
-            />
-          </div>
-        </div>
-
-        <label class="flex items-start gap-2 text-sm text-zinc-300">
-          <input
-            v-model="advanceTrackHead"
-            type="checkbox"
-            :disabled="!ingestTrack.trim()"
-            class="mt-1"
-          />
-          <span
-            >{{ $t("casUploads.advanceHead")
-            }}<span class="mt-1 block text-xs text-zinc-400">{{
-              $t("casUploads.advanceHeadHint")
-            }}</span></span
-          >
-        </label>
+        <CasIngestOptionsFields
+          v-model="pathDraft"
+          :tracks="trackNames"
+          :password-supported="true"
+        />
         <div class="flex justify-end">
           <button
             type="button"
@@ -1000,10 +952,11 @@
 
 <script setup lang="ts">
 import { CasTaskRefresh } from "~/utils/cas-task-refresh";
+import { casUploadErrorMessage } from "~/utils/cas-upload-error";
 import {
   orderArchiveFiles,
   archiveSupportsPassword,
-  ingestOptionsFromDraft,
+  ingestOptionsForTracks,
   type ArchiveIngestOptions,
   type ArchiveIngestDraft,
   type ArchiveUploadPart,
@@ -1059,6 +1012,9 @@ const game = defineModel<SerializeObject<AdminFetchGameType>>({
 });
 
 const casState = ref<CasGameResponse | null>(null);
+const trackNames = computed(() =>
+  casState.value?.tracks.map((track) => track.name),
+);
 const { labels: taskLabels } = useTaskStatusText();
 const loading = ref(true);
 const busy = ref(false);
@@ -1209,9 +1165,16 @@ function triggerResumeUpload(u: {
   parts?: ArchiveUploadPart[] | null;
 }) {
   const draft = resumeDrafts[u.uploadId]!;
+  let options: ArchiveIngestOptions;
+  try {
+    options = ingestOptionsForTracks(draft, trackNames.value);
+  } catch (error) {
+    errorMessage.value = casUploadErrorMessage(error);
+    return;
+  }
   pendingResumeTarget.value = {
     ...u,
-    options: ingestOptionsFromDraft(draft),
+    options,
     password: draft.password || undefined,
   };
   if (resumeFileInputRef.value) {
@@ -1296,13 +1259,14 @@ function onResumeFileSelected(e: Event) {
   );
 }
 
-const archivePassword = ref("");
-const archivePasswordId = useId();
+const pathDraft = ref<ArchiveIngestDraft>({
+  track: "",
+  tags: "",
+  password: "",
+  advanceTrackHead: false,
+});
 const ingestMode = ref<"path" | "upload">("upload");
 const sourcePath = ref("");
-const advanceTrackHead = ref(false);
-const ingestTrack = ref("");
-const ingestTags = ref("");
 
 type SortKey = "source" | "refs" | "files" | "size" | "ingested";
 const sortKey = ref<SortKey>("ingested");
@@ -1592,10 +1556,7 @@ async function startIngest() {
   errorMessage.value = null;
   busy.value = true;
   try {
-    const tags = ingestTags.value
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const options = ingestOptionsForTracks(pathDraft.value, trackNames.value);
 
     const { taskId } = await $fetch<{ taskId: string }>(
       `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/ingest`,
@@ -1603,10 +1564,8 @@ async function startIngest() {
         method: "POST",
         body: {
           sourcePath: sourcePath.value.trim(),
-          password: archivePassword.value || undefined,
-          track: ingestTrack.value.trim() || undefined,
-          advanceTrackHead: advanceTrackHead.value,
-          tags,
+          password: pathDraft.value.password || undefined,
+          ...options,
         },
       },
     );
@@ -1832,7 +1791,7 @@ async function resumeStagedUpload(uploadId: string) {
   errorMessage.value = null;
   try {
     const draft = resumeDrafts[uploadId]!;
-    const options = ingestOptionsFromDraft(draft);
+    const options = ingestOptionsForTracks(draft, trackNames.value);
     const { taskId } = await $fetch<{ taskId: string }>(
       `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/ingest`,
       {
