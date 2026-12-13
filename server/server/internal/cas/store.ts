@@ -1,3 +1,12 @@
+import {
+  reserveCasStoreMutation,
+  ownsCasStoreMutation,
+} from "./store-mutation";
+import { createHash } from "node:crypto";
+import { readReferencedCasStats } from "./referenced-stats";
+import { readCasDiskStats, type CasDiskStats } from "./disk-stats";
+import { readCasProcessLines } from "./process-lines";
+import type { CasMaintenanceProgress } from "~/utils/cas-maintenance-progress";
 import { isCasRefName } from "~/utils/archive-parts";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -17,6 +26,8 @@ import {
   deleteAllCasDbRowsForGame,
   deleteStagedUploadRow,
   getCachedCasStats,
+  casStoreRevision,
+  listCasGameState,
   listExpiredStagedUploads,
   upsertCachedCasStats,
   upsertCasSnapshot,
@@ -24,6 +35,8 @@ import {
   upsertCasTrack,
   addSnapshotToCasTrack,
 } from "./db";
+
+export type { CasDiskStats } from "./disk-stats";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
 const GAME_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -121,6 +134,34 @@ export async function resolveGameCasLocation(
   };
 }
 
+/** Resolve a configured shared pool without accepting arbitrary filesystem paths. */
+export async function resolveSharedCasLibrary(libraryId: string) {
+  validateGameId(libraryId);
+  const library = await prisma.library.findUnique({ where: { id: libraryId } });
+  if (!library)
+    throw createError({ statusCode: 404, message: "Library not found" });
+  if (library.backend !== LibraryBackend.SharedContentAddressableStorage)
+    throw createError({
+      statusCode: 400,
+      message: "Library-wide cleanup requires a shared CAS library",
+    });
+  const provider = libraryManager.getLibrary(library.id);
+  const baseDir =
+    provider instanceof CasLibraryProvider
+      ? provider.getBaseDir()
+      : (library.options as { baseDir?: string })?.baseDir;
+  if (!baseDir)
+    throw createError({
+      statusCode: 400,
+      message: "CAS library has no configured storage directory",
+    });
+  return {
+    id: library.id,
+    name: library.name,
+    storeDir: path.join(baseDir, "shared"),
+  };
+}
+
 export async function resolveGameCasDir(gameId: string): Promise<string> {
   const loc = await resolveGameCasLocation(gameId);
   return loc.storeDir;
@@ -154,108 +195,84 @@ export function resolveDownpourBin(): string {
   return "downpour";
 }
 
-export interface CasDiskStats {
-  snapshotCount: number;
-  objectCount: number;
-  storedBytes: number;
-  logicalBytes: number;
-  recipeCounts: { whole: number; chunked: number; delta: number };
+type GameCasStats = CasDiskStats & { storageScope: "store" | "referenced" };
+async function statsContext(gameId: string) {
+  const location = await resolveGameCasLocation(gameId);
+  const storePath = await canonicalStorePath(location.storeDir);
+  const { snapshots } = await listCasGameState(gameId);
+  const revision = await casStoreRevision(storePath);
+  const basis = createHash("sha256")
+    .update(
+      JSON.stringify({
+        version: 1,
+        storePath,
+        revision,
+        scope: location.scope,
+        snapshots: snapshots.map((s) => [s.treeHash, s.totalSize]).sort(),
+      }),
+    )
+    .digest("hex");
+  return { ...location, storePath, snapshots, revision, basis };
 }
-
-/** Compute and persist fresh CAS stats in `drop_cas.game_stats`. */
+async function computeGameStats(
+  context: Awaited<ReturnType<typeof statsContext>>,
+  report?: (update: CasMaintenanceProgress) => void,
+): Promise<GameCasStats> {
+  const stats =
+    context.scope === "shared"
+      ? await readReferencedCasStats(
+          context.storeDir,
+          context.snapshots,
+          report,
+        )
+      : await readCasDiskStats(context.storeDir, report);
+  stats.snapshotCount = context.snapshots.length;
+  stats.logicalBytes = context.snapshots.reduce(
+    (sum, snapshot) => sum + snapshot.totalSize,
+    0,
+  );
+  return {
+    ...stats,
+    storageScope: context.scope === "shared" ? "referenced" : "store",
+  };
+}
+async function computeAndCacheGameStats(
+  gameId: string,
+  context: Awaited<ReturnType<typeof statsContext>>,
+  report?: (update: CasMaintenanceProgress) => void,
+) {
+  const stats = await computeGameStats(context, report);
+  report?.({ phase: "stats.save", completed: 0, total: 1 });
+  // A concurrent store mutation makes this result unsuitable for caching.
+  if ((await casStoreRevision(context.storePath)) === context.revision)
+    await upsertCachedCasStats(gameId, stats, context.basis);
+  report?.({ phase: "stats.save", completed: 1, total: 1 });
+  return stats;
+}
 export async function refreshGameCasStats(
   gameId: string,
-): Promise<CasDiskStats> {
-  const stats = await readGameCasStats(gameId);
-  await upsertCachedCasStats(gameId, stats);
-  return stats;
+  report?: (update: CasMaintenanceProgress) => void,
+): Promise<GameCasStats> {
+  return computeAndCacheGameStats(gameId, await statsContext(gameId), report);
 }
-
-/** Return cached CAS stats in < 5 ms (computing once if missing). */
+/** Cached values are valid only for this membership, store and storage generation. */
 export async function getOrComputeGameCasStats(
   gameId: string,
-): Promise<CasDiskStats> {
-  const cached = await getCachedCasStats(gameId);
-  if (cached) return cached;
-  return await refreshGameCasStats(gameId);
+): Promise<GameCasStats> {
+  const context = await statsContext(gameId);
+  const cached = await getCachedCasStats(gameId, context.basis);
+  if (cached)
+    return {
+      ...cached,
+      storageScope: context.scope === "shared" ? "referenced" : "store",
+    };
+  return computeAndCacheGameStats(gameId, context);
 }
-
-/** Read summary stats for a game's CAS directory directly from disk. */
-export async function readGameCasStats(gameId: string): Promise<CasDiskStats> {
-  const dir = await resolveGameCasDir(gameId);
-  const stats: CasDiskStats = {
-    snapshotCount: 0,
-    objectCount: 0,
-    storedBytes: 0,
-    logicalBytes: 0,
-    recipeCounts: { whole: 0, chunked: 0, delta: 0 },
-  };
-
-  const refsPath = path.join(dir, "refs.json");
-  if (fs.existsSync(refsPath)) {
-    try {
-      const refs = JSON.parse(await fsp.readFile(refsPath, "utf8")) as {
-        snapshots?: Record<string, { total_size?: number }>;
-      };
-      const snaps = Object.values(refs.snapshots ?? {});
-      stats.snapshotCount = snaps.length;
-      stats.logicalBytes = snaps.reduce(
-        (acc, s) => acc + (Number(s.total_size) || 0),
-        0,
-      );
-    } catch {
-      // Ignore corrupt/missing refs while computing summary stats
-    }
-  }
-
-  // Count stored objects & bytes
-  const objectsDir = path.join(dir, "objects");
-  if (fs.existsSync(objectsDir)) {
-    const walk = async (cur: string) => {
-      const entries = await fsp.readdir(cur, { withFileTypes: true });
-      for (const ent of entries) {
-        const full = path.join(cur, ent.name);
-        if (ent.isDirectory()) {
-          await walk(full);
-        } else if (ent.isFile() && HASH_RE.test(ent.name)) {
-          const st = await fsp.stat(full);
-          stats.objectCount += 1;
-          stats.storedBytes += st.size;
-        }
-      }
-    };
-    await walk(objectsDir);
-  }
-
-  // Count recipe types
-  const recipesDir = path.join(dir, "recipes");
-  if (fs.existsSync(recipesDir)) {
-    const walkRecipes = async (cur: string) => {
-      const entries = await fsp.readdir(cur, { withFileTypes: true });
-      for (const ent of entries) {
-        const full = path.join(cur, ent.name);
-        if (ent.isDirectory()) {
-          await walkRecipes(full);
-        } else if (ent.isFile() && ent.name.endsWith(".json.zst")) {
-          try {
-            const raw = zlib.zstdDecompressSync(await fsp.readFile(full));
-            const rec = JSON.parse(raw.toString("utf8")) as {
-              recipe?: { type?: string };
-            };
-            const t = rec.recipe?.type;
-            if (t === "whole") stats.recipeCounts.whole += 1;
-            else if (t === "chunked") stats.recipeCounts.chunked += 1;
-            else if (t === "delta") stats.recipeCounts.delta += 1;
-          } catch {
-            // Skip unreadable recipe
-          }
-        }
-      }
-    };
-    await walkRecipes(recipesDir);
-  }
-
-  return stats;
+export async function readGameCasStats(
+  gameId: string,
+  report?: (update: CasMaintenanceProgress) => void,
+): Promise<GameCasStats> {
+  return computeGameStats(await statsContext(gameId), report);
 }
 
 /** Read and decompress a `TreeManifest` JSON from disk. */
@@ -325,7 +342,8 @@ export async function getAvailableDiskBytes(
 }
 
 interface ActiveCasRun {
-  gameId: string;
+  gameId?: string;
+  libraryId?: string;
   taskRef: { id?: string };
   child: ChildProcess;
   cancelled: boolean;
@@ -345,69 +363,137 @@ export function cancelCasTask(gameId: string, taskId: string): boolean {
   return false;
 }
 
+async function canonicalStorePath(dir: string) {
+  return fsp.realpath(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return path.resolve(dir);
+  });
+}
+function reserveWriter(storePath: string) {
+  const release = reserveCasStoreMutation(storePath);
+  if (!release)
+    throw createError({
+      statusCode: 409,
+      message:
+        "This CAS store is busy with another upload or maintenance operation. Try again after it finishes.",
+    });
+  return release;
+}
+/** Reserve before database changes as well as filesystem mutation. */
+export async function withCasStoreMutation<T>(
+  dir: string,
+  run: (reservation: () => void) => Promise<T>,
+): Promise<T> {
+  const release = reserveWriter(await canonicalStorePath(dir));
+  try {
+    return await run(release);
+  } finally {
+    release();
+  }
+}
+
 /** Spawn `downpour cas ...` safely with argument arrays (never a shell). */
-export function runDownpourCas(
+export async function runDownpourCas(
   args: string[],
   onOutput: (line: string) => void,
-  context?: { gameId: string; taskRef: { id?: string } },
+  context?: {
+    gameId?: string;
+    libraryId?: string;
+    storeReservation?: () => void;
+    taskRef: { id?: string };
+  },
   input?: string,
 ): Promise<string[]> {
-  return new Promise((resolve, reject) => {
-    const bin = resolveDownpourBin();
-    const child = spawn(bin, ["cas", ...args], {
-      shell: false,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+  const mutates =
+    ["ingest", "gc", "repack", "delete-snapshot"].includes(args[0]!) ||
+    args.includes("--rebuild-refs");
+  const storeIndex = args.indexOf("--store");
+  const store = mutates && storeIndex >= 0 ? args[storeIndex + 1] : undefined;
+  const storePath = store ? await canonicalStorePath(store) : undefined;
+  const inherited = context?.storeReservation;
+  if (inherited && (!storePath || !ownsCasStoreMutation(storePath, inherited)))
+    throw new Error("Invalid CAS writer reservation");
+  const release =
+    storePath && !inherited ? reserveWriter(storePath) : undefined;
+  try {
+    if (storePath) await casStoreRevision(storePath, true);
+    return await new Promise<string[]>((resolve, reject) => {
+      const bin = resolveDownpourBin();
+      const child = spawn(bin, ["cas", ...args], {
+        shell: false,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
 
-    // Password input never enters process arguments, environment, task data or logs.
-    child.stdin.on("error", reject);
-    child.stdin.end(input);
+      // Keep the reservation until the child exits, including stream failure paths.
+      let streamError: Error | undefined;
+      const stopOnStreamError = (error: Error) => {
+        streamError = error;
+        child.kill("SIGTERM");
+      };
+      // Password input never enters process arguments, environment, task data or logs.
+      child.stdin.on("error", stopOnStreamError);
+      child.stdin.end(input);
 
-    const activeRun: ActiveCasRun | null = context
-      ? {
-          gameId: context.gameId,
-          taskRef: context.taskRef,
-          child,
-          cancelled: false,
-        }
-      : null;
-    if (activeRun) activeCasRuns.add(activeRun);
+      const activeRun: ActiveCasRun | null = context
+        ? {
+            gameId: context.gameId,
+            libraryId: context.libraryId,
+            taskRef: context.taskRef,
+            child,
+            cancelled: false,
+          }
+        : null;
+      if (activeRun) activeCasRuns.add(activeRun);
 
-    const lines: string[] = [];
-    const handleChunk = (buf: Buffer) => {
-      for (const rawLine of buf.toString("utf8").split(/\r?\n/)) {
-        const trimmed = rawLine.trim();
-        if (!trimmed) continue;
+      const lines: string[] = [];
+      const handleLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
         lines.push(trimmed);
         onOutput(trimmed);
-      }
-    };
-
-    child.stdout.on("data", handleChunk);
-    child.stderr.on("data", handleChunk);
-
-    child.on("error", (err) => {
-      if (activeRun) activeCasRuns.delete(activeRun);
-      reject(
-        new Error(`Failed to launch downpour binary '${bin}': ${err.message}`),
+      };
+      readCasProcessLines(child.stdout, handleLine).on(
+        "error",
+        stopOnStreamError,
       );
-    });
+      readCasProcessLines(child.stderr, handleLine).on(
+        "error",
+        stopOnStreamError,
+      );
 
-    child.on("close", (code) => {
-      if (activeRun) activeCasRuns.delete(activeRun);
-      if (activeRun?.cancelled) {
-        reject(new Error("Task cancelled by user"));
-      } else if (code === 0) {
-        resolve(lines);
-      } else {
+      child.on("error", (err) => {
+        if (activeRun) activeCasRuns.delete(activeRun);
         reject(
           new Error(
-            `downpour cas exited with code ${code}: ${lines.slice(-5).join(" | ")}`,
+            `Failed to launch downpour binary '${bin}': ${err.message}`,
           ),
         );
-      }
+      });
+
+      child.on("close", (code) => {
+        if (activeRun) activeCasRuns.delete(activeRun);
+        if (activeRun?.cancelled) {
+          reject(new Error("Task cancelled by user"));
+        } else if (streamError) {
+          reject(streamError);
+        } else if (code === 0) {
+          resolve(lines);
+        } else {
+          reject(
+            new Error(
+              `downpour cas exited with code ${code}: ${lines.slice(-5).join(" | ")}`,
+            ),
+          );
+        }
+      });
     });
-  });
+  } finally {
+    try {
+      if (storePath) await casStoreRevision(storePath, true);
+    } finally {
+      release?.();
+    }
+  }
 }
 
 /** Sync `refs.json` from a per-game CAS directory into `drop_cas.*` tables. */

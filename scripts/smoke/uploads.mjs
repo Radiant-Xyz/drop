@@ -420,3 +420,8 @@ assert.equal((await state(config.otherGame)).stagedUploads.length, 0);
 console.log(
   "Upload API smoke passed: permissions and game binding, manifest ordering, concurrent/stale offsets, verified per-part resume, complete multipart ingestion, missing/corrupt volume rejection, and whole-set cancellation.",
 );
+
+// Only the disposable fixture library is collected. The runner verifies persisted task progress.
+const gc = await json(route(config.game, "/gc"), {});
+assert.match(gc.taskId, /^[0-9a-f-]{36}$/);
+console.log("GC_PROGRESS_TASK=" + gc.taskId);

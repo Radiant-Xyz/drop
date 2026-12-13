@@ -12,7 +12,7 @@
       <div class="mt-4 sm:ml-16 sm:mt-0 sm:flex-none">
         <button
           class="block rounded-md bg-blue-600 px-3 py-2 text-center text-sm font-semibold text-white shadow-sm hover:bg-blue-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-          @click="() => (actionSourceOpen = true)"
+          @click="startCreate"
         >
           {{ $t("common.create") }}
         </button>
@@ -23,10 +23,18 @@
         :sources="sources"
         :edit-source="edit"
         :delete-source="deleteSource"
+        :manage-source="token ? undefined : manage"
       />
     </div>
 
-    <ModalTemplate v-model="actionSourceOpen">
+    <ModalTemplate
+      :model-value="actionSourceOpen"
+      @update:model-value="
+        (value) => {
+          if (!modalLoading) actionSourceOpen = !!value;
+        }
+      "
+    >
       <template #default>
         <div>
           <DialogTitle
@@ -41,13 +49,80 @@
             as="h3"
             class="text-lg font-medium leading-6 text-white"
           >
-            {{ $t("library.admin.sources.edit") }}
+            {{
+              isManagedSource
+                ? $t("casMaintenance.manageLibrary", {
+                    name: currentSource?.name,
+                  })
+                : $t("library.admin.sources.edit")
+            }}
           </DialogTitle>
           <p class="mt-1 text-zinc-400 text-sm">
-            {{ $t("library.admin.sources.createDesc") }}
+            {{
+              isManagedSource
+                ? $t("casMaintenance.manageHelp")
+                : $t("library.admin.sources.createDesc")
+            }}
           </p>
         </div>
+        <div
+          v-if="isManagedSource"
+          class="flex border-b border-zinc-700"
+          role="tablist"
+          :aria-label="$t('casMaintenance.librarySections')"
+        >
+          <button
+            v-for="tab in sourceTabs"
+            :id="`library-${tab.id}-tab`"
+            :key="tab.id"
+            :ref="
+              (el) => {
+                sourceTabButtons[tab.id] = el as HTMLButtonElement | null;
+              }
+            "
+            type="button"
+            role="tab"
+            :aria-selected="activeSourceTab === tab.id"
+            :aria-controls="`library-${tab.id}-panel`"
+            :tabindex="activeSourceTab === tab.id ? 0 : -1"
+            :disabled="modalLoading"
+            :class="[
+              'border-b-2 px-4 py-2 text-sm font-medium',
+              activeSourceTab === tab.id
+                ? 'border-blue-500 text-blue-400'
+                : 'border-transparent text-zinc-400 hover:text-zinc-100',
+            ]"
+            @click="activeSourceTab = tab.id"
+            @keydown.left.prevent="
+              focusSourceTab(tab.id === 'settings' ? 'maintenance' : 'settings')
+            "
+            @keydown.right.prevent="
+              focusSourceTab(tab.id === 'settings' ? 'maintenance' : 'settings')
+            "
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+        <div
+          v-if="isManagedSource && currentSource"
+          v-show="activeSourceTab === 'maintenance'"
+          id="library-maintenance-panel"
+          role="tabpanel"
+          aria-labelledby="library-maintenance-tab"
+        >
+          <CasLibraryMaintenance
+            :key="currentSource.id"
+            :library="currentSource"
+            :disabled="!currentSource.working"
+          />
+        </div>
         <form
+          v-show="!isManagedSource || activeSourceTab === 'settings'"
+          id="library-settings-panel"
+          :role="isManagedSource ? 'tabpanel' : undefined"
+          :aria-labelledby="
+            isManagedSource ? 'library-settings-tab' : undefined
+          "
           class="mt-2 space-y-4"
           @submit.prevent="() => performActionSource_wrapper()"
         >
@@ -167,7 +242,12 @@
           <input type="submit" class="hidden" />
         </form>
 
-        <div v-if="modalError" class="mt-3 rounded-md bg-red-600/10 p-4">
+        <div
+          v-if="
+            modalError && (!isManagedSource || activeSourceTab === 'settings')
+          "
+          class="mt-3 rounded-md bg-red-600/10 p-4"
+        >
           <div class="flex">
             <div class="flex-shrink-0">
               <XCircleIcon class="h-5 w-5 text-red-600" aria-hidden="true" />
@@ -183,6 +263,7 @@
 
       <template #buttons="{ close }">
         <LoadingButton
+          v-if="!isManagedSource || activeSourceTab === 'settings'"
           :loading="modalLoading"
           :disabled="modalLoading"
           class="w-full sm:w-fit"
@@ -193,15 +274,19 @@
         <button
           ref="cancelButtonRef"
           type="button"
+          :disabled="modalLoading"
           class="mt-3 inline-flex w-full justify-center rounded-md bg-zinc-800 px-3 py-2 text-sm font-semibold text-zinc-100 shadow-sm ring-1 ring-inset ring-zinc-800 hover:bg-zinc-900 sm:mt-0 sm:w-auto"
           @click="
             () => {
-              editIndex = undefined;
               close();
             }
           "
         >
-          {{ $t("cancel") }}
+          {{
+            isManagedSource && activeSourceTab === "maintenance"
+              ? $t("casMaintenance.close")
+              : $t("cancel")
+          }}
         </button>
       </template>
     </ModalTemplate>
@@ -241,6 +326,7 @@ import {
 } from "@heroicons/vue/24/outline";
 import { FetchError } from "ofetch";
 import type { Component } from "vue";
+import { libraryManagementTarget } from "~/utils/library-management";
 import type { LibraryBackend } from "~/prisma/client/enums";
 import type { WorkingLibrarySource } from "~/server/api/v1/admin/library/sources/index.get";
 
@@ -270,11 +356,84 @@ const createMode = computed(() => editIndex.value === undefined);
 
 const actionSourceOpen = ref(false);
 const currentSourceOption = ref<LibraryBackend>("Filesystem");
+const route = useRoute();
+const router = useRouter();
+const activeSourceTab = ref<"settings" | "maintenance">("settings");
+const sourceTabButtons = reactive<Record<string, HTMLButtonElement | null>>({});
+function focusSourceTab(tab: "settings" | "maintenance") {
+  activeSourceTab.value = tab;
+  void nextTick(() => sourceTabButtons[tab]?.focus());
+}
+const currentSource = computed(() =>
+  editIndex.value === undefined ? undefined : sources.value[editIndex.value],
+);
+const isManagedSource = computed(
+  () =>
+    !token &&
+    currentSource.value?.backend === "SharedContentAddressableStorage",
+);
+const sourceTabs = computed(() => [
+  { id: "settings" as const, label: t("casMaintenance.settings") },
+  { id: "maintenance" as const, label: t("casMaintenance.maintenance") },
+]);
+function startCreate() {
+  editIndex.value = undefined;
+  sourceName.value = "";
+  sourceConfig.value = {};
+  currentSourceOption.value = "Filesystem";
+  modalError.value = undefined;
+  activeSourceTab.value = "settings";
+  actionSourceOpen.value = true;
+}
+function manage(index: number) {
+  const source = sources.value[index];
+  if (!source || source.backend !== "SharedContentAddressableStorage") return;
+  if (!actionSourceOpen.value || currentSource.value?.id !== source.id)
+    edit(index);
+  activeSourceTab.value = "maintenance";
+  void router.replace({
+    query: { ...route.query, manage: source.id },
+    hash: "",
+  });
+}
+
 const sourceName = ref("");
 const sourceConfig = ref<object>({});
 
 const modalError = ref<undefined | string>();
 const modalLoading = ref(false);
+
+watch(
+  () =>
+    [
+      libraryManagementTarget(route.query.manage, route.hash),
+      sources.value.length,
+    ] as const,
+  ([id]) => {
+    if (!id) return;
+    const index = sources.value.findIndex(
+      (source) =>
+        source.id === id &&
+        source.backend === "SharedContentAddressableStorage",
+    );
+    if (
+      index >= 0 &&
+      (!actionSourceOpen.value || currentSource.value?.id !== id)
+    ) {
+      edit(index);
+      activeSourceTab.value = "maintenance";
+    }
+  },
+  { immediate: true },
+);
+watch(actionSourceOpen, (open) => {
+  if (open || !libraryManagementTarget(route.query.manage, route.hash)) return;
+  const { manage: _manage, ...query } = route.query;
+  void router.replace({
+    query,
+    hash: route.hash.startsWith("#cas-") ? "" : route.hash,
+  });
+});
 
 const optionUIs: { [key in LibraryBackend]: Component } = {
   Filesystem: SourceOptionsFilesystem,
@@ -371,7 +530,10 @@ function edit(index: number) {
   if (!source) return;
 
   sourceName.value = source.name;
-  sourceConfig.value = source.options! as object;
+  sourceConfig.value = structuredClone(toRaw(source.options ?? {})) as object;
+  currentSourceOption.value = source.backend;
+  activeSourceTab.value = "settings";
+  modalError.value = undefined;
 
   editIndex.value = index;
   actionSourceOpen.value = true;

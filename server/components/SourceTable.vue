@@ -47,7 +47,7 @@
               {{ $t("library.admin.sources.utilizationPercentage") }}
             </th>
             <th
-              v-if="editSource || deleteSource"
+              v-if="editSource || deleteSource || manageSource"
               scope="col"
               class="relative py-3.5 pl-3 pr-4 sm:pr-3"
             >
@@ -109,11 +109,31 @@
               </div>
             </td>
             <td
-              v-if="editSource || deleteSource"
+              v-if="editSource || deleteSource || manageSource"
               class="relative whitespace-nowrap py-4 pl-3 pr-3 text-right text-sm font-medium space-x-2"
             >
               <button
-                v-if="editSource"
+                v-if="
+                  manageSource &&
+                  source.backend === 'SharedContentAddressableStorage'
+                "
+                type="button"
+                class="text-blue-500 hover:text-blue-400"
+                @click="manageSource(sourceIdx)"
+              >
+                {{ $t("casMaintenance.manage")
+                }}<span class="sr-only">{{
+                  $t("chars.srComma", [source.name])
+                }}</span>
+              </button>
+              <button
+                v-if="
+                  editSource &&
+                  !(
+                    manageSource &&
+                    source.backend === 'SharedContentAddressableStorage'
+                  )
+                "
                 class="text-blue-500 hover:text-blue-400"
                 @click="() => editSource(sourceIdx)"
               >
@@ -160,11 +180,13 @@ const {
   sources,
   deleteSource = undefined,
   editSource = undefined,
+  manageSource = undefined,
 } = defineProps<{
   sources: WorkingLibrarySource[];
   summaryMode?: boolean;
   deleteSource?: (id: number) => void;
   editSource?: (id: number) => void;
+  manageSource?: (id: number) => void;
 }>();
 
 const { t } = useI18n();

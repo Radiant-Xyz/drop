@@ -7,6 +7,7 @@ import {
   detectCasExecutables,
   getOrComputeGameCasStats,
   syncGameRefsToDb,
+  resolveGameCasLocation,
   validateGameId,
 } from "~/server/internal/cas/store";
 
@@ -30,6 +31,9 @@ export default defineEventHandler(async (h3) => {
 
   return {
     ...state,
+    storage: await resolveGameCasLocation(gameId).then(
+      ({ scope, libraryId }) => ({ scope, libraryId }),
+    ),
     stats,
     stagedUploads,
     detectedExecutables,
