@@ -19,7 +19,7 @@ pub enum CasCommands {
         /// Additional archive volume in numeric order (repeat for every remaining part)
         #[arg(long = "volume")]
         volumes: Vec<PathBuf>,
-        /// Read the ZIP password as a JSON string from stdin (never from arguments)
+        /// Read the archive password as a JSON string from stdin (never from arguments)
         #[arg(long)]
         password_stdin: bool,
         /// Path to the CAS store directory
@@ -194,7 +194,7 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                 ..Default::default()
             };
             let password = if password_stdin {
-                Some(read_zip_password(std::io::stdin().lock())?)
+                Some(read_archive_password(std::io::stdin().lock())?)
             } else {
                 None
             };
@@ -482,16 +482,16 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
 }
 
 // JSON preserves whitespace/newlines and EOF terminates the private password pipe.
-fn read_zip_password(input: impl Read) -> Result<String> {
+fn read_archive_password(input: impl Read) -> Result<String> {
     let mut encoded = Vec::new();
     input.take(32769).read_to_end(&mut encoded)?;
     if encoded.len() > 32768 {
-        bail!("ZIP password input is too large");
+        bail!("Archive password input is too large");
     }
     let value: String = serde_json::from_slice(&encoded)
-        .map_err(|_| anyhow::anyhow!("ZIP password stdin must contain a JSON string"))?;
+        .map_err(|_| anyhow::anyhow!("Archive password stdin must contain a JSON string"))?;
     if value.len() > 4096 {
-        bail!("ZIP password must be at most 4096 UTF-8 bytes");
+        bail!("Archive password must be at most 4096 UTF-8 bytes");
     }
     Ok(value)
 }
@@ -502,13 +502,13 @@ mod password_tests {
     fn password_pipe_preserves_whitespace_and_rejects_invalid_input() {
         let key = " space \n ü ";
         assert_eq!(
-            read_zip_password(serde_json::to_string(key).unwrap().as_bytes()).unwrap(),
+            read_archive_password(serde_json::to_string(key).unwrap().as_bytes()).unwrap(),
             key
         );
-        assert!(read_zip_password(b"{}".as_slice()).is_err());
-        assert!(read_zip_password(vec![b'x'; 32769].as_slice()).is_err());
+        assert!(read_archive_password(b"{}".as_slice()).is_err());
+        assert!(read_archive_password(vec![b'x'; 32769].as_slice()).is_err());
         assert!(
-            read_zip_password(serde_json::to_string(&"x".repeat(4097)).unwrap().as_bytes())
+            read_archive_password(serde_json::to_string(&"x".repeat(4097)).unwrap().as_bytes())
                 .is_err()
         );
     }

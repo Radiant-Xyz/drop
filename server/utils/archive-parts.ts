@@ -138,7 +138,7 @@ export function ingestOptionsFromDraft(
       );
   if (tags.length > 1000) throw new Error("Too many tags");
   if (new TextEncoder().encode(draft.password).length > 4096)
-    throw new Error("ZIP password must be at most 4096 UTF-8 bytes");
+    throw new Error("Archive password must be at most 4096 UTF-8 bytes");
   return {
     track,
     tags,
@@ -163,4 +163,9 @@ export function groupArchiveFiles<T extends ArchiveFile>(
 
 export function isCasRefName(name: string): boolean {
   return /^[a-zA-Z0-9._:/-]{1,128}$/.test(name) && !name.includes("..");
+}
+
+/** Formats whose CAS reader can decrypt payloads and encrypted headers. */
+export function archiveSupportsPassword(filename: string): boolean {
+  return /\.(?:zip|7z|rar)(?:\.\d{3,})?$/i.test(filename);
 }

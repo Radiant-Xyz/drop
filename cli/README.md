@@ -15,15 +15,27 @@ with their original names and sizes.
 
 Supported multipart names include `game.part1.rar`, `game.part2.rar`; legacy
 `game.rar`, `game.r00`, `game.r01`; and byte-split archives such as
-`game.7z.001`, `game.7z.002` or `game.zip.001`, `game.zip.002`. Encrypted ZIPs support traditional ZipCrypto and WinZip AES. Enter the password
-per job; it stays in memory and must be entered again after a reload. A wrong
-password preserves the staged archive for retry. Password-protected RAR/7z and
-native ZIP `.z01` volumes are not supported. Missing or corrupt
-volumes fail ingestion; uploaded parts remain available for retry. Decoding also
-follows the installed libarchive's capabilities: some older RAR4 multipart sets
-report a CRC error with libarchive 3.6.2/3.7.2, including through its native C API.
-Those sets are rejected with checksum validation intact; RAR5 multipart and solid
-archives are covered by the regression suite.
+`game.7z.001`, `game.zip.001`, or `game.tar.xz.001`. Select every part together.
+
+CAS ingestion uses Rust readers for ZIP, 7z, RAR, and the TAR family (plain,
+gzip, bzip2, xz, and zstd). Password-protected ZIP (ZipCrypto/WinZip AES), 7z,
+and RAR4/RAR5 archives are supported, including encrypted headers and solid
+or multipart archives. Enter the password per job; it stays in memory and must
+be entered again after a reload. Incorrect passwords, damaged contents and
+missing volumes fail ingestion without publishing a snapshot. Uploaded parts
+remain available for retry. Native ZIP `.z01` volumes remain unsupported.
+
+Decoded entries stream to CAS through a bounded pipe. Decoder workspace is
+limited to 512 MiB, independently of CAS's per-file delta buffer; the RAR5
+dictionary limit remains 64 MiB. RAR filters that need disk buffering use a
+private temporary directory in the CAS store. Successful and failed operations
+remove it; later RAR ingests reclaim marked, inactive scratch directories after a
+process interruption on filesystems supporting advisory locks. Unsupported
+locking disables crash reaping while preserving normal cleanup. These scratch
+files can contain decrypted content and count toward free-space requirements.
+
+Drop's legacy non-CAS archive backend still uses libarchive. Its formats and
+native runtime dependencies are unchanged by this CAS migration.
 
 For local ingestion, pass the first part as the source and each remaining part
 in numeric order using repeated `--volume` arguments:
@@ -32,7 +44,7 @@ in numeric order using repeated `--volume` arguments:
 downpour cas ingest game.part1.rar --volume game.part2.rar --volume game.part3.rar --store ./cas
 ```
 
-## ZIP passwords with the CLI
+## Archive passwords with the CLI
 
 Use `--password-stdin` to read one JSON string from stdin. JSON preserves leading
 and trailing whitespace, Unicode, and embedded newlines. The decoded value is
@@ -40,7 +52,7 @@ limited to 4096 UTF-8 bytes. Do not put passwords in arguments or environment
 variables. For example, Python can prompt without echoing the password:
 
 ```sh
-python3 -c 'import getpass,json,sys; json.dump(getpass.getpass("ZIP password: "), sys.stdout)' | downpour cas ingest game.zip --password-stdin --store ./cas
+python3 -c 'import getpass,json,sys; json.dump(getpass.getpass("Archive password: "), sys.stdout)' | downpour cas ingest game.zip --password-stdin --store ./cas
 ```
 
 The CLI's explicit `--track` option still advances a track; omit it when no head

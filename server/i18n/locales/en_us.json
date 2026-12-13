@@ -158,6 +158,8 @@
     "addQueue": "Add {count} archive(s) to queue",
     "advanceHead": "Set as the track’s active version",
     "advanceHeadHint": "Off by default: only add this snapshot to an existing track. Enable to move the track head and offer this version to clients following it. Creating a new track also requires this choice.",
+    "archiveKeyHint": "For encrypted ZIP, 7z or RAR archives. Kept only in memory. If incorrect, enter a new password on the staged archive and resume without uploading again.",
+    "archiveKeyLabel": "Archive password (optional)",
     "cancel": "Cancel",
     "cancelled": "Upload cancelled",
     "completed": "Ingestion completed",
@@ -184,9 +186,7 @@
     "trackSummary": "Track: {track} · {effect}",
     "uploadArchive": "Upload archive",
     "uploading": "Uploading",
-    "viewTask": "View task",
-    "zipKeyHint": "Kept only in memory. If incorrect, enter a new password on the staged archive and resume without uploading again.",
-    "zipKeyLabel": "ZIP password (optional)"
+    "viewTask": "View task"
   },
   "chars": {
     "arrow": "→",

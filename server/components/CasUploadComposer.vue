@@ -45,7 +45,7 @@
       </ul>
       <CasIngestOptionsFields
         v-model="draft.options"
-        :zip="/\.zip(?:\.\d{3,})?$/i.test(draft.files[0]!.name)"
+        :password-supported="archiveSupportsPassword(draft.files[0]!.name)"
       />
     </section>
     <div v-if="drafts.length" class="flex justify-end">
@@ -63,6 +63,7 @@
 <script setup lang="ts">
 import {
   groupArchiveFiles,
+  archiveSupportsPassword,
   ingestOptionsFromDraft,
   type ArchiveIngestDraft,
 } from "~/utils/archive-parts";

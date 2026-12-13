@@ -157,3 +157,25 @@ test("queue settings trim references but preserve password whitespace and stay i
   ])
     assert.throws(() => ingestOptionsFromDraft(field));
 });
+
+test("password fields are offered only for encrypted archive formats, including volumes", async () => {
+  const { archiveSupportsPassword } = await import("../utils/archive-parts.ts");
+  for (const name of [
+    "game.zip",
+    "game.7z",
+    "game.rar",
+    "game.part1.rar",
+    "game.7z.001",
+    "game.rar.001",
+    "GAME.ZIP",
+  ])
+    assert.equal(archiveSupportsPassword(name), true, name);
+  for (const name of [
+    "game.tar",
+    "game.tar.gz",
+    "game.tar.xz",
+    "game.zip.exe",
+    "game.zip/other",
+  ])
+    assert.equal(archiveSupportsPassword(name), false, name);
+});

@@ -295,7 +295,7 @@
             v-if="resumeDrafts[u.uploadId]"
             v-model="resumeDrafts[u.uploadId]!"
             class="w-full"
-            :zip="/\.zip(?:\.\d{3,})?$/i.test(u.filename)"
+            :password-supported="archiveSupportsPassword(u.filename)"
           />
           <div class="flex gap-2">
             <button
@@ -449,19 +449,19 @@
       />
       <div v-if="ingestMode === 'path'" class="space-y-4">
         <div class="space-y-1">
-          <label :for="zipPasswordId" class="block text-xs text-zinc-400">{{
-            $t("casUploads.zipKeyLabel")
+          <label :for="archivePasswordId" class="block text-xs text-zinc-400">{{
+            $t("casUploads.archiveKeyLabel")
           }}</label>
           <input
-            :id="zipPasswordId"
-            v-model="zipPassword"
+            :id="archivePasswordId"
+            v-model="archivePassword"
             type="password"
             autocomplete="off"
             :spellcheck="false"
             class="w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100 focus:border-blue-500 focus:outline-none"
           />
           <p class="text-xs text-zinc-400">
-            {{ $t("casUploads.zipKeyHint") }}
+            {{ $t("casUploads.archiveKeyHint") }}
           </p>
         </div>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1001,6 +1001,7 @@
 <script setup lang="ts">
 import {
   orderArchiveFiles,
+  archiveSupportsPassword,
   ingestOptionsFromDraft,
   type ArchiveIngestOptions,
   type ArchiveIngestDraft,
@@ -1294,8 +1295,8 @@ function onResumeFileSelected(e: Event) {
   );
 }
 
-const zipPassword = ref("");
-const zipPasswordId = useId();
+const archivePassword = ref("");
+const archivePasswordId = useId();
 const ingestMode = ref<"path" | "upload">("upload");
 const sourcePath = ref("");
 const advanceTrackHead = ref(false);
@@ -1601,7 +1602,7 @@ async function startIngest() {
         method: "POST",
         body: {
           sourcePath: sourcePath.value.trim(),
-          password: zipPassword.value || undefined,
+          password: archivePassword.value || undefined,
           track: ingestTrack.value.trim() || undefined,
           advanceTrackHead: advanceTrackHead.value,
           tags,

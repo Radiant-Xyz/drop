@@ -27,7 +27,10 @@ types, nginx routing, styled server-rendered HTML and client assets, anonymous A
 denial, torrential health, and the installed `downpour` binary. The CAS round trip
 checks directories, ZIP, solid 7z, and tar.gz, identical content hashes, upgrades and
 rollbacks, deep integrity verification, garbage collection, and truncated uploads.
-RAR ingestion uses libarchive but is not covered by this generated-archive test.
+Encrypted-header 7z and RAR4/RAR5 fixtures also test wrong-password recovery,
+multipart completeness, and retrying an uploaded archive without retransmission.
+CAS uses Rust readers; licensed archive fixtures are retained as text under
+`libraries/droplet/src/cas/fixtures`.
 An invalid-database startup test also verifies that failed migrations stop the
 entrypoint before the application starts.
 The client-auth probe uses an invalid test identity to check CA initialization
@@ -53,8 +56,9 @@ compiler exit alone.
 commands using `DROP_DOWNPOUR_BIN`, or search local development builds and `PATH`.
 The runtime image builds both Rust executables from their lockfiles, installs
 `torrential` on `PATH`, and sets `DROP_DOWNPOUR_BIN=/usr/local/bin/downpour`.
-Both use the image's libarchive runtime; building the CLI also requires OpenSSL
-development headers. Native builds should use a development container or Distrobox
+CAS decoding uses Rust crates for ZIP, 7z, RAR, and compressed TAR. Both
+executables still require the image's libarchive runtime for the legacy non-CAS
+archive backend; building the CLI also requires OpenSSL development headers. Native builds should use a development container or Distrobox
 with the Rust nightly toolchain and these dependencies.
 
 When launching built server output from a source checkout, `TORRENTIAL_PATH` can
