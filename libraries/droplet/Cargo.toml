@@ -37,6 +37,12 @@ blake3 = "1.8"
 fastcdc = "3.2"
 zstd = "0.13"
 zip = { version = "2.6", default-features = false, features = ["deflate", "aes-crypto"] }
+rars = { version = "0.13.3", default-features = false, features = ["encryption"] }
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }
+tar = "0.4.46"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 walkdir = "2.5"
 tempfile = "3.19"
 libc = "0.2"

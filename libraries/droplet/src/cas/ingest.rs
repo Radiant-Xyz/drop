@@ -5,27 +5,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use droplet_types::{
-    CAS_TREE_FORMAT, ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, TreeFileEntry, TreeManifest,
+    ChunkRef, DeltaAlgo, FileRecipe, FileRecipeRecord, TreeFileEntry, TreeManifest, CAS_TREE_FORMAT,
 };
 use fastcdc::v2020::{FastCDC, StreamCDC};
-#[cfg(target_os = "linux")]
-use libarchive_drop::{
-    archive::{
-        Entry as LibArchiveEntry, FileType as LibArchiveFileType, ReadCompression, ReadFormat,
-    },
-    reader::{
-        Builder as LibArchiveBuilder, FileReader as LibArchiveFileReader,
-        Reader as LibArchiveReader,
-    },
-};
 use walkdir::WalkDir;
 
 use crate::cas::delta::{decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes};
 use crate::cas::similarity::{compute_sketch, probe_compression};
 use crate::cas::store::{
-    CasFileIndex, LocalCasStore, available_disk_space, blake3_hex, recipe_depth,
+    available_disk_space, blake3_hex, recipe_depth, CasFileIndex, LocalCasStore,
 };
 
 /// Configuration for adaptive CAS ingestion.
@@ -157,7 +147,7 @@ where
     )
 }
 
-/// Passwords are used only while reading ZIP entries and are never stored in CAS metadata.
+/// Passwords are used only while reading archive entries and are never stored in CAS metadata.
 pub fn ingest_snapshot_with_password<F>(
     store: &LocalCasStore,
     source: &Path,
@@ -188,10 +178,16 @@ where
                 .file_stem()
                 .and_then(|stem| Path::new(stem).extension())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")));
-    if password.is_some() && (source.is_dir() || !is_zip) {
-        bail!("Archive passwords are currently supported only for ZIP archives");
+    if password.is_some()
+        && (source.is_dir()
+            || (!is_zip
+                && !matches!(
+                    super::archive::format(source),
+                    Some(super::archive::Format::Rar | super::archive::Format::SevenZip)
+                )))
+    {
+        bail!("Archive passwords are supported for ZIP, 7z and RAR archives");
     }
-    super::rar_volumes::validate_rar_volumes(&volumes)?;
     let mut index = store.build_file_index()?;
     let mut stats = IngestStats::default();
     let mut files = Vec::new();
@@ -241,19 +237,7 @@ where
             };
             files.push(tree_entry);
         }
-    } else if source
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-        || (source
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.len() >= 3 && e.bytes().all(|c| c.is_ascii_digit()))
-            && source
-                .file_stem()
-                .and_then(|s| Path::new(s).extension())
-                .is_some_and(|e| e.eq_ignore_ascii_case("zip")))
-    {
+    } else if is_zip {
         let file = ArchiveVolumes::open(&volumes).with_context(|| {
             format!(
                 "failed to open zip archive volumes for {}",
@@ -302,22 +286,51 @@ where
             };
             files.push(tree_entry);
         }
-    } else if is_supported_libarchive_file(source)
-        || !additional_volumes.is_empty()
-        || source
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.len() >= 3 && e.bytes().all(|c| c.is_ascii_digit()))
-    {
-        ingest_libarchive_file(
-            &volumes,
-            store,
-            &mut index,
-            config,
-            &mut stats,
-            &mut files,
-            &mut on_progress,
-        )?;
+    } else if let Some(kind) = super::archive::format(source) {
+        let archive = super::archive::Prepared::open(&volumes, kind, password)?;
+        preflight_disk_check(store, &index, archive.bytes, config)?;
+        let total = archive.count;
+        let mut done = 0;
+        archive.consume(store.root(), |entry, mut reader| {
+            done += 1;
+            on_progress(done, total, &entry.path);
+            let tree_entry = if entry.size <= config.max_delta_file_size {
+                let mut data = Vec::new();
+                // Keep a forged size from causing an unbounded allocation before verification.
+                reader
+                    .by_ref()
+                    .take(entry.size.saturating_add(1))
+                    .read_to_end(&mut data)?;
+                if data.len() as u64 != entry.size {
+                    bail!(
+                        "Archive entry '{}' is truncated or exceeds its declared size",
+                        entry.path
+                    );
+                }
+                ingest_file_bytes(
+                    store,
+                    &mut index,
+                    &entry.path,
+                    false,
+                    &data,
+                    config,
+                    &mut stats,
+                )?
+            } else {
+                ingest_large_stream(
+                    store,
+                    &mut index,
+                    &entry.path,
+                    entry.size,
+                    false,
+                    reader,
+                    config,
+                    &mut stats,
+                )?
+            };
+            files.push(tree_entry);
+            Ok(())
+        })?;
         files.sort_by(|a, b| a.path.cmp(&b.path));
     } else {
         bail!(
@@ -765,190 +778,4 @@ where
         out.extend(part?);
     }
     Ok(out)
-}
-
-fn is_supported_libarchive_file(source: &Path) -> bool {
-    let Some(name) = source.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".7z")
-        || lower.ends_with(".rar")
-        || lower.ends_with(".tar")
-        || lower.ends_with(".tar.gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".tar.zst")
-        || lower.ends_with(".tzst")
-        || lower.ends_with(".tar.xz")
-        || lower.ends_with(".txz")
-        || lower.ends_with(".tar.bz2")
-        || lower.ends_with(".tbz2")
-}
-
-#[cfg(target_os = "linux")]
-struct LibArchiveEntryReader<'a> {
-    archive: &'a mut LibArchiveFileReader,
-    pending: Vec<u8>,
-    offset: usize,
-    eof: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl<'a> LibArchiveEntryReader<'a> {
-    fn new(archive: &'a mut LibArchiveFileReader) -> Self {
-        Self {
-            archive,
-            pending: Vec::new(),
-            offset: 0,
-            eof: false,
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Read for LibArchiveEntryReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        while self.offset >= self.pending.len() {
-            if self.eof {
-                return Ok(0);
-            }
-            match self.archive.read_block() {
-                Ok(Some(block)) if !block.is_empty() => {
-                    self.pending.clear();
-                    self.pending.extend_from_slice(block);
-                    self.offset = 0;
-                }
-                Ok(Some(_)) => continue,
-                Ok(None) => {
-                    self.eof = true;
-                    return Ok(0);
-                }
-                Err(err) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("libarchive read error: {err}"),
-                    ));
-                }
-            }
-        }
-        let avail = &self.pending[self.offset..];
-        let n = avail.len().min(buf.len());
-        buf[..n].copy_from_slice(&avail[..n]);
-        self.offset += n;
-        Ok(n)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn ingest_libarchive_file<F>(
-    volumes: &[PathBuf],
-    store: &LocalCasStore,
-    index: &mut CasFileIndex,
-    config: &IngestConfig,
-    stats: &mut IngestStats,
-    files: &mut Vec<TreeFileEntry>,
-    on_progress: &mut F,
-) -> Result<()>
-where
-    F: FnMut(usize, usize, &str),
-{
-    // Pass 1: count regular files & total uncompressed bytes for preflight disk check
-    // and accurate progress reporting (fast header-only scan for non-solid archives;
-    // falls back gracefully if size is unknown).
-    let mut total_entries = 0usize;
-    let mut incoming_bytes = 0u64;
-    {
-        let mut scan_builder = LibArchiveBuilder::new();
-        scan_builder
-            .support_format(ReadFormat::All)
-            .map_err(|e| anyhow::anyhow!("libarchive format init failed: {e}"))?;
-        scan_builder
-            .support_compression(ReadCompression::All)
-            .map_err(|e| anyhow::anyhow!("libarchive compression init failed: {e}"))?;
-        let mut scan = scan_builder
-            .open_files(volumes)
-            .map_err(|e| anyhow::anyhow!("failed to open archive {}: {e}", volumes[0].display()))?;
-        while let Some(header) = scan
-            .try_next_header()
-            .map_err(|e| anyhow::anyhow!("Archive header error: {e}"))?
-        {
-            if matches!(header.filetype(), LibArchiveFileType::RegularFile) {
-                total_entries += 1;
-                if header.size() > 0 {
-                    incoming_bytes = incoming_bytes.saturating_add(header.size() as u64);
-                }
-            }
-        }
-    }
-
-    preflight_disk_check(store, index, incoming_bytes, config)?;
-
-    // Pass 2: stream every regular file sequentially (supports solid .7z and .rar archives).
-    let mut builder = LibArchiveBuilder::new();
-    builder
-        .support_format(ReadFormat::All)
-        .map_err(|e| anyhow::anyhow!("libarchive format init failed: {e}"))?;
-    builder
-        .support_compression(ReadCompression::All)
-        .map_err(|e| anyhow::anyhow!("libarchive compression init failed: {e}"))?;
-    let mut archive = builder
-        .open_files(volumes)
-        .map_err(|e| anyhow::anyhow!("failed to open archive {}: {e}", volumes[0].display()))?;
-
-    let mut idx = 0usize;
-    while let Some(header) = archive
-        .try_next_header()
-        .map_err(|e| anyhow::anyhow!("Archive header error: {e}"))?
-    {
-        if !matches!(header.filetype(), LibArchiveFileType::RegularFile) {
-            continue;
-        }
-        let raw_name = header.pathname().to_string();
-        let rel_path = normalize_rel_path(&raw_name)?;
-        let size = header.size().max(0) as u64;
-        idx += 1;
-        on_progress(idx, total_entries.max(idx), &rel_path);
-
-        let mut reader = LibArchiveEntryReader::new(&mut archive);
-        let tree_entry = if size <= config.max_delta_file_size {
-            let mut data = Vec::with_capacity(size as usize);
-            reader
-                .read_to_end(&mut data)
-                .with_context(|| format!("failed to extract '{rel_path}' from archive"))?;
-            if data.len() as u64 != size {
-                bail!(
-                    "Archive entry '{rel_path}' is truncated: expected {size} bytes, got {}",
-                    data.len()
-                );
-            }
-            ingest_file_bytes(store, index, &rel_path, false, &data, config, stats)?
-        } else {
-            ingest_large_stream(store, index, &rel_path, size, false, reader, config, stats)?
-        };
-        files.push(tree_entry);
-    }
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn ingest_libarchive_file<F>(
-    volumes: &[PathBuf],
-    _store: &LocalCasStore,
-    _index: &mut CasFileIndex,
-    _config: &IngestConfig,
-    _stats: &mut IngestStats,
-    _files: &mut Vec<TreeFileEntry>,
-    _on_progress: &mut F,
-) -> Result<()>
-where
-    F: FnMut(usize, usize, &str),
-{
-    bail!(
-        "libarchive extraction for '{}' is currently only supported on Linux",
-        volumes[0].display()
-    );
 }

@@ -6,8 +6,8 @@ use droplet_types::{DeltaAlgo, FileRecipe, FileRecipeRecord};
 use tempfile::TempDir;
 
 use crate::cas::{
-    IngestConfig, LocalCasStore, cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot,
-    normalize_rel_path, probe_compression, rebuild_refs_from_trees,
+    cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot, normalize_rel_path, probe_compression,
+    rebuild_refs_from_trees, IngestConfig, LocalCasStore,
 };
 
 /// Deterministic pseudo-random byte generator (incompressible high-entropy data).
@@ -534,7 +534,7 @@ fn test_preflight_disk_check_and_gc_temp_cleanup() {
 
 #[test]
 fn test_repack_flattens_chains_and_retroactively_deltas_whole_files() {
-    use crate::cas::{RepackConfig, repack};
+    use crate::cas::{repack, RepackConfig};
 
     let tmp = TempDir::new().unwrap();
     let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
@@ -630,7 +630,7 @@ fn test_repack_flattens_chains_and_retroactively_deltas_whole_files() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_libarchive_tar_gz_matches_directory_tree_hash() {
+fn test_tar_gz_matches_directory_tree_hash() {
     let tmp = TempDir::new().unwrap();
     let src_dir = tmp.path().join("game_src");
     fs::create_dir_all(src_dir.join("sub")).unwrap();
@@ -673,7 +673,7 @@ fn test_libarchive_tar_gz_matches_directory_tree_hash() {
     assert_eq!(stats_tar.total_files, 2);
     assert_eq!(
         stats_dir.tree_hash, stats_tar.tree_hash,
-        "libarchive .tar.gz ingest must produce the exact same deterministic tree_hash as raw directory ingest"
+        "Rust .tar.gz ingest must produce the exact same deterministic tree_hash as raw directory ingest"
     );
     assert!(fsck(&store_tar, true).unwrap().is_ok());
 
@@ -729,18 +729,16 @@ fn test_split_zip_matches_single_archive_and_rejects_missing_volume() {
     .unwrap();
     assert_eq!(single.tree_hash, split.tree_hash);
     let broken = LocalCasStore::open(tmp.path().join("broken")).unwrap();
-    assert!(
-        ingest_snapshot_with_volumes(
-            &broken,
-            &paths[0],
-            &paths[2..],
-            &IngestConfig::default(),
-            Some("must-not-publish"),
-            &[],
-            |_, _, _| {}
-        )
-        .is_err()
-    );
+    assert!(ingest_snapshot_with_volumes(
+        &broken,
+        &paths[0],
+        &paths[2..],
+        &IngestConfig::default(),
+        Some("must-not-publish"),
+        &[],
+        |_, _, _| {}
+    )
+    .is_err());
     assert!(broken.resolve_ref("must-not-publish").is_err());
 }
 
@@ -833,18 +831,16 @@ fn test_solid_rar_volumes_verify_every_file_and_reject_incomplete_sets() {
     for remaining in [&paths[1..3], &paths[2..], &[][..]] {
         let broken =
             LocalCasStore::open(tmp.path().join(format!("broken-{}", remaining.len()))).unwrap();
-        assert!(
-            ingest_snapshot_with_volumes(
-                &broken,
-                &paths[0],
-                remaining,
-                &IngestConfig::default(),
-                Some("must-not-publish"),
-                &[],
-                |_, _, _| {}
-            )
-            .is_err()
-        );
+        assert!(ingest_snapshot_with_volumes(
+            &broken,
+            &paths[0],
+            remaining,
+            &IngestConfig::default(),
+            Some("must-not-publish"),
+            &[],
+            |_, _, _| {}
+        )
+        .is_err());
         assert!(broken.resolve_ref("must-not-publish").is_err());
     }
 }
@@ -896,19 +892,17 @@ fn encrypted_zip_ingestion_verifies_password_and_integrity_including_split_strea
             };
             let store = LocalCasStore::open(tmp.path().join(format!("{mode}-{stream}"))).unwrap();
             for attempt in [None, Some(b"incorrect fixture key".as_slice())] {
-                assert!(
-                    ingest_snapshot_with_password(
-                        &store,
-                        &source,
-                        &[],
-                        attempt,
-                        &cfg,
-                        Some("main"),
-                        &["test".into()],
-                        |_, _, _| {}
-                    )
-                    .is_err()
-                );
+                assert!(ingest_snapshot_with_password(
+                    &store,
+                    &source,
+                    &[],
+                    attempt,
+                    &cfg,
+                    Some("main"),
+                    &["test".into()],
+                    |_, _, _| {}
+                )
+                .is_err());
                 assert!(store.load_refs().unwrap().snapshots.is_empty());
                 assert!(store.resolve_ref("main").is_err());
             }
@@ -943,19 +937,17 @@ fn encrypted_zip_ingestion_verifies_password_and_integrity_including_split_strea
             };
             let store =
                 LocalCasStore::open(tmp.path().join(format!("corrupt-{mode}-{stream}"))).unwrap();
-            assert!(
-                ingest_snapshot_with_password(
-                    &store,
-                    &corrupt,
-                    &[],
-                    Some(key.as_bytes()),
-                    &cfg,
-                    None,
-                    &[],
-                    |_, _, _| {}
-                )
-                .is_err()
-            );
+            assert!(ingest_snapshot_with_password(
+                &store,
+                &corrupt,
+                &[],
+                Some(key.as_bytes()),
+                &cfg,
+                None,
+                &[],
+                |_, _, _| {}
+            )
+            .is_err());
             assert!(store.load_refs().unwrap().snapshots.is_empty());
         }
         let data = fs::read(&source).unwrap();
@@ -977,5 +969,376 @@ fn encrypted_zip_ingestion_verifies_password_and_integrity_including_split_strea
         )
         .unwrap();
         assert_eq!(tree.tree_hash, expected.tree_hash);
+    }
+}
+
+fn decode_archive_fixture(source: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for line in source
+        .lines()
+        .skip_while(|line| !line.starts_with("begin "))
+        .skip(1)
+        .take_while(|line| *line != "end")
+    {
+        let line = line.as_bytes();
+        if line.is_empty() {
+            continue;
+        }
+        let length = ((line[0].wrapping_sub(32)) & 63) as usize;
+        let mut decoded = Vec::new();
+        for block in line[1..].chunks_exact(4) {
+            let a = [block[0], block[1], block[2], block[3]].map(|byte| byte.wrapping_sub(32) & 63);
+            decoded.extend_from_slice(&[
+                (a[0] << 2) | (a[1] >> 4),
+                (a[1] << 4) | (a[2] >> 2),
+                (a[2] << 6) | a[3],
+            ]);
+        }
+        bytes.extend_from_slice(&decoded[..length]);
+    }
+    bytes
+}
+
+#[test]
+fn rust_readers_ingest_encrypted_headers_and_volumes_without_publishing_bad_passwords() {
+    use crate::cas::ingest_snapshot_with_password;
+    let cases: &[(&str, &[(&str, &str)], &[u8], usize, u64)] = &[
+        (
+            "7z",
+            &[("solid.7z", include_str!("fixtures/solid-encrypted.7z.uu"))],
+            b"archive-fixture",
+            2,
+            45,
+        ),
+        (
+            "rar5-header",
+            &[(
+                "header.rar",
+                include_str!("fixtures/encrypted-rar/rar5-header.rar.uu"),
+            )],
+            b"password",
+            1,
+            30,
+        ),
+        (
+            "rar4-header",
+            &[(
+                "header.rar",
+                include_str!("fixtures/encrypted-rar/rar4-header.rar.uu"),
+            )],
+            b"password",
+            1,
+            b"Hello, RAR 3.x fixture world.\n".len() as u64,
+        ),
+        (
+            "rar5-volumes",
+            &[
+                (
+                    "data.part1.rar",
+                    include_str!("fixtures/encrypted-rar/rar5-data.part1.rar.uu"),
+                ),
+                (
+                    "data.part2.rar",
+                    include_str!("fixtures/encrypted-rar/rar5-data.part2.rar.uu"),
+                ),
+                (
+                    "data.part3.rar",
+                    include_str!("fixtures/encrypted-rar/rar5-data.part3.rar.uu"),
+                ),
+            ],
+            b"password",
+            1,
+            4096,
+        ),
+        (
+            "rar4-volumes",
+            &[
+                (
+                    "data.rar",
+                    include_str!("fixtures/encrypted-rar/rar4-volumes.rar.uu"),
+                ),
+                (
+                    "data.r00",
+                    include_str!("fixtures/encrypted-rar/rar4-volumes.r00.uu"),
+                ),
+            ],
+            b"password",
+            1,
+            65536,
+        ),
+    ];
+    for (name, fixtures, key, file_count, total_size) in cases {
+        let tmp = TempDir::new().unwrap();
+        let paths: Vec<_> = fixtures
+            .iter()
+            .map(|(filename, source)| {
+                let path = tmp.path().join(filename);
+                fs::write(&path, decode_archive_fixture(source)).unwrap();
+                path
+            })
+            .collect();
+        for streamed in [false, true] {
+            let store = LocalCasStore::open(tmp.path().join(format!("cas-{streamed}"))).unwrap();
+            let cfg = IngestConfig {
+                max_delta_file_size: if streamed { 8 } else { 1024 * 1024 },
+                ..Default::default()
+            };
+            for attempt in [None, Some(b"wrong fixture key".as_slice())] {
+                assert!(
+                    ingest_snapshot_with_password(
+                        &store,
+                        &paths[0],
+                        &paths[1..],
+                        attempt,
+                        &cfg,
+                        Some("beta"),
+                        &["test".into()],
+                        |_, _, _| {}
+                    )
+                    .is_err(),
+                    "{name} accepted wrong/missing password"
+                );
+                let refs = store.load_refs().unwrap();
+                assert!(refs.snapshots.is_empty());
+                assert!(refs.tracks.is_empty());
+                assert!(refs.tags.is_empty());
+            }
+            let (tree, stats) = ingest_snapshot_with_password(
+                &store,
+                &paths[0],
+                &paths[1..],
+                Some(key),
+                &cfg,
+                None,
+                &[],
+                |_, _, _| {},
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            assert_eq!(stats.total_files, *file_count, "{name}");
+            assert_eq!(stats.total_raw_bytes, *total_size, "{name}");
+            assert!(fsck(&store, true).unwrap().is_ok());
+            let output = tmp.path().join(format!("out-{streamed}"));
+            checkout_or_patch(&store, &tree, &output, |_, _, _| {}).unwrap();
+            if *name == "7z" {
+                assert_eq!(
+                    fs::read(output.join("first.txt")).unwrap(),
+                    b"first encrypted entry\n"
+                );
+                assert_eq!(
+                    fs::read(output.join("second.txt")).unwrap(),
+                    b"second encrypted entry\n"
+                );
+            } else if *name == "rar5-volumes" {
+                assert_eq!(
+                    rars::crc32::crc32(&fs::read(output.join("random_4k.bin")).unwrap()),
+                    0xb9c54415
+                );
+            } else if *name == "rar4-volumes" {
+                assert_eq!(
+                    rars::crc32::crc32(&fs::read(output.join("bigtext_64k.bin")).unwrap()),
+                    0xddc95682
+                );
+            }
+            // Every physical part is required even if preceding members end cleanly.
+            if paths.len() > 1 {
+                let bad_store =
+                    LocalCasStore::open(tmp.path().join(format!("missing-{streamed}"))).unwrap();
+                assert!(ingest_snapshot_with_password(
+                    &bad_store,
+                    &paths[0],
+                    &paths[1..paths.len() - 1],
+                    Some(key),
+                    &cfg,
+                    None,
+                    &[],
+                    |_, _, _| {}
+                )
+                .is_err());
+                assert!(bad_store.load_refs().unwrap().snapshots.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn rust_readers_preserve_split_encrypted_7z_and_reject_corruption() {
+    use crate::cas::ingest_snapshot_with_password;
+    let tmp = TempDir::new().unwrap();
+    let key = b"archive-fixture";
+    let data = decode_archive_fixture(include_str!("fixtures/solid-encrypted.7z.uu"));
+    let mid = data.len() / 2;
+    let first = tmp.path().join("game.7z.001");
+    let last = tmp.path().join("game.7z.002");
+    fs::write(&first, &data[..mid]).unwrap();
+    fs::write(&last, &data[mid..]).unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let (_, stats) = ingest_snapshot_with_password(
+        &store,
+        &first,
+        &[last],
+        Some(key),
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(stats.total_files, 2);
+    let mut corrupt = data;
+    // Change encrypted file data, leaving the encrypted metadata and header CRC intact.
+    corrupt[40] ^= 1;
+    let path = tmp.path().join("corrupt.7z");
+    fs::write(&path, &corrupt).unwrap();
+    super::archive::Prepared::open(&[path.clone()], super::archive::Format::SevenZip, Some(key))
+        .expect("payload corruption must remain readable at the metadata stage");
+    let bad = LocalCasStore::open(tmp.path().join("bad")).unwrap();
+    assert!(ingest_snapshot_with_password(
+        &bad,
+        &path,
+        &[],
+        Some(key),
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {}
+    )
+    .is_err());
+    assert!(bad.load_refs().unwrap().snapshots.is_empty());
+}
+
+#[test]
+fn rust_tar_readers_preserve_tree_hash_and_verify_compressed_trailers() {
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("file.txt"), b"tar reader test\n").unwrap();
+    let reference = LocalCasStore::open(tmp.path().join("ref")).unwrap();
+    let (_, expected) = ingest_snapshot(
+        &reference,
+        &source,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(16);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "file.txt", b"tar reader test\n".as_slice())
+        .unwrap();
+    let data = builder.into_inner().unwrap();
+    let zstd = zstd::stream::encode_all(data.as_slice(), 3).unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(&data).unwrap();
+    let gzip = gzip.finish().unwrap();
+    let mut bzip = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    bzip.write_all(&data).unwrap();
+    let bzip = bzip.finish().unwrap();
+    for (ext, bytes) in [
+        ("tar", data),
+        ("tar.gz", gzip.clone()),
+        ("tar.bz2", bzip),
+        ("tar.zst", zstd),
+        // Deterministic USTAR compressed independently with Python's stdlib LZMA/CRC64.
+        (
+            "tar.xz",
+            decode_archive_fixture(include_str!("fixtures/tiny.tar.xz.uu")),
+        ),
+    ] {
+        let path = tmp.path().join(format!("game.{ext}"));
+        fs::write(&path, &bytes).unwrap();
+        let store = LocalCasStore::open(tmp.path().join(ext)).unwrap();
+        let (_, stats) = ingest_snapshot(
+            &store,
+            &path,
+            &IngestConfig::default(),
+            None,
+            &[],
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(stats.tree_hash, expected.tree_hash, "{ext}");
+    }
+    let mut bad = gzip;
+    let length = bad.len();
+    bad[length - 8] ^= 1;
+    let path = tmp.path().join("corrupt.tar.gz");
+    fs::write(&path, bad).unwrap();
+    let store = LocalCasStore::open(tmp.path().join("bad")).unwrap();
+    assert!(ingest_snapshot(
+        &store,
+        &path,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {}
+    )
+    .is_err());
+    assert!(store.load_refs().unwrap().snapshots.is_empty());
+}
+
+#[test]
+fn corrupt_encrypted_rar_payload_cannot_publish_after_successful_header_parse() {
+    use crate::cas::{
+        archive::{Format, Prepared},
+        ingest_snapshot_with_password,
+    };
+    let tmp = TempDir::new().unwrap();
+    let sources = [
+        include_str!("fixtures/encrypted-rar/rar5-data.part1.rar.uu"),
+        include_str!("fixtures/encrypted-rar/rar5-data.part2.rar.uu"),
+        include_str!("fixtures/encrypted-rar/rar5-data.part3.rar.uu"),
+    ];
+    let paths: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            let mut data = decode_archive_fixture(source);
+            if i == 2 {
+                let middle = data.len() / 2;
+                data[middle] ^= 1;
+            }
+            let path = tmp.path().join(format!("data.part{}.rar", i + 1));
+            fs::write(&path, data).unwrap();
+            path
+        })
+        .collect();
+    assert!(
+        Prepared::open(&paths, Format::Rar, Some(b"password")).is_ok(),
+        "Fixture must retain valid headers"
+    );
+    for streamed in [false, true] {
+        let store = LocalCasStore::open(tmp.path().join(streamed.to_string())).unwrap();
+        let config = IngestConfig {
+            max_delta_file_size: if streamed { 8 } else { 1024 * 1024 },
+            ..Default::default()
+        };
+        assert!(ingest_snapshot_with_password(
+            &store,
+            &paths[0],
+            &paths[1..],
+            Some(b"password"),
+            &config,
+            Some("beta"),
+            &["test".into()],
+            |_, _, _| {}
+        )
+        .is_err());
+        let refs = store.load_refs().unwrap();
+        assert!(refs.snapshots.is_empty());
+        assert!(refs.tracks.is_empty());
+        assert!(refs.tags.is_empty());
+        assert!(
+            !fs::read_dir(store.root()).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rar-decoder-")),
+            "failed decode left private scratch behind"
+        );
     }
 }

@@ -1,8 +1,9 @@
+mod archive;
+mod archive_scratch;
 pub mod delta;
 pub mod ingest;
 pub mod maintenance;
 pub mod patch;
-mod rar_volumes;
 pub mod similarity;
 pub mod store;
 mod volumes;

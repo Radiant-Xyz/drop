@@ -4,7 +4,10 @@ import { readFileSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { rarFixtureParts } from "./archive-fixtures.mjs";
+import {
+  rarFixtureParts,
+  encryptedArchiveFixtures,
+} from "./archive-fixtures.mjs";
 
 // Only the container smoke runner supplies synthetic tokens and fixture-game IDs.
 const config = JSON.parse(readFileSync(0, "utf8"));
@@ -363,6 +366,49 @@ try {
 }
 console.log(
   "Encrypted ZIP API smoke passed: password validation, wrong/missing password retention, and corrected-password retry without re-upload.",
+);
+for (const fixture of encryptedArchiveFixtures(
+  process.argv[3] ?? "/tmp/drop-cas-fixtures",
+)) {
+  const before = (await state(config.otherGame)).snapshots.length;
+  const upload = await register(config.otherGame, fixture.files);
+  for (const part of fixture.files)
+    await chunk(config.otherGame, upload.uploadId, part);
+  for (const password of [undefined, "wrong fixture key"]) {
+    await json(route(config.otherGame, "/ingest"), {
+      uploadId: upload.uploadId,
+      password,
+    });
+    await until(fixture.name + " wrong-password recovery", async () => {
+      const result = await state(config.otherGame);
+      assert.equal(result.snapshots.length, before);
+      return (
+        result.stagedUploads.find((row) => row.uploadId === upload.uploadId)
+          ?.status === "ready"
+      );
+    });
+  }
+  await json(route(config.otherGame, "/ingest"), {
+    uploadId: upload.uploadId,
+    password: fixture.key,
+    tags: [fixture.name],
+  });
+  await until(
+    fixture.name + " successful retry without re-upload",
+    async () => {
+      const result = await state(config.otherGame);
+      const tag = result.tags.find((tag) => tag.name === fixture.name);
+      return (
+        tag &&
+        result.snapshots.find((row) => row.treeHash === tag.treeHash)
+          ?.fileCount === fixture.fileCount &&
+        !result.stagedUploads.some((row) => row.uploadId === upload.uploadId)
+      );
+    },
+  );
+}
+console.log(
+  "Rust archive API smoke passed: encrypted-header 7z/RAR4/RAR5, encrypted multipart RAR, wrong-password retention and successful retry without re-upload.",
 );
 const cancelled = await register(config.otherGame);
 await chunk(config.otherGame, cancelled.uploadId, parts[0], 0, 1024);

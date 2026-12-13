@@ -1,4 +1,7 @@
-import { rarFixtureParts } from "./archive-fixtures.mjs";
+import {
+  rarFixtureParts,
+  encryptedArchiveFixtures,
+} from "./archive-fixtures.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
@@ -46,7 +49,7 @@ try {
   const first = JSON.parse(readFileSync(path.join(store, "refs.json"))).tags.v1;
   assert.match(first, /^[a-f0-9]{64}$/);
 
-  // Exercise both the zip crate and libarchive, including a solid 7z archive.
+  // Exercise the Rust ZIP and 7z readers, including a solid 7z archive.
   for (const [extension, args] of [
     ["zip", ["a", "-tzip"]],
     ["7z", ["a", "-t7z", "-ms=on"]],
@@ -58,6 +61,51 @@ try {
       JSON.parse(readFileSync(path.join(store, "refs.json"))).tags[extension],
       first,
     );
+  }
+  // Passwords reach the installed binary only through its private stdin pipe.
+  for (const fixture of encryptedArchiveFixtures(
+    process.argv[3] ??
+      path.join(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../../libraries/droplet/src/cas/fixtures",
+      ),
+  )) {
+    const directory = path.join(root, fixture.name);
+    mkdirSync(directory);
+    const files = fixture.files.map((part) => {
+      const filename = path.join(directory, part.filename);
+      writeFileSync(filename, part.data);
+      return filename;
+    });
+    const args = [
+      "cas",
+      "ingest",
+      files[0],
+      ...files.slice(1).flatMap((file) => ["--volume", file]),
+      "--store",
+      path.join(directory, "cas"),
+      "--password-stdin",
+    ];
+    const invalid = spawnSync(binary, args, {
+      encoding: "utf8",
+      input: JSON.stringify("wrong fixture key"),
+    });
+    assert.notEqual(invalid.status, 0, fixture.name);
+    const refsPath = path.join(directory, "cas/refs.json");
+    try {
+      assert.equal(
+        Object.keys(JSON.parse(readFileSync(refsPath)).snapshots).length,
+        0,
+      );
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    run(binary, args, { input: JSON.stringify(fixture.key) });
+    assert.equal(
+      Object.values(JSON.parse(readFileSync(refsPath)).snapshots)[0].file_count,
+      fixture.fileCount,
+    );
+    cas("verify", "--deep", "--store", path.join(directory, "cas"));
   }
   // Byte-split ZIP/7z must have the same tree as the unsplit source.
   for (const extension of ["zip", "7z"]) {

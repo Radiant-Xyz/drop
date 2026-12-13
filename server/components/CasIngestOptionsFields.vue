@@ -30,8 +30,10 @@
         }}</span></span
       >
     </label>
-    <label v-if="zip" class="block text-xs text-zinc-400 md:col-span-2"
-      >{{ $t("casUploads.zipKeyLabel") }}
+    <label
+      v-if="passwordSupported"
+      class="block text-xs text-zinc-400 md:col-span-2"
+      >{{ $t("casUploads.archiveKeyLabel") }}
       <input
         v-model="draft.password"
         type="password"
@@ -39,12 +41,12 @@
         :spellcheck="false"
         class="mt-1 w-full rounded-md bg-zinc-900 border border-zinc-700 px-3 py-2 text-sm text-zinc-100"
       />
-      <span class="mt-1 block">{{ $t("casUploads.zipKeyHint") }}</span>
+      <span class="mt-1 block">{{ $t("casUploads.archiveKeyHint") }}</span>
     </label>
   </div>
 </template>
 <script setup lang="ts">
 import type { ArchiveIngestDraft } from "~/utils/archive-parts";
-defineProps<{ zip: boolean }>();
+defineProps<{ passwordSupported: boolean }>();
 const draft = defineModel<ArchiveIngestDraft>({ required: true });
 </script>

@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
 import { withUploadLock } from "~/utils/upload-lock";
-import { orderArchiveFiles } from "~/utils/archive-parts";
+import {
+  orderArchiveFiles,
+  archiveSupportsPassword,
+} from "~/utils/archive-parts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -155,11 +158,11 @@ export default defineEventHandler(async (h3) => {
         message:
           "This track does not exist. Create it first, or explicitly select this snapshot as its active version.",
       });
-    const isZip = /\.zip(?:\.\d{3,})?$/i.test(sourcePath);
-    if (body.password !== undefined && !isZip)
+    const supportsPassword = archiveSupportsPassword(sourcePath);
+    if (body.password !== undefined && !supportsPassword)
       throw createError({
         statusCode: 400,
-        message: "Passwords are currently supported only for ZIP archives.",
+        message: "Passwords are supported for ZIP, 7z and RAR archives.",
       });
     // Kept only in this task closure, never in the staged-upload row or task metadata.
     let passwordInput =
