@@ -3,6 +3,38 @@ import assert from "node:assert/strict";
 import { orderArchiveFiles } from "../utils/archive-parts.ts";
 import { withUploadLock } from "../utils/upload-lock.ts";
 import { casUploadErrorMessage } from "../utils/cas-upload-error.ts";
+import { CasTaskRefresh } from "../utils/cas-task-refresh.ts";
+test("failed ingestion invalidates staged-upload state immediately and only once", () => {
+  const tracker = new CasTaskRefresh();
+  const active = { id: "ingest", task: { success: false } };
+  assert.equal(tracker.observe("game", active, []), false);
+  active.task.error = { title: "Incorrect password" };
+  assert.equal(tracker.observe("game", active, []), true);
+  assert.equal(tracker.observe("game", active, []), false);
+  assert.equal(
+    tracker.observe("game", { id: "retry", task: { success: true } }, []),
+    true,
+  );
+});
+
+test("background ingestion completion refreshes its game without duplicating foreground events", () => {
+  const tracker = new CasTaskRefresh();
+  const active = { id: null, task: undefined };
+  const jobs = [{ gameId: "game", taskId: "background", status: "ingesting" }];
+  assert.equal(tracker.observe("game", active, jobs), false);
+  jobs[0].status = "error";
+  assert.equal(tracker.observe("other", active, jobs), false);
+  assert.equal(tracker.observe("game", active, jobs), true);
+  assert.equal(
+    tracker.observe("game", { id: "background", task: { error: {} } }, jobs),
+    false,
+  );
+  assert.equal(
+    tracker.observe("game", active, [{ gameId: "game", status: "error" }]),
+    false,
+  );
+});
+
 test("upload errors show the API explanation instead of the generic FetchError", () => {
   const reason =
     "This track does not exist. Create it first, or explicitly select this snapshot as its active version.";
