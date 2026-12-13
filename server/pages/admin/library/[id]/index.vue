@@ -113,12 +113,32 @@
         </NuxtLink>
       </div>
     </div>
+    <div
+      v-if="
+        launchConfig?.supported &&
+        !hasConfiguredLaunchProfile(launchConfig.profiles)
+      "
+      role="status"
+      class="mx-6 mt-6 rounded-md border border-amber-700/50 bg-amber-950/25 px-4 py-3 text-sm text-amber-200"
+    >
+      <p class="font-semibold">{{ $t("casLaunch.missingTitle") }}</p>
+      <p class="mt-1 text-amber-100/80">{{ $t("casLaunch.missingHelp") }}</p>
+      <button
+        v-if="currentMode !== GameEditorMode.Launch"
+        type="button"
+        class="mt-2 font-semibold underline underline-offset-2 hover:text-amber-100"
+        @click="switchMode(GameEditorMode.Launch)"
+      >
+        {{ $t("casLaunch.configure") }}
+      </button>
+    </div>
     <KeepAlive>
       <component
         :is="components[currentMode].editor"
         v-model="game"
         :unimported-versions="unimportedVersions"
         @dirty-change="(d: boolean) => (launchDirty = d)"
+        @saved="refreshLaunchConfig()"
       />
     </KeepAlive>
   </div>
@@ -145,6 +165,7 @@ import {
   ServerStackIcon,
 } from "@heroicons/vue/24/outline";
 import type { Component } from "vue";
+import { hasConfiguredLaunchProfile } from "~/utils/cas-launch-config";
 
 const route = useRoute();
 const gameId = route.params.id.toString();
@@ -185,6 +206,11 @@ const components = computed((): Record<string, { editor: Component; icon: Compon
   }
   return map;
 });
+
+const { data: launchConfig, refresh: refreshLaunchConfig } = await useFetch(
+  `/api/v1/cas/admin/games/${encodeURIComponent(gameId)}/launches`,
+  { server: false, immediate: isCasGame.value },
+);
 
 const currentMode = ref<GameEditorMode>(GameEditorMode.Metadata);
 const launchDirty = ref(false);

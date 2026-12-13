@@ -154,6 +154,11 @@
     "username": "Username"
   },
   "cancel": "Cancel",
+  "casLaunch": {
+    "configure": "Configure launch profile",
+    "missingHelp": "No launch commands are saved for this game. Add an executable to a launch profile and save it so desktop clients can launch the game without manual configuration.",
+    "missingTitle": "Launch configuration needed"
+  },
   "casMaintenance": {
     "cleanTemporary": "GC: checking temporary files",
     "cleanupLibrary": "Clean Up Unused Library Data",

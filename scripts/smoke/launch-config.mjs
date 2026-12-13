@@ -7,16 +7,14 @@ const headers = (token) => ({
   "Content-Type": "application/json",
 });
 async function read(game) {
-  const r = await fetch(route(game), {
+  const r = await fetch(route(game) + "/launches", {
     headers: headers(config.token),
     signal: AbortSignal.timeout(15000),
   });
   assert.equal(r.status, 200);
   const state = await r.json();
-  return {
-    profiles: state.launchProfiles,
-    assignments: state.launchAssignments,
-  };
+  assert.equal(state.supported, true);
+  return { profiles: state.profiles, assignments: state.assignments };
 }
 async function save(game, body, status = 200, token = config.token) {
   const r = await fetch(route(game) + "/launches", {
@@ -28,6 +26,28 @@ async function save(game, body, status = 200, token = config.token) {
   assert.equal(r.status, status);
   return r.json();
 }
+for (const [game, token, status] of [
+  [config.game, null, 403],
+  [config.game, config.readToken, 200],
+  ["00000000-0000-4000-8000-000000000000", config.token, 404],
+]) {
+  const r = await fetch(route(game) + "/launches", {
+    headers: headers(token),
+    signal: AbortSignal.timeout(15000),
+  });
+  assert.equal(r.status, status);
+  await r.arrayBuffer();
+}
+const nonCas = await fetch(route(config.nonCasGame) + "/launches", {
+  headers: headers(config.token),
+  signal: AbortSignal.timeout(15000),
+});
+assert.equal(nonCas.status, 200);
+assert.deepEqual(await nonCas.json(), {
+  supported: false,
+  profiles: [],
+  assignments: [],
+});
 const first = await read(config.game);
 assert.equal(first.profiles[0].profileId, "default");
 assert.equal(first.profiles[0].name, "Legacy default");

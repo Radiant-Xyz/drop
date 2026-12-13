@@ -445,6 +445,7 @@ const game = defineModel<SerializeObject<AdminFetchGameType>>({
 
 const emit = defineEmits<{
   dirtyChange: [dirty: boolean];
+  saved: [];
 }>();
 
 const state = ref<CasAdminLaunchState | null>(null);
@@ -694,6 +695,7 @@ async function saveConfig() {
       },
     );
     dirty.value = false;
+    emit("saved");
     savedMessage.value =
       "Launch profiles & assignments saved and synced to connected clients.";
     await loadState();
