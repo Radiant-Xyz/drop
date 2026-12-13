@@ -29,6 +29,8 @@
           type="button"
           class="rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold hover:bg-zinc-700 disabled:opacity-50"
           :disabled="busy"
+          :title="$t('casMaintenance.verifyHint')"
+          :aria-label="$t('casMaintenance.verifyLabel')"
           @click="triggerVerify(false)"
         >
           Verify
@@ -37,11 +39,14 @@
           type="button"
           class="rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold hover:bg-zinc-700 disabled:opacity-50"
           :disabled="busy"
+          :title="$t('casMaintenance.deepVerifyHint')"
+          :aria-label="$t('casMaintenance.deepVerifyLabel')"
           @click="triggerVerify(true)"
         >
           Deep Verify
         </button>
         <button
+          v-if="casState && !sharedCas"
           type="button"
           class="rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold hover:bg-zinc-700 disabled:opacity-50"
           :disabled="busy"
@@ -53,6 +58,7 @@
           Optimize Storage
         </button>
         <button
+          v-if="casState && !sharedCas && !loading"
           type="button"
           class="rounded-md bg-amber-700/80 px-3 py-1.5 text-sm font-semibold hover:bg-amber-600 disabled:opacity-50"
           :disabled="busy"
@@ -66,9 +72,18 @@
       </div>
     </div>
 
+    <p v-if="sharedCas" class="text-sm text-zinc-400">
+      {{ $t("casMaintenance.gameSharedMaintenanceHelp") }}
+      <NuxtLink
+        :to="libraryMaintenanceLink"
+        class="text-blue-400 hover:text-blue-300"
+        >{{ $t("casMaintenance.openLibraryMaintenance") }}</NuxtLink
+      >
+    </p>
+
     <!-- Optimize Storage (Repack) Confirmation Panel -->
     <div
-      v-if="showRepackConfirm"
+      v-if="showRepackConfirm && casState && !sharedCas"
       class="rounded-lg border border-blue-600/70 bg-blue-950/35 p-4 space-y-3 text-sm"
     >
       <div class="space-y-1">
@@ -76,9 +91,7 @@
           Optimize Storage (Repack Deltas)?
         </h3>
         <p class="text-xs text-zinc-300 leading-relaxed">
-          Flattens deep delta chains and retroactively deduplicates similar
-          whole-stored files across snapshots using stronger Zstandard delta
-          compression, then reclaims superseded objects.
+          {{ $t("casMaintenance.optimizeGameHelp") }}
         </p>
         <p class="text-xs text-zinc-400">
           Every replaced recipe is round-trip verified against its BLAKE3 hash
@@ -109,7 +122,7 @@
 
     <!-- Clean Up Unused Data Confirmation Panel -->
     <div
-      v-if="showCleanupConfirm"
+      v-if="showCleanupConfirm && !sharedCas"
       class="rounded-lg border border-amber-600/80 bg-amber-950/35 p-4 space-y-3 text-sm"
     >
       <div class="space-y-1">
@@ -233,7 +246,11 @@
       </div>
 
       <TaskConnectionNotice :state="taskSyncState" :message="taskSyncMessage" />
-      <ProgressBar v-if="activeTask" :percentage="activeTask.progress" />
+      <TaskProgress
+        v-if="activeTask"
+        :task="activeTask"
+        :active="taskViewState === 'running'"
+      />
 
       <div
         v-if="activeTask && activeTask.log.length > 0"
@@ -377,16 +394,30 @@
         <div class="text-2xl font-bold mt-1">
           {{ formatBytes(casState.stats.logicalBytes) }}
         </div>
-        <div class="text-xs text-zinc-500 mt-1">Across all snapshots</div>
+        <div class="text-xs text-zinc-500 mt-1">
+          Across this game’s snapshots
+        </div>
       </div>
       <div class="rounded-lg bg-zinc-950 border border-zinc-800 p-4">
-        <div class="text-xs uppercase text-zinc-400">Stored on Disk</div>
+        <div class="text-xs uppercase text-zinc-400">
+          {{
+            casState.stats.storageScope === "referenced"
+              ? $t("casMaintenance.referencedStorage")
+              : $t("casMaintenance.storedOnDisk")
+          }}
+        </div>
         <div class="text-2xl font-bold mt-1 text-emerald-400">
           {{ formatBytes(casState.stats.storedBytes) }}
         </div>
         <div class="text-xs text-zinc-500 mt-1">
           {{ dedupPercent }} of logical raw
         </div>
+        <p
+          v-if="casState.stats.storageScope === 'referenced'"
+          class="text-xs text-zinc-500 mt-1"
+        >
+          {{ $t("casMaintenance.sharedStorageHelp") }}
+        </p>
       </div>
       <div class="rounded-lg bg-zinc-950 border border-zinc-800 p-4">
         <div class="text-xs uppercase text-zinc-400">Recipes</div>
@@ -394,6 +425,12 @@
           <div>Whole: {{ casState.stats.recipeCounts.whole }}</div>
           <div>FastCDC: {{ casState.stats.recipeCounts.chunked }}</div>
           <div>Delta: {{ casState.stats.recipeCounts.delta }}</div>
+          <p
+            v-if="casState.stats.storageScope === 'referenced'"
+            class="text-xs text-zinc-500"
+          >
+            {{ $t("casMaintenance.sharedRecipesHelp") }}
+          </p>
         </div>
       </div>
     </div>
@@ -951,6 +988,7 @@
 </template>
 
 <script setup lang="ts">
+import { libraryManagementLink as sharedLibraryManagementLink } from "~/utils/library-management";
 import { CasTaskRefresh } from "~/utils/cas-task-refresh";
 import { casUploadErrorMessage } from "~/utils/cas-upload-error";
 import {
@@ -970,6 +1008,7 @@ import {
 } from "~/utils/task-subscriptions";
 
 interface CasGameResponse {
+  storage: { scope: "shared" | "per-game"; libraryId: string | null };
   snapshots: Array<{
     treeHash: string;
     sourceName: string | null;
@@ -990,6 +1029,7 @@ interface CasGameResponse {
   }>;
   tags: Array<{ name: string; treeHash: string; createdAt: string }>;
   stats: {
+    storageScope?: "store" | "referenced";
     snapshotCount: number;
     objectCount: number;
     storedBytes: number;
@@ -1059,6 +1099,11 @@ watch(taskSyncState, (state) => {
 function taskStorageKey(): string {
   return `drop_cas_active_task_${game.value.id}`;
 }
+
+const sharedCas = computed(() => casState.value?.storage.scope === "shared");
+const libraryMaintenanceLink = computed(() =>
+  sharedLibraryManagementLink(casState.value?.storage.libraryId ?? ""),
+);
 
 function attachTask(taskId: string, label: string) {
   activeTaskHolder.value?.stop();
@@ -1745,7 +1790,7 @@ async function deleteSnapshot(snap: {
       : "";
   if (
     !window.confirm(
-      `Delete snapshot "${snap.sourceName ?? snap.treeHash.slice(0, 12)}"?${refNote}\n\nRun "Clean Up Unused Data" afterwards to reclaim orphaned chunks.`,
+      `Delete snapshot "${snap.sourceName ?? snap.treeHash.slice(0, 12)}"?${refNote}\n\n${sharedCas.value ? "Run library cleanup in Library Sources" : "Run Clean Up Unused Data"} afterwards to reclaim orphaned chunks.`,
     )
   ) {
     return;

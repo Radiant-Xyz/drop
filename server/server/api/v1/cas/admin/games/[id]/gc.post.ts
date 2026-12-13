@@ -1,7 +1,11 @@
+import {
+  casMaintenanceReporter,
+  parseCasMaintenanceLine,
+} from "~/utils/cas-maintenance-progress";
 import aclManager from "~/server/internal/acls";
 import {
   refreshGameCasStats,
-  resolveGameCasDir,
+  resolveGameCasLocation,
   runDownpourCas,
   validateGameId,
 } from "~/server/internal/cas/store";
@@ -19,7 +23,15 @@ export default defineEventHandler(async (h3) => {
   });
   if (!game) throw createError({ statusCode: 404, message: "Game not found" });
 
-  const casDir = await resolveGameCasDir(gameId);
+  const location = await resolveGameCasLocation(gameId);
+  if (location.scope === "shared")
+    throw createError({
+      statusCode: 409,
+      message:
+        "Shared CAS cleanup is library-wide. Open Library Sources to start cleanup.",
+      data: { libraryId: location.libraryId },
+    });
+  const casDir = location.storeDir;
   const taskRef: { id?: string } = {};
   const taskId = await taskHandler.create({
     taskGroup: "cas:gc",
@@ -27,15 +39,24 @@ export default defineEventHandler(async (h3) => {
     name: `Clean up unused CAS data for ${game.mName}`,
     initialActions: [`Open Game:/admin/library/${gameId}`],
     async run({ progress, logger }) {
-      progress(10);
+      progress(0);
+      const report = casMaintenanceReporter((update) => {
+        progress(update.overall!);
+        logger.info(
+          { casProgress: update },
+          `${update.phase}: ${update.completed}${update.total === null ? " processed" : ` / ${update.total}`}`,
+        );
+      });
       await runDownpourCas(
-        ["gc", "--store", casDir],
+        ["gc", "--store", casDir, "--progress-json"],
         (line) => {
-          logger.info(line);
+          const update = parseCasMaintenanceLine(line);
+          if (update) report(update);
+          else logger.info(line);
         },
         { gameId, taskRef },
       );
-      await refreshGameCasStats(gameId);
+      await refreshGameCasStats(gameId, report);
       progress(100);
     },
   });

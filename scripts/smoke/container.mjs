@@ -122,7 +122,7 @@ try {
       ).status === 0,
   );
   await ready("client certificate authority", () => clientAuthorityReady(app));
-  for (const name of ["web.mjs", "cas.mjs", "uploads.mjs"])
+  for (const name of ["web.mjs", "cas.mjs", "uploads.mjs", "shared-stats.mjs"])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   call([
     "cp",
@@ -165,7 +165,7 @@ try {
   // Authentication fixtures exist only in this throwaway database. No real user
   // account, password, cookie, or configured app data is read or changed.
   const { config: fixture, sql: seed } = uploadFixture();
-  secrets.push(fixture.token, fixture.readToken);
+  secrets.push(fixture.token, fixture.readToken, fixture.gameOnlyToken);
   call(
     [
       "exec",
@@ -182,12 +182,318 @@ try {
     true,
     seed,
   );
-  process.stdout.write(
-    call(
-      ["exec", "-i", app, "node", "/tmp/drop-uploads.mjs"],
+  const uploads = call(
+    ["exec", "-i", app, "node", "/tmp/drop-uploads.mjs"],
+    true,
+    JSON.stringify(fixture),
+  );
+  process.stdout.write(uploads.stdout);
+  const gcTaskId = uploads.stdout.match(
+    /GC_PROGRESS_TASK=([0-9a-f-]{36})/,
+  )?.[1];
+  assert.ok(
+    gcTaskId,
+    "GC task was not created by the disposable upload fixture",
+  );
+  await ready("GC and statistics progress persisted", () => {
+    const result = call([
+      "exec",
+      db,
+      "psql",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+      "-Atc",
+      `SELECT row_to_json(t) FROM (SELECT success, progress, log FROM "Task" WHERE id = '${gcTaskId}') t;`,
+    ]).stdout.trim();
+    if (!result) return false;
+    const task = JSON.parse(result);
+    assert.equal(task.success, true);
+    assert.equal(task.progress, 100);
+    const updates = task.log
+      .map((line) => JSON.parse(line).casProgress)
+      .filter(Boolean);
+    for (const phase of [
+      "gc.scan_recipes",
+      "gc.read_recipes",
+      "gc.index_trees",
+      "gc.mark_trees",
+      "gc.scan_recipe_sweep",
+      "gc.sweep_recipes",
+      "gc.scan_objects",
+      "gc.sweep_objects",
+      "gc.clean_temporary",
+      "gc.complete",
+      "stats.refs",
+      "stats.objects",
+      "stats.recipes",
+      "stats.save",
+    ])
+      assert.ok(
+        updates.some((event) => event.phase === phase),
+        `Missing measured phase ${phase}`,
+      );
+    const last = updates.at(-1);
+    assert.deepEqual(
+      { phase: last.phase, completed: last.completed, total: last.total },
+      { phase: "stats.save", completed: 1, total: 1 },
+    );
+    assert.equal(last.stage, 13);
+    assert.equal(last.stages, 13);
+    assert.equal(last.overall, 100);
+    assert.ok(
+      updates.every(
+        (event, index) =>
+          index === 0 || event.overall >= updates[index - 1].overall,
+      ),
+      "Overall GC progress regressed",
+    );
+    return true;
+  });
+  for (const [endpoint, body, stages, finalPhase] of [
+    ["verify", {}, 4, "verify.objects"],
+    ["verify", { deep: true }, 5, "verify.deep_deltas"],
+    ["repack", {}, 9, "stats.save"],
+  ]) {
+    const trigger = call(
+      [
+        "exec",
+        "-i",
+        app,
+        "node",
+        "-e",
+        `const c=JSON.parse(require('node:fs').readFileSync(0,'utf8'));fetch('http://127.0.0.1:3000/api/v1/cas/admin/games/'+c.game+'/${endpoint}',{method:'POST',headers:{Authorization:'Bearer '+c.token,'Content-Type':'application/json'},body:JSON.stringify(${JSON.stringify(body)})}).then(async r=>{if(!r.ok)throw Error('Maintenance request failed: '+r.status);console.log((await r.json()).taskId)}).catch(e=>{console.error(e.message);process.exitCode=1})`,
+      ],
       true,
       JSON.stringify(fixture),
+    ).stdout.trim();
+    assert.match(trigger, /^[0-9a-f-]{36}$/);
+    await ready(endpoint + " overall progress", () => {
+      const raw = call([
+        "exec",
+        db,
+        "psql",
+        "-U",
+        "drop",
+        "-d",
+        "drop",
+        "-Atc",
+        `SELECT row_to_json(t) FROM (SELECT success,progress,log FROM "Task" WHERE id='${trigger}') t;`,
+      ]).stdout.trim();
+      if (!raw) return false;
+      const task = JSON.parse(raw);
+      assert.equal(task.success, true);
+      assert.equal(task.progress, 100);
+      const values = task.log
+        .map((line) => JSON.parse(line).casProgress)
+        .filter(Boolean);
+      assert.equal(values.at(-1).stages, stages);
+      assert.equal(values.at(-1).stage, stages);
+      assert.equal(values.at(-1).phase, finalPhase);
+      assert.equal(values.at(-1).overall, 100);
+      assert.ok(
+        values.every(
+          (v, index) => !index || v.overall >= values[index - 1].overall,
+        ),
+        endpoint + " progress regressed",
+      );
+      return true;
+    });
+  }
+  console.log(
+    "Maintenance progress smoke passed: measured GC phases, statistics refresh, completion after cache persistence, and durable structured task logs.",
+  );
+  const shared = uploadFixture({ shared: true });
+  secrets.push(
+    shared.config.token,
+    shared.config.readToken,
+    shared.config.gameOnlyToken,
+  );
+  call(
+    [
+      "exec",
+      "-i",
+      db,
+      "psql",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+    ],
+    true,
+    shared.sql,
+  );
+  const sharedResult = call(
+    ["exec", "-i", app, "node", "/tmp/drop-shared-stats.mjs"],
+    true,
+    JSON.stringify({ ...shared.config, isolatedLibrary: fixture.library }),
+  );
+  process.stdout.write(sharedResult.stdout);
+  const sharedTask = sharedResult.stdout.match(
+    /SHARED_GC_TASK=([0-9a-f-]{36})/,
+  )?.[1];
+  const expectedStored = Number(
+    sharedResult.stdout.match(/SHARED_STORED_BYTES=(\d+)/)?.[1],
+  );
+  assert.ok(sharedTask);
+  assert.ok(expectedStored > 0);
+  await ready("shared store GC", () => {
+    const raw = call([
+      "exec",
+      db,
+      "psql",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+      "-Atc",
+      `SELECT row_to_json(t) FROM (SELECT success,actions,log FROM "Task" WHERE id='${sharedTask}') t`,
+    ]).stdout.trim();
+    if (!raw) return false;
+    const task = JSON.parse(raw);
+    assert.equal(task.success, true);
+    assert.deepEqual(task.actions, [
+      `Open Library:/admin/library/sources?manage=${shared.config.library}`,
+    ]);
+    const events = task.log
+      .map((line) => JSON.parse(line).casProgress)
+      .filter(Boolean);
+    assert.equal(events.at(-1).stages, 10);
+    assert.equal(events.at(-1).phase, "stats.invalidate");
+    assert.equal(events.at(-1).overall, 100);
+    return true;
+  });
+  // Old global cache entries must never be accepted under the new scoped semantics.
+  call([
+    "exec",
+    db,
+    "psql",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-U",
+    "drop",
+    "-d",
+    "drop",
+    "-c",
+    `UPDATE drop_cas.game_stats SET stats_basis=NULL,stored_bytes=999999,logical_bytes=999999 WHERE game_id='${shared.config.game}'`,
+  ]);
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-shared-stats.mjs"],
+      true,
+      JSON.stringify({ ...shared.config, checkOnly: true, expectedStored }),
     ).stdout,
+  );
+  // Poison a current cache entry, then mutate the shared pool through the other game.
+  call([
+    "exec",
+    db,
+    "psql",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-U",
+    "drop",
+    "-d",
+    "drop",
+    "-c",
+    `UPDATE drop_cas.game_stats SET stored_bytes=999999 WHERE game_id='${shared.config.game}'`,
+  ]);
+  const mutate = call(
+    [
+      "exec",
+      "-i",
+      app,
+      "node",
+      "-e",
+      `const c=JSON.parse(require('node:fs').readFileSync(0,'utf8'));fetch('http://127.0.0.1:3000/api/v1/cas/admin/libraries/'+c.library+'/repack',{method:'POST',headers:{Authorization:'Bearer '+c.token,'Content-Type':'application/json'},body:'{}'}).then(async r=>{if(!r.ok)throw Error(r.status);console.log((await r.json()).taskId)}).catch(e=>{console.error(e.message);process.exitCode=1})`,
+    ],
+    true,
+    JSON.stringify(shared.config),
+  ).stdout.trim();
+  assert.match(mutate, /^[0-9a-f-]{36}$/);
+  await ready("shared repack cache invalidation", () => {
+    const raw = call([
+      "exec",
+      db,
+      "psql",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+      "-Atc",
+      `SELECT row_to_json(t) FROM (SELECT success,actions,log FROM "Task" WHERE id='${mutate}') t`,
+    ]).stdout.trim();
+    if (!raw) return false;
+    const task = JSON.parse(raw);
+    assert.equal(task.success, true);
+    assert.deepEqual(task.actions, [
+      `Open Library:/admin/library/sources?manage=${shared.config.library}`,
+    ]);
+    const events = task.log
+      .map((line) => JSON.parse(line).casProgress)
+      .filter(Boolean);
+    assert.ok(!events.some((event) => event.phase.startsWith("gc.")));
+    assert.ok(
+      task.log.some((line) =>
+        /inspected 3 recipes/.test(JSON.parse(line).msg ?? ""),
+      ),
+      "library optimization must inspect recipes from both games",
+    );
+    assert.equal(events.at(-1).stages, 6);
+    return true;
+  });
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-shared-stats.mjs"],
+      true,
+      JSON.stringify({ ...shared.config, checkOnly: true, expectedStored }),
+    ).stdout,
+  );
+  for (let verifyCase = 0; verifyCase < 3; verifyCase++) {
+    const scopedResult = call(
+      ["exec", "-i", app, "node", "/tmp/drop-shared-stats.mjs"],
+      true,
+      JSON.stringify({ ...shared.config, verifyScope: true, verifyCase }),
+    ).stdout;
+    const expected = JSON.parse(
+      scopedResult.match(/SCOPED_VERIFY_TASK=(.*)/)?.[1] ?? "null",
+    );
+    assert.ok(expected);
+    assert.match(expected.id, /^[0-9a-f-]{36}$/);
+    await ready("snapshot-scoped verification", () => {
+      const raw = call([
+        "exec",
+        db,
+        "psql",
+        "-U",
+        "drop",
+        "-d",
+        "drop",
+        "-Atc",
+        `SELECT row_to_json(t) FROM (SELECT success,log FROM "Task" WHERE id='${expected.id}') t`,
+      ]).stdout.trim();
+      if (!raw) return false;
+      const task = JSON.parse(raw);
+      assert.equal(task.success, expected.success);
+      const events = task.log
+        .map((line) => JSON.parse(line).casProgress)
+        .filter(Boolean);
+      assert.ok(
+        !events.some((event) => event.phase.startsWith("verify.scan_")),
+      );
+      const checked = events
+        .filter((event) => event.phase === "verify.objects")
+        .at(-1);
+      assert.equal(checked.total, 2);
+      assert.equal(checked.completed, 2);
+      return true;
+    });
+  }
+  console.log(
+    "Scoped verification smoke passed: other-game corruption is excluded, required shared objects are verified, and object totals are exact.",
   );
   call([
     "exec",

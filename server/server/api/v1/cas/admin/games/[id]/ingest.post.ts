@@ -1,3 +1,7 @@
+import {
+  casMaintenanceReporter,
+  ingestProgressStages,
+} from "~/utils/cas-maintenance-progress";
 import crypto from "node:crypto";
 import { withUploadLock } from "~/utils/upload-lock";
 import {
@@ -210,7 +214,18 @@ export default defineEventHandler(async (h3) => {
           logger.info(
             `Starting CAS ingest for ${game.mName} from ${sourcePath}`,
           );
-          progress(2);
+          const report = casMaintenanceReporter(
+            (update) => {
+              progress(update.overall!);
+              logger.info(
+                { casProgress: update },
+                `${update.phase}: ${update.completed} / ${update.total ?? "unknown"}`,
+              );
+            },
+            undefined,
+            ingestProgressStages,
+          );
+          report({ phase: "ingest.files", completed: 0, total: null });
 
           let ingestedTreeHash: string | undefined;
           try {
@@ -224,12 +239,12 @@ export default defineEventHandler(async (h3) => {
                 if (treeMatch) {
                   ingestedTreeHash = treeMatch[1];
                 }
-                const match = line.match(/\[(\d+)\/(\d+)\]/);
+                const match = line.match(/^Ingesting \[(\d+)\/(\d+)\]/);
                 if (match) {
                   const done = Number(match[1]);
                   const total = Number(match[2]);
                   if (total > 0) {
-                    progress(Math.min(95, Math.round((done / total) * 90) + 2));
+                    report({ phase: "ingest.files", completed: done, total });
                   }
                 }
               },
@@ -238,13 +253,15 @@ export default defineEventHandler(async (h3) => {
             );
 
             passwordInput = undefined;
+            report({ phase: "ingest.references", completed: 0, total: 1 });
             await syncGameRefsToDb(gameId, ingestedTreeHash, {
               track,
               tags,
               advanceTrackHead,
             });
-            progress(97);
-            await refreshGameCasStats(gameId);
+            report({ phase: "ingest.references", completed: 1, total: 1 });
+            await refreshGameCasStats(gameId, report);
+            report({ phase: "ingest.cleanup", completed: 0, total: 1 });
             if (advanceTrackHead)
               broadcastClientEvent({
                 type: "version_available",
@@ -259,6 +276,7 @@ export default defineEventHandler(async (h3) => {
               logger.info("Cleaned up staged upload archive.");
             }
 
+            report({ phase: "ingest.cleanup", completed: 1, total: 1 });
             progress(100);
           } catch (err) {
             passwordInput = undefined;

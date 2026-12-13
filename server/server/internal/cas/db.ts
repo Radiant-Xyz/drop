@@ -188,6 +188,13 @@ export async function ensureCasSchema(): Promise<void> {
     );
   `);
 
+  await prisma.$executeRawUnsafe(
+    `ALTER TABLE drop_cas.game_stats ADD COLUMN IF NOT EXISTS stats_basis TEXT`,
+  );
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS drop_cas.store_revisions (
+    store_path TEXT PRIMARY KEY, revision BIGINT NOT NULL DEFAULT 0
+  )`);
+
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS drop_cas.launch_profiles (
       profile_id TEXT PRIMARY KEY,
@@ -1029,6 +1036,7 @@ export interface CachedCasStats {
 
 export async function getCachedCasStats(
   gameId: string,
+  basis: string,
 ): Promise<CachedCasStats | null> {
   await ensureCasSchema();
   const rows = await prisma.$queryRawUnsafe<
@@ -1045,8 +1053,9 @@ export async function getCachedCasStats(
     `SELECT snapshot_count, object_count, stored_bytes::text AS stored_bytes, logical_bytes::text AS logical_bytes,
             whole_recipes, chunked_recipes, delta_recipes
      FROM drop_cas.game_stats
-     WHERE game_id = $1`,
+     WHERE game_id = $1 AND stats_basis = $2`,
     gameId,
+    basis,
   );
   const r = rows[0];
   if (!r) return null;
@@ -1066,13 +1075,14 @@ export async function getCachedCasStats(
 export async function upsertCachedCasStats(
   gameId: string,
   stats: CachedCasStats,
+  basis: string,
 ): Promise<void> {
   await ensureCasSchema();
   await prisma.$executeRawUnsafe(
     `
     INSERT INTO drop_cas.game_stats
-      (game_id, snapshot_count, object_count, stored_bytes, logical_bytes, whole_recipes, chunked_recipes, delta_recipes, updated_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+      (game_id, snapshot_count, object_count, stored_bytes, logical_bytes, whole_recipes, chunked_recipes, delta_recipes, stats_basis, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
     ON CONFLICT (game_id) DO UPDATE SET
       snapshot_count  = EXCLUDED.snapshot_count,
       object_count    = EXCLUDED.object_count,
@@ -1081,6 +1091,7 @@ export async function upsertCachedCasStats(
       whole_recipes   = EXCLUDED.whole_recipes,
       chunked_recipes = EXCLUDED.chunked_recipes,
       delta_recipes   = EXCLUDED.delta_recipes,
+      stats_basis     = EXCLUDED.stats_basis,
       updated_at      = now()
     `,
     gameId,
@@ -1091,6 +1102,7 @@ export async function upsertCachedCasStats(
     stats.recipeCounts.whole,
     stats.recipeCounts.chunked,
     stats.recipeCounts.delta,
+    basis,
   );
 }
 
@@ -1147,4 +1159,26 @@ export async function casTrackExists(
     name,
   );
   return rows.length > 0;
+}
+
+/** Durable cache generation for all games using the same physical store. */
+export async function casStoreRevision(
+  storePath: string,
+  advance = false,
+): Promise<string> {
+  await ensureCasSchema();
+  if (advance) {
+    const rows = await prisma.$queryRawUnsafe<Array<{ revision: string }>>(
+      `INSERT INTO drop_cas.store_revisions (store_path, revision) VALUES ($1, 1)
+       ON CONFLICT (store_path) DO UPDATE SET revision = drop_cas.store_revisions.revision + 1
+       RETURNING revision::text AS revision`,
+      storePath,
+    );
+    return rows[0]!.revision;
+  }
+  const rows = await prisma.$queryRawUnsafe<Array<{ revision: string }>>(
+    `SELECT revision::text AS revision FROM drop_cas.store_revisions WHERE store_path = $1`,
+    storePath,
+  );
+  return rows[0]?.revision ?? "0";
 }

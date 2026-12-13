@@ -1,10 +1,16 @@
+import {
+  casMaintenanceReporter,
+  parseCasMaintenanceLine,
+  snapshotRepackProgressStages,
+} from "~/utils/cas-maintenance-progress";
 import aclManager from "~/server/internal/acls";
 import {
   refreshGameCasStats,
-  resolveGameCasDir,
+  resolveGameCasLocation,
   runDownpourCas,
   validateGameId,
 } from "~/server/internal/cas/store";
+import { listCasGameState } from "~/server/internal/cas/db";
 import prisma from "~/server/internal/db/database";
 import taskHandler from "~/server/internal/tasks";
 
@@ -19,35 +25,56 @@ export default defineEventHandler(async (h3) => {
   });
   if (!game) throw createError({ statusCode: 404, message: "Game not found" });
 
-  const casDir = await resolveGameCasDir(gameId);
+  const location = await resolveGameCasLocation(gameId);
+  if (location.scope === "shared")
+    throw createError({
+      statusCode: 409,
+      message:
+        "Shared CAS optimization is library-wide. Open library management to start it.",
+      data: { libraryId: location.libraryId },
+    });
+  const casDir = location.storeDir;
   const taskRef: { id?: string } = {};
   const taskId = await taskHandler.create({
     taskGroup: "cas:repack",
     acls: ["system:game:read"],
-    name: `Optimize CAS storage (repack) for ${game.mName}`,
+    name: `Optimize CAS storage for ${game.mName}`,
     initialActions: [`Open Game:/admin/library/${gameId}`],
     async run({ progress, logger }) {
-      progress(5);
+      const report = casMaintenanceReporter(
+        (update) => {
+          progress(update.overall!);
+          logger.info(
+            { casProgress: update },
+            `${update.phase}: ${update.completed}${update.total === null ? " processed" : ` / ${update.total}`}`,
+          );
+        },
+        undefined,
+        snapshotRepackProgressStages,
+      );
+      report({ phase: "repack.scan_recipes", completed: 0, total: null });
+      const { snapshots } = await listCasGameState(gameId);
+      logger.info(
+        `Optimizing only ${snapshots.length} snapshots of ${game.mName}. Cleanup is a separate operation.`,
+      );
       await runDownpourCas(
-        ["repack", "--store", casDir],
+        [
+          "repack",
+          "--store",
+          casDir,
+          "--progress-json",
+          "--snapshots-stdin",
+          "--no-gc",
+        ],
         (line) => {
-          logger.info(line);
-          const m = /Repack \[(\w+)\].*\((\d+)%\)/.exec(line);
-          if (m) {
-            const phase = m[1];
-            const pct = Number(m[2]);
-            if (phase === "flatten") {
-              progress(5 + Math.round(pct * 0.25));
-            } else if (phase === "redelta") {
-              progress(30 + Math.round(pct * 0.55));
-            } else if (phase === "gc") {
-              progress(85 + Math.round(pct * 0.1));
-            }
-          }
+          const update = parseCasMaintenanceLine(line);
+          if (update) report(update);
+          else logger.info(line);
         },
         { gameId, taskRef },
+        JSON.stringify(snapshots.map((snapshot) => snapshot.treeHash)),
       );
-      await refreshGameCasStats(gameId);
+      await refreshGameCasStats(gameId, report);
       progress(100);
     },
   });

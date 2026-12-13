@@ -73,7 +73,10 @@
           :log="parseTaskLog(task.log.at(-(idx + 1)))"
         />
       </div>
-      <ProgressBar :percentage="task.progress" />
+      <TaskProgress
+        :task="task"
+        :active="state === 'ready' && !task.success && !task.error"
+      />
     </div>
   </div>
 </template>
