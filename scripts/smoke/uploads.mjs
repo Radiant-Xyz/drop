@@ -342,7 +342,7 @@ try {
     assert.ok(track.snapshots.some((snapshot) => snapshot.treeHash === added));
     assert.equal(track.headTreeHash, advanceTrackHead ? added : original);
   }
-  await json(
+  const missingTrack = await json(
     route(config.game, "/uploads"),
     {
       files: [{ filename: zip.filename, totalSize: zip.data.length }],
@@ -350,6 +350,7 @@ try {
     },
     400,
   );
+  assert.match(missingTrack.message, /This track does not exist/);
   await json(
     route(config.game, "/uploads"),
     {

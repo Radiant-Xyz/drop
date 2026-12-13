@@ -2,6 +2,34 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { orderArchiveFiles } from "../utils/archive-parts.ts";
 import { withUploadLock } from "../utils/upload-lock.ts";
+import { casUploadErrorMessage } from "../utils/cas-upload-error.ts";
+test("upload errors show the API explanation instead of the generic FetchError", () => {
+  const reason =
+    "This track does not exist. Create it first, or explicitly select this snapshot as its active version.";
+  const error = Object.assign(
+    new Error('[POST] "/uploads": 400 Server Error'),
+    {
+      data: { message: reason },
+    },
+  );
+  assert.equal(casUploadErrorMessage(error), reason);
+  assert.equal(
+    casUploadErrorMessage({
+      data: { message: 400, statusMessage: "Archive too large" },
+    }),
+    "Archive too large",
+  );
+  assert.equal(
+    casUploadErrorMessage(new Error("Network unavailable")),
+    "Network unavailable",
+  );
+  assert.equal(casUploadErrorMessage("Select every part"), "Select every part");
+  assert.equal(
+    casUploadErrorMessage({ data: { message: "" } }),
+    "Upload failed.",
+  );
+  assert.equal(casUploadErrorMessage(null), "Upload failed.");
+});
 const files = (...names) =>
   names.map((filename) => ({ filename, totalSize: 1024 }));
 test("RAR volumes sort numerically, independent of picker order", () => {

@@ -61,6 +61,7 @@
   </div>
 </template>
 <script setup lang="ts">
+import { casUploadErrorMessage } from "~/utils/cas-upload-error";
 import {
   groupArchiveFiles,
   archiveSupportsPassword,
@@ -97,7 +98,7 @@ function selectFiles(event: Event) {
     error.value = null;
     input.value = "";
   } catch (reason) {
-    error.value = String(reason);
+    error.value = casUploadErrorMessage(reason);
   }
 }
 async function enqueue() {
@@ -125,7 +126,7 @@ async function enqueue() {
     }
     error.value = null;
   } catch (reason) {
-    error.value = String(reason);
+    error.value = casUploadErrorMessage(reason);
   } finally {
     submitting.value = false;
   }
