@@ -14,34 +14,23 @@
       <div class="flex flex-wrap gap-2">
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold hover:bg-zinc-700 disabled:opacity-50"
-          :disabled="busy || loading"
-          @click="refreshState"
-        >
-          <span
-            v-if="loading"
-            class="inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-zinc-400 border-t-white"
-            aria-hidden="true"
-          />
-          {{ loading ? "Loading…" : "Refresh" }}
-        </button>
-        <button
-          type="button"
           class="rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold hover:bg-zinc-700 disabled:opacity-50"
-          :disabled="busy"
-          :title="$t('casMaintenance.verifyHint')"
+          :disabled="busy || loading || !casState"
+          :aria-expanded="verifyConfirmation === 'verify'"
+          aria-controls="cas-verification-confirmation"
           :aria-label="$t('casMaintenance.verifyLabel')"
-          @click="triggerVerify(false)"
+          @click="toggleVerifyConfirmation('verify')"
         >
           Verify
         </button>
         <button
           type="button"
           class="rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold hover:bg-zinc-700 disabled:opacity-50"
-          :disabled="busy"
-          :title="$t('casMaintenance.deepVerifyHint')"
+          :disabled="busy || loading || !casState"
+          :aria-expanded="verifyConfirmation === 'deep'"
+          aria-controls="cas-verification-confirmation"
           :aria-label="$t('casMaintenance.deepVerifyLabel')"
-          @click="triggerVerify(true)"
+          @click="toggleVerifyConfirmation('deep')"
         >
           Deep Verify
         </button>
@@ -51,6 +40,7 @@
           class="rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold hover:bg-zinc-700 disabled:opacity-50"
           :disabled="busy"
           @click="
+            verifyConfirmation = null;
             showRepackConfirm = !showRepackConfirm;
             showCleanupConfirm = false;
           "
@@ -63,6 +53,7 @@
           class="rounded-md bg-amber-700/80 px-3 py-1.5 text-sm font-semibold hover:bg-amber-600 disabled:opacity-50"
           :disabled="busy"
           @click="
+            verifyConfirmation = null;
             showCleanupConfirm = !showCleanupConfirm;
             showRepackConfirm = false;
           "
@@ -80,6 +71,58 @@
         >{{ $t("casMaintenance.openLibraryMaintenance") }}</NuxtLink
       >
     </p>
+
+    <section
+      v-if="verifyConfirmation && casState"
+      id="cas-verification-confirmation"
+      aria-labelledby="cas-verification-title"
+      class="rounded-lg border border-blue-600/70 bg-blue-950/35 p-4 space-y-3 text-sm"
+    >
+      <div class="space-y-1">
+        <h3 id="cas-verification-title" class="font-semibold text-blue-200">
+          {{
+            verifyConfirmation === "deep"
+              ? $t("casMaintenance.deepVerifyTitle")
+              : $t("casMaintenance.verifyTitle")
+          }}
+        </h3>
+        <p class="text-xs text-zinc-300 leading-relaxed">
+          {{ $t("casMaintenance.verifyScopeHelp") }}
+        </p>
+        <p class="text-xs text-zinc-300 leading-relaxed">
+          {{
+            verifyConfirmation === "deep"
+              ? $t("casMaintenance.deepVerifyHelp")
+              : $t("casMaintenance.verifyHelp")
+          }}
+        </p>
+        <p class="text-xs text-zinc-400">
+          {{ $t("casMaintenance.verifyReadOnlyHelp") }}
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          class="rounded-md bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-zinc-700"
+          :disabled="busy"
+          @click="verifyConfirmation = null"
+        >
+          {{ $t("cancel") }}
+        </button>
+        <button
+          type="button"
+          class="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+          :disabled="busy"
+          @click="triggerVerify(verifyConfirmation === 'deep')"
+        >
+          {{
+            verifyConfirmation === "deep"
+              ? $t("casMaintenance.startDeepVerify")
+              : $t("casMaintenance.startVerify")
+          }}
+        </button>
+      </div>
+    </section>
 
     <!-- Optimize Storage (Repack) Confirmation Panel -->
     <div
@@ -1080,6 +1123,7 @@ const isTaskRunning = computed(
   () => !!lastTaskId.value && taskViewState.value === "running",
 );
 const cancellingTask = ref(false);
+const verifyConfirmation = ref<"verify" | "deep" | null>(null);
 const showCleanupConfirm = ref(false);
 const showRepackConfirm = ref(false);
 const recentTaskLogs = computed(() => {
@@ -1746,7 +1790,14 @@ async function triggerRepack() {
   }
 }
 
+function toggleVerifyConfirmation(mode: "verify" | "deep") {
+  verifyConfirmation.value = verifyConfirmation.value === mode ? null : mode;
+  showCleanupConfirm.value = false;
+  showRepackConfirm.value = false;
+}
+
 async function triggerVerify(deep: boolean) {
+  if (busy.value || !verifyConfirmation.value) return;
   busy.value = true;
   errorMessage.value = null;
   try {
@@ -1754,6 +1805,7 @@ async function triggerVerify(deep: boolean) {
       `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}/verify`,
       { method: "POST", body: { deep } },
     );
+    verifyConfirmation.value = null;
     attachTask(taskId, deep ? "CAS deep verify task" : "CAS verify task");
   } catch (err: unknown) {
     errorMessage.value = String(err);
