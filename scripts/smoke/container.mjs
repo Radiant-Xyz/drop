@@ -267,7 +267,7 @@ try {
     call(
       ["exec", "-i", app, "node", "/tmp/drop-launch-config.mjs"],
       true,
-      JSON.stringify(fixture),
+      JSON.stringify({ ...fixture, nonCasGame: imageFixture.game }),
     ).stdout,
   );
   const uploads = call(
