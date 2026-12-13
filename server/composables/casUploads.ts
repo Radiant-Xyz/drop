@@ -3,6 +3,7 @@ import {
   type ArchiveUploadPart,
 } from "~/utils/archive-parts";
 import { UploadQueue } from "~/utils/upload-queue";
+import { casUploadErrorMessage } from "~/utils/cas-upload-error";
 import type { TaskSyncState } from "~/utils/task-subscriptions";
 
 const CHUNK_BYTES = 64 * 1024 * 1024;
@@ -258,7 +259,7 @@ export function useCasUploads() {
     void preparation.catch((error) => {
       if (uploadQueue.cancel(job.id)) {
         job.status = "error";
-        job.error = String(error);
+        job.error = casUploadErrorMessage(error);
         preparations.delete(job.id);
         syncBeforeUnload(jobs.value);
       }
@@ -383,12 +384,12 @@ export function useCasUploads() {
                   { method: "DELETE" },
                 );
               } catch (cleanupError) {
-                job.error = String(cleanupError);
+                job.error = casUploadErrorMessage(cleanupError);
               }
             }
           } else {
             job.status = "error";
-            job.error = String(error);
+            job.error = casUploadErrorMessage(error);
           }
         } finally {
           abortedJobs.delete(job.id);
@@ -398,7 +399,7 @@ export function useCasUploads() {
       })
       .catch((error) => {
         job.status = "error";
-        job.error = String(error);
+        job.error = casUploadErrorMessage(error);
         syncBeforeUnload(jobs.value);
       });
     return job;
@@ -418,7 +419,7 @@ export function useCasUploads() {
               { method: "DELETE" },
             );
         } catch (error) {
-          job.error = String(error);
+          job.error = casUploadErrorMessage(error);
         } finally {
           preparations.delete(id);
           abortedJobs.delete(id);
