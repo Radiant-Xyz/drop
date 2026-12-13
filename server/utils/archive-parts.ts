@@ -123,6 +123,30 @@ export interface ArchiveIngestDraft {
   tags: string;
   password: string;
 }
+export function archiveTrackKind(track: string, tracks?: readonly string[]) {
+  const name = track.trim();
+  if (!name) return "none";
+  if (!tracks) return "unavailable";
+  return tracks.includes(name) ? "existing" : "new";
+}
+
+/** New tracks require their first head; existing tracks retain the explicit promotion choice. */
+export function ingestOptionsForTracks(
+  draft: ArchiveIngestDraft,
+  tracks?: readonly string[],
+): ArchiveIngestOptions {
+  const options = ingestOptionsFromDraft(draft);
+  const kind = archiveTrackKind(draft.track, tracks);
+  if (kind === "unavailable")
+    throw new Error(
+      "Release tracks are not available yet. Refresh and try again.",
+    );
+  return {
+    ...options,
+    advanceTrackHead: kind === "new" || options.advanceTrackHead,
+  };
+}
+
 export function ingestOptionsFromDraft(
   draft: ArchiveIngestDraft,
 ): ArchiveIngestOptions {

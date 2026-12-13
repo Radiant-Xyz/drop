@@ -4,6 +4,57 @@ import { orderArchiveFiles } from "../utils/archive-parts.ts";
 import { withUploadLock } from "../utils/upload-lock.ts";
 import { casUploadErrorMessage } from "../utils/cas-upload-error.ts";
 import { CasTaskRefresh } from "../utils/cas-task-refresh.ts";
+import {
+  archiveTrackKind,
+  ingestOptionsForTracks,
+} from "../utils/archive-parts.ts";
+
+test("editable track selection distinguishes existing, new, blank, and unavailable tracks", () => {
+  assert.equal(archiveTrackKind(" live ", ["live", "beta"]), "existing");
+  assert.equal(archiveTrackKind("Live", ["live"]), "new");
+  assert.equal(archiveTrackKind("nightly", []), "new");
+  assert.equal(archiveTrackKind(" ", undefined), "none");
+  assert.equal(archiveTrackKind("live", undefined), "unavailable");
+});
+
+test("new tracks get their first head without implicitly checking promotion for existing tracks", () => {
+  const draft = {
+    track: "nightly",
+    tags: "v1",
+    password: "",
+    advanceTrackHead: false,
+  };
+  assert.equal(ingestOptionsForTracks(draft, ["live"]).advanceTrackHead, true);
+  assert.equal(draft.advanceTrackHead, false);
+  draft.track = "live";
+  assert.equal(ingestOptionsForTracks(draft, ["live"]).advanceTrackHead, false);
+  draft.advanceTrackHead = true;
+  assert.equal(ingestOptionsForTracks(draft, ["live"]).advanceTrackHead, true);
+  draft.track = "";
+  assert.equal(ingestOptionsForTracks(draft).advanceTrackHead, false);
+});
+
+test("track classification follows refreshed state and never assumes an unavailable list is empty", () => {
+  const draft = {
+    track: "live",
+    tags: "v1",
+    password: "",
+    advanceTrackHead: false,
+  };
+  assert.throws(
+    () => ingestOptionsForTracks(draft),
+    /Release tracks are not available/,
+  );
+  assert.equal(ingestOptionsForTracks(draft, []).advanceTrackHead, true);
+  assert.equal(ingestOptionsForTracks(draft, ["live"]).advanceTrackHead, false);
+  assert.deepEqual(draft, {
+    track: "live",
+    tags: "v1",
+    password: "",
+    advanceTrackHead: false,
+  });
+});
+
 test("failed ingestion invalidates staged-upload state immediately and only once", () => {
   const tracker = new CasTaskRefresh();
   const active = { id: "ingest", task: { success: false } };

@@ -8,9 +8,11 @@ In the game editor, select every part of one archive together. Drop orders the
 parts numerically and groups independent archives into separate jobs. Configure
 each job before adding it to the queue. One job uploads and ingests at a time;
 progress appears in the notifications menu. Track and tag settings are saved with
-the staged archive for resuming. Selecting a track adds membership only; enable
-**Set as the track’s active version** explicitly to move its head. New tracks
-require an initial active version, so creation also requires that choice. To resume, select all original parts again
+the staged archive for resuming. Choose an existing track from the editable
+dropdown to add membership only; enable **Set as the track’s active version**
+explicitly to move its head. Entering a new track name shows a creation notice:
+successful ingestion creates that track with this snapshot as its first head.
+To resume, select all original parts again
 with their original names and sizes.
 
 Supported multipart names include `game.part1.rar`, `game.part2.rar`; legacy
@@ -56,5 +58,5 @@ python3 -c 'import getpass,json,sys; json.dump(getpass.getpass("Archive password
 ```
 
 The CLI's explicit `--track` option still advances a track; omit it when no head
-change is intended. Web uploads expose promotion as a separate, default-off
-choice alongside track membership.
+change is intended. For existing tracks, web uploads expose promotion as a
+separate, default-off choice alongside track membership.

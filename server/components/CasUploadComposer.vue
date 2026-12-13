@@ -46,6 +46,7 @@
       <CasIngestOptionsFields
         v-model="draft.options"
         :password-supported="archiveSupportsPassword(draft.files[0]!.name)"
+        :tracks="tracks"
       />
     </section>
     <div v-if="drafts.length" class="flex justify-end">
@@ -65,10 +66,14 @@ import { casUploadErrorMessage } from "~/utils/cas-upload-error";
 import {
   groupArchiveFiles,
   archiveSupportsPassword,
-  ingestOptionsFromDraft,
+  ingestOptionsForTracks,
   type ArchiveIngestDraft,
 } from "~/utils/archive-parts";
-const props = defineProps<{ gameId: string; gameName: string }>();
+const props = defineProps<{
+  gameId: string;
+  gameName: string;
+  tracks?: readonly string[];
+}>();
 const emit = defineEmits<{ ingestStarted: [taskId: string] }>();
 const { startArchiveUpload, waitForUploadRegistration } = useCasUploads();
 const picker = ref<HTMLInputElement | null>(null);
@@ -107,7 +112,7 @@ async function enqueue() {
   try {
     const prepared = drafts.value.map((draft) => ({
       draft,
-      options: ingestOptionsFromDraft(draft.options),
+      options: ingestOptionsForTracks(draft.options, props.tracks),
     }));
     for (const { draft, options } of prepared) {
       const job = startArchiveUpload({
