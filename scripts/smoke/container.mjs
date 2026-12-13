@@ -1,7 +1,9 @@
+import { imageUploadFixture } from "./image-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 
 const image = process.argv[2];
 assert.ok(image, "Usage: node scripts/smoke/container.mjs <built-image>");
@@ -17,20 +19,26 @@ const postgres =
 const script = (name) => fileURLToPath(new URL(name, import.meta.url));
 const containers = [];
 let networkCreated = false;
-function call(args, required = true) {
+const secrets = [password];
+const redact = (text) =>
+  secrets.reduce(
+    (value, secret) => value.replaceAll(secret, "[redacted]"),
+    text,
+  );
+function call(args, required = true, input) {
   const result = spawnSync(engine, [...prefix, ...args], {
     encoding: "utf8",
+    input,
     timeout: 300_000,
     maxBuffer: 8 * 1024 * 1024,
   });
   if (required) {
-    if (result.error) throw result.error;
+    if (result.error) throw new Error(redact(result.error.message));
     assert.equal(
       result.status,
       0,
-      `${engine} ${args[0]} failed:\n${result.stdout}\n${result.stderr}`.replaceAll(
-        password,
-        "[redacted]",
+      redact(
+        `${engine} ${args[0]} failed:\n${result.stdout}\n${result.stderr}`,
       ),
     );
   }
@@ -84,8 +92,17 @@ try {
         .status === 0,
   );
   containers.push(app);
+  // An optional candidate config enables config-only regression checks against an
+  // already-built runtime. CI omits it and tests the config packaged in the image.
+  const candidateProxy = process.env.SMOKE_PROXY_CONFIG;
   call([
     "run",
+    ...(candidateProxy
+      ? [
+          "--mount",
+          `type=bind,src=${resolve(candidateProxy)},dst=/nginx.conf,readonly`,
+        ]
+      : []),
     "--detach",
     "--name",
     app,
@@ -115,9 +132,49 @@ try {
       ).status === 0,
   );
   await ready("client certificate authority", () => clientAuthorityReady(app));
-  for (const name of ["web.mjs"])
+  for (const name of ["web.mjs", "image-uploads.mjs"])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   process.stdout.write(call(["exec", app, "node", "/tmp/drop-web.mjs"]).stdout);
+  call([
+    "exec",
+    app,
+    "node",
+    "-e",
+    "const assert=require('node:assert/strict'); (async()=>{const body=Buffer.alloc(64*1024*1024+1);for(const [path,size,status] of [...['game/image','game/image/','game/smoke/metadata','company/smoke/icon','company/smoke/banner','settings/logo','news'].flatMap(p=>[['/api/v1/admin/'+p,2*1024*1024,403],['/api/v1/admin/'+p,body.length,413]]),...['game/image-extra','game/smoke/metadata-extra','settings/logo-extra'].map(p=>['/api/v1/admin/'+p,2*1024*1024,413])]){const r=await fetch('http://127.0.0.1:3000'+path,{method:'POST',headers:{Connection:'close'},body:body.subarray(0,size),signal:AbortSignal.timeout(10000)});assert.equal(r.status,status,path);await r.arrayBuffer();}})().catch(e=>{console.error(e.message);process.exitCode=1;})",
+  ]);
+  console.log(
+    "Image proxy smoke passed: exact media routes reach authorization above 1 MiB; oversized requests and lookalike routes remain blocked.",
+  );
+  const { config: imageFixture, sql: imageSeed } = imageUploadFixture();
+  secrets.push(
+    imageFixture.token,
+    imageFixture.readToken,
+    imageFixture.gameOnlyToken,
+  );
+  call(
+    [
+      "exec",
+      "-i",
+      db,
+      "psql",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+      "-v",
+      "ON_ERROR_STOP=1",
+    ],
+    true,
+    imageSeed,
+  );
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-image-uploads.mjs"],
+      true,
+      JSON.stringify(imageFixture),
+    ).stdout,
+  );
+
   call([
     "exec",
     app,
@@ -138,10 +195,7 @@ try {
     "-Atc",
     sql,
   ]).stdout;
-  for (const value of [
-    "Filesystem",
-    "FlatFilesystem",
-  ])
+  for (const value of ["Filesystem", "FlatFilesystem"])
     assert.ok(schema.includes(value), `missing schema value ${value}`);
   console.log(
     "Container smoke passed: fresh migrations, existing library types, nginx, Nuxt assets/styles, API authorization, and torrential.",
@@ -204,9 +258,10 @@ try {
 } catch (error) {
   const logs = call(["logs", app], false);
   process.stderr.write(
-    ((logs.stdout ?? "") + (logs.stderr ?? ""))
-      .replaceAll(password, "[redacted]")
-      .replace(/([?&]token=)[^\s]+/g, "$1[redacted]"),
+    redact((logs.stdout ?? "") + (logs.stderr ?? "")).replace(
+      /([?&]token=)[^\s]+/g,
+      "$1[redacted]",
+    ),
   );
   throw error;
 } finally {
