@@ -296,7 +296,7 @@ export class LaunchBoxProvider implements MetadataProvider {
     }
   }
 
-  async rebuild(context?: TaskRunContext): Promise<LaunchBoxIndex> {
+  async rebuild(_context?: TaskRunContext): Promise<LaunchBoxIndex> {
     const path = this.indexPath();
     const previous = await this.loadIndex();
     const head = await $fetch.raw(METADATA_URL, {
@@ -308,7 +308,7 @@ export class LaunchBoxProvider implements MetadataProvider {
 
     if (previous && etag && previous.etag === etag) {
       logger.info("LaunchBox index is current (ETag unchanged)");
-      context?.progress(100);
+
       return previous;
     }
 
@@ -322,7 +322,6 @@ export class LaunchBoxProvider implements MetadataProvider {
       response.body as unknown as AsyncIterable<Uint8Array>,
       createWriteStream(zipPath),
     );
-    context?.progress(30);
 
     const games: Record<string, LaunchBoxGame> = {};
     let count = 0;
@@ -340,7 +339,6 @@ export class LaunchBoxProvider implements MetadataProvider {
     } finally {
       await zip.close();
     }
-    context?.progress(80);
 
     const index: LaunchBoxIndex = {
       etag: etag ?? null,
@@ -430,7 +428,6 @@ export class LaunchBoxProvider implements MetadataProvider {
     }
 
     context?.logger.info(`Found LaunchBox game: "${game.name}"`);
-    context?.progress(40);
 
     const media = await this.fetchMedia(id);
     context?.logger.info(
@@ -482,8 +479,6 @@ export class LaunchBoxProvider implements MetadataProvider {
         });
       }
     }
-
-    context?.progress(100);
 
     const name = game.name;
     const overview = game?.overview ?? "";

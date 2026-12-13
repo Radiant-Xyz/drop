@@ -196,12 +196,13 @@ class TaskHandler {
     const progress =
       parentTask?.progress ??
       ((progress: number) => {
-        if (progress < 0 || progress > 100) {
+        if (!Number.isFinite(progress) || progress < 0 || progress > 100) {
           logger.error({ progress }, "Progress must be between 0 and 100");
           return;
         }
         const taskEntry = this.taskPool.get(task.id);
         if (!taskEntry) return;
+        if (progress < taskEntry.progress) return;
         taskEntry.progress = progress;
         // log(`Progress: ${progress}%`);
         updateAllClients();
@@ -234,6 +235,7 @@ class TaskHandler {
 
       try {
         await task.run({ progress, logger: taskLogger, addAction });
+        taskEntry.progress = 100;
         taskEntry.success = true;
       } catch (error: unknown) {
         taskEntry.success = false;
@@ -464,6 +466,14 @@ export function wrapTaskContext(
   context: TaskRunContext,
   options: { min: number; max: number; prefix: string },
 ): TaskRunContext {
+  if (
+    !Number.isFinite(options.min) ||
+    !Number.isFinite(options.max) ||
+    options.min < 0 ||
+    options.max > 100 ||
+    options.max < options.min
+  )
+    throw new Error("Invalid task progress range");
   const child = context.logger.child({
     prefix: options.prefix,
   });
@@ -471,12 +481,12 @@ export function wrapTaskContext(
   return {
     ...context,
     progress(progress) {
-      if (progress > 100 || progress < 0) {
+      if (!Number.isFinite(progress) || progress > 100 || progress < 0) {
         logger.warn("[wrapTaskContext] progress must be between 0 and 100");
+        return;
       }
 
-      // I was too tired to figure this out
-      // https://stackoverflow.com/a/929107
+      // Map measured child completion into the caller's declared range.
       const oldRange = 100;
       const newRange = options.max - options.min;
       const adjustedProgress = (progress * newRange) / oldRange + options.min;

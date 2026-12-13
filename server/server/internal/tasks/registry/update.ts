@@ -1,3 +1,4 @@
+import { taskStages } from "../progress";
 import { type } from "arktype";
 import * as semver from "semver";
 import { defineDropTask } from "..";
@@ -21,7 +22,14 @@ export default defineDropTask({
   name: "Check for Update",
   acls: ["system:maintenance:read"],
   taskGroup: "check:update",
-  async run({ progress, logger }) {
+  async run(context) {
+    const { progress, logger } = context;
+    const stages = taskStages(context, [
+      "Reading current version",
+      "Fetching release information",
+      "Validating release information",
+      "Comparing versions",
+    ]);
     // TODO: maybe implement some sort of rate limit thing to prevent this from calling github api a bunch in the event of crashloop or whatever?
     // probably will require custom task scheduler for object cleanup anyway, so something to thing about
 
@@ -31,6 +39,7 @@ export default defineDropTask({
       return;
     }
 
+    stages.start("Reading current version");
     logger.info("Checking for update");
 
     const currVerStr = systemConfig.getDropVersion();
@@ -40,12 +49,14 @@ export default defineDropTask({
       logger.info(msg);
       throw new Error(msg);
     }
-    progress(30);
+    stages.complete("Reading current version");
+    stages.start("Fetching release information");
 
     const response = await fetch(
       "https://api.github.com/repos/Drop-OSS/drop/releases/latest",
     );
-    progress(50);
+    stages.complete("Fetching release information");
+    stages.start("Validating release information");
 
     // if response failed somehow
     if (!response.ok) {
@@ -80,7 +91,8 @@ export default defineDropTask({
       logger.info(msg);
       throw new Error(msg);
     }
-    progress(70);
+    stages.complete("Validating release information");
+    stages.start("Comparing versions");
 
     // TODO: handle prerelease identifiers https://github.com/npm/node-semver#prerelease-identifiers
     // check if is newer version
@@ -98,6 +110,6 @@ export default defineDropTask({
     }
 
     logger.info("Done");
-    progress(100);
+    stages.complete("Comparing versions");
   },
 });

@@ -487,8 +487,6 @@ export class IGDBProvider implements MetadataProvider {
       images.push(objectId);
     }
 
-    context?.progress(20);
-
     const publishers: CompanyModel[] = [];
     const developers: CompanyModel[] = [];
     for (const involvedCompany of currentGame.involved_companies ?? []) {
@@ -530,8 +528,6 @@ export class IGDBProvider implements MetadataProvider {
         }
       }
     }
-
-    context?.progress(80);
 
     const firstReleaseDate = currentGame.first_release_date;
     const released =
@@ -586,7 +582,6 @@ export class IGDBProvider implements MetadataProvider {
     };
 
     context?.logger.info("IGDB provider finished.");
-    context?.progress(100);
 
     return metadata;
   }

@@ -1,3 +1,4 @@
+import { taskStages } from "../tasks/progress";
 /**
  * The Library Manager keeps track of games in Drop's library and their various states.
  * It uses path relative to the library, so it can moved without issue
@@ -496,7 +497,14 @@ class LibraryManager {
         taskGroup: "import:version",
         name: `Importing version ${version.name} for ${game.mName}`,
         acls: ["system:import:version:read"],
-        async run({ progress, logger }) {
+        async run(context) {
+          const { logger } = context;
+          const stages = taskStages(context, [
+            "Generating manifest",
+            "Reading version files",
+            "Saving version",
+          ]);
+          stages.start("Generating manifest");
           let versionPath: string | null = null;
           let manifest;
           let fileList;
@@ -504,18 +512,19 @@ class LibraryManager {
           if (version.type === "local") {
             versionPath = version.identifier;
             // First, create the manifest via droplet.
-            // This takes up 90% of our progress, so we wrap it in a *0.9
 
             manifest = await library.generateDropletManifest(
               game.libraryPath,
               versionPath,
               (value) => {
-                progress(value * 0.9);
+                stages.report("Generating manifest", value, 100);
               },
               (value) => {
                 logger.info(value);
               },
             );
+            stages.complete("Generating manifest");
+            stages.start("Reading version files");
             fileList = await library.versionReaddir(
               game.libraryPath,
               versionPath,
@@ -524,11 +533,14 @@ class LibraryManager {
           } else if (version.type === "depot" && unimportedVersion) {
             manifest = castManifest(unimportedVersion.manifest);
             fileList = unimportedVersion.fileList;
-            progress(90);
+            stages.complete("Generating manifest");
+            stages.start("Reading version files");
           } else {
             throw "Could not find or create manifest for this version.";
           }
 
+          stages.complete("Reading version files");
+          stages.start("Saving version");
           const largestIndex = await prisma.gameVersion.findFirst({
             where: { gameId: gameId },
             orderBy: {
@@ -618,7 +630,7 @@ class LibraryManager {
             gameId,
             versionId: newVersion.versionId,
           });
-          progress(100);
+          stages.complete("Saving version");
         },
       },
       parentTask,
