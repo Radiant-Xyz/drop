@@ -221,7 +221,6 @@ where
 
         let total = entries.len();
         for (idx, (rel_path, full_path, size, executable)) in entries.into_iter().enumerate() {
-            on_progress(idx + 1, total, &rel_path);
             let tree_entry = if size <= config.max_delta_file_size {
                 let data = fs::read(&full_path)
                     .with_context(|| format!("failed to read {}", full_path.display()))?;
@@ -236,6 +235,7 @@ where
                 )?
             };
             files.push(tree_entry);
+            on_progress(idx + 1, total, &rel_path);
         }
     } else if is_zip {
         let file = ArchiveVolumes::open(&volumes).with_context(|| {
@@ -264,7 +264,6 @@ where
 
         let total = zip_entries.len();
         for (idx, (rel_path, zip_idx, size, executable)) in zip_entries.into_iter().enumerate() {
-            on_progress(idx + 1, total, &rel_path);
             let mut entry = match password {
                 Some(key) => archive.by_index_decrypt(zip_idx, key),
                 None => archive.by_index(zip_idx),
@@ -285,6 +284,7 @@ where
                 )?
             };
             files.push(tree_entry);
+            on_progress(idx + 1, total, &rel_path);
         }
     } else if let Some(kind) = super::archive::format(source) {
         let archive = super::archive::Prepared::open(&volumes, kind, password)?;
@@ -293,7 +293,6 @@ where
         let mut done = 0;
         archive.consume(store.root(), |entry, mut reader| {
             done += 1;
-            on_progress(done, total, &entry.path);
             let tree_entry = if entry.size <= config.max_delta_file_size {
                 let mut data = Vec::new();
                 // Keep a forged size from causing an unbounded allocation before verification.
@@ -329,6 +328,7 @@ where
                 )?
             };
             files.push(tree_entry);
+            on_progress(done, total, &entry.path);
             Ok(())
         })?;
         files.sort_by(|a, b| a.path.cmp(&b.path));

@@ -1342,3 +1342,370 @@ fn corrupt_encrypted_rar_payload_cannot_publish_after_successful_header_parse() 
         );
     }
 }
+
+#[test]
+fn gc_progress_reports_measured_phases_without_changing_liveness() {
+    use crate::cas::gc_with_progress;
+    let tmp = TempDir::new().unwrap();
+    let source = tmp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("file.txt"), b"live fixture data").unwrap();
+    let store = LocalCasStore::open(tmp.path().join("store")).unwrap();
+    let (_, stats) = ingest_snapshot(
+        &store,
+        &source,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    let orphan = store.put_object(b"orphan fixture data", None).unwrap();
+    let mut events = Vec::new();
+    let report = gc_with_progress(&store, |phase, done, total| {
+        events.push((phase.to_string(), done, total))
+    })
+    .unwrap();
+    assert_eq!(report.removed_objects, 1);
+    assert!(store.get_object(&orphan.hash).is_err());
+    assert!(fsck(&store, true).unwrap().is_ok());
+    assert_eq!(store.get_tree(&stats.tree_hash).unwrap().files.len(), 1);
+    for phase in [
+        "scan_recipes",
+        "read_recipes",
+        "index_trees",
+        "mark_trees",
+        "scan_recipe_sweep",
+        "sweep_recipes",
+        "scan_objects",
+        "sweep_objects",
+        "clean_temporary",
+        "complete",
+    ] {
+        assert!(
+            events.iter().any(|event| event.0 == phase),
+            "missing {phase}"
+        );
+    }
+    assert!(events
+        .iter()
+        .any(|event| event.0 == "scan_objects" && event.1 > 0 && event.2.is_none()));
+    assert!(events
+        .iter()
+        .any(|event| event.0 == "sweep_objects" && event.1 == 2 && event.2 == Some(2)));
+    for (_, done, total) in &events {
+        if let Some(total) = total {
+            assert!(done <= total);
+        }
+    }
+    assert_eq!(
+        events.last().unwrap(),
+        &("complete".to_string(), 1, Some(1))
+    );
+}
+
+#[test]
+fn gc_progress_does_not_report_completion_after_an_error() {
+    use crate::cas::gc_with_progress;
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path()).unwrap();
+    fs::write(tmp.path().join("refs.json"), b"not JSON").unwrap();
+    let mut finished = false;
+    assert!(gc_with_progress(&store, |phase, _, _| finished |= phase == "complete").is_err());
+    assert!(!finished);
+}
+
+#[test]
+fn snapshot_verification_follows_delta_bases_and_excludes_unrelated_corruption() {
+    use crate::cas::{blake3_hex, encode_zstd_patch, fsck_snapshots_with_progress};
+    use droplet_types::{ChunkRef, TreeFileEntry, TreeManifest, CAS_TREE_FORMAT};
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("store")).unwrap();
+    let base = b"basebase";
+    let target = b"basebase updated";
+    let chunk = store.put_object(b"base", None).unwrap();
+    let base_hash = blake3_hex(base);
+    store
+        .put_recipe(&FileRecipeRecord {
+            file_hash: base_hash.clone(),
+            size: base.len() as u64,
+            sketch: None,
+            recipe: FileRecipe::Chunked {
+                chunks: vec![
+                    ChunkRef {
+                        object: chunk.hash.clone(),
+                        raw_size: 4,
+                        stored_size: chunk.stored_size as u32,
+                        compressed: false,
+                    };
+                    2
+                ],
+            },
+        })
+        .unwrap();
+    let patch = store
+        .put_object(&encode_zstd_patch(base, target, 3).unwrap(), None)
+        .unwrap();
+    let target_hash = blake3_hex(target);
+    let mut recipe = FileRecipeRecord {
+        file_hash: target_hash.clone(),
+        size: target.len() as u64,
+        sketch: None,
+        recipe: FileRecipe::Delta {
+            algo: DeltaAlgo::ZstdPatch,
+            base_file_hash: base_hash.clone(),
+            delta_object: patch.hash.clone(),
+            delta_stored_size: patch.stored_size,
+            chain_depth: 1,
+        },
+    };
+    store.put_recipe(&recipe).unwrap();
+    let tree = store
+        .put_tree(&TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: target.len() as u64,
+            files: vec![TreeFileEntry {
+                path: "game.exe".into(),
+                size: target.len() as u64,
+                executable: true,
+                file_hash: target_hash.clone(),
+            }],
+        })
+        .unwrap();
+    let unrelated = store.put_object(b"another game's data", None).unwrap();
+    store
+        .put_recipe(&FileRecipeRecord {
+            file_hash: unrelated.hash.clone(),
+            size: 19,
+            sketch: None,
+            recipe: FileRecipe::Whole {
+                object: unrelated.hash.clone(),
+                stored_size: unrelated.stored_size,
+                compressed: false,
+            },
+        })
+        .unwrap();
+    store
+        .put_tree(&TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: 19,
+            files: vec![TreeFileEntry {
+                path: "other.exe".into(),
+                size: 19,
+                executable: true,
+                file_hash: unrelated.hash.clone(),
+            }],
+        })
+        .unwrap();
+    fs::write(
+        store.object_path(&unrelated.hash).unwrap(),
+        b"corrupt unrelated object",
+    )
+    .unwrap();
+    let mut events = Vec::new();
+    let report = fsck_snapshots_with_progress(
+        &store,
+        true,
+        &[tree.clone(), tree.clone()],
+        |phase, done, total| events.push((phase.to_string(), done, total)),
+    )
+    .unwrap();
+    assert!(report.is_ok(), "{:?}", report.errors);
+    assert_eq!(report.trees_checked, 1);
+    assert_eq!(report.recipes_checked, 2);
+    assert_eq!(report.objects_checked, 2, "repeated base chunk counts once");
+    assert_eq!(report.deltas_reconstructed, 1);
+    assert!(!events.iter().any(|e| e.0.starts_with("scan ")));
+    assert!(events.iter().any(|e| e == &("objects".into(), 2, 2)));
+    assert!(
+        !fsck(&store, false).unwrap().is_ok(),
+        "whole-store scrub must retain unrelated corruption detection"
+    );
+    let empty = fsck_snapshots_with_progress(&store, true, &[], |_, _, _| {}).unwrap();
+    assert!(empty.is_ok());
+    assert_eq!(empty.objects_checked, 0);
+    assert_eq!(empty.trees_checked, 0);
+    assert!(
+        fsck_snapshots_with_progress(&store, false, &["../invalid".into()], |_, _, _| {}).is_err()
+    );
+    assert!(
+        !fsck_snapshots_with_progress(&store, false, &["f".repeat(64)], |_, _, _| {})
+            .unwrap()
+            .is_ok()
+    );
+    recipe.size += 1;
+    store.put_recipe(&recipe).unwrap();
+    assert!(
+        !fsck_snapshots_with_progress(&store, true, &[tree.clone()], |_, _, _| {})
+            .unwrap()
+            .is_ok(),
+        "deep verify checks reconstructed size"
+    );
+    recipe.size -= 1;
+    store.put_recipe(&recipe).unwrap();
+    fs::remove_file(store.object_path(&chunk.hash).unwrap()).unwrap();
+    assert!(
+        !fsck_snapshots_with_progress(&store, false, &[tree.clone()], |_, _, _| {})
+            .unwrap()
+            .is_ok(),
+        "missing required shared base object must fail"
+    );
+    fs::remove_file(store.recipe_path(&base_hash).unwrap()).unwrap();
+    assert!(
+        !fsck_snapshots_with_progress(&store, false, &[tree], |_, _, _| {})
+            .unwrap()
+            .is_ok(),
+        "missing base recipe must fail"
+    );
+}
+
+#[test]
+fn scoped_repack_only_changes_selected_recipes_and_never_collects() {
+    use crate::cas::{repack_snapshots_with_progress, RepackConfig};
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let cfg = IngestConfig {
+        max_delta_depth: 0,
+        whole_threshold_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    let mut trees = Vec::new();
+    for step in 0..3 {
+        let source = tmp.path().join(format!("v{step}"));
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("GameAssembly.dll"),
+            make_simulated_binary(91, 400_000, step),
+        )
+        .unwrap();
+        trees.push(
+            ingest_snapshot(&store, &source, &cfg, None, &[], |_, _, _| {})
+                .unwrap()
+                .0,
+        );
+    }
+    let other_hash = trees[2].files[0].file_hash.clone();
+    let other_before = fs::read(store.recipe_path(&other_hash).unwrap()).unwrap();
+    let orphan = store
+        .put_object(b"keep until explicit library cleanup", None)
+        .unwrap();
+    let selected = trees[..2]
+        .iter()
+        .map(|tree| store.put_tree(tree).unwrap())
+        .collect::<Vec<_>>();
+    let mut phases = Vec::new();
+    let report = repack_snapshots_with_progress(
+        &store,
+        &RepackConfig::default(),
+        &selected,
+        |phase, _, _| phases.push(phase.to_string()),
+    )
+    .unwrap();
+    assert_eq!(report.recipes_inspected, 2);
+    assert_eq!(report.recipes_redeltaed, 1);
+    assert_eq!(report.gc_reclaimed_bytes, 0);
+    assert!(!phases.iter().any(|phase| phase.starts_with("gc")));
+    assert!(store.get_object(&orphan.hash).is_ok());
+    assert_eq!(
+        fs::read(store.recipe_path(&other_hash).unwrap()).unwrap(),
+        other_before
+    );
+    assert!(fsck(&store, true).unwrap().is_ok());
+    let empty = repack_snapshots_with_progress(&store, &RepackConfig::default(), &[], |_, _, _| {})
+        .unwrap();
+    assert_eq!(empty.recipes_inspected, 0);
+    assert_eq!(empty.recipes_redeltaed, 0);
+}
+
+#[test]
+fn scoped_repack_preserves_bases_used_by_out_of_scope_delta_recipes() {
+    use crate::cas::{blake3_hex, encode_zstd_patch, repack_snapshots_with_progress, RepackConfig};
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let cfg = IngestConfig {
+        max_delta_depth: 0,
+        whole_threshold_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    let mut trees = Vec::new();
+    let mut bytes = Vec::new();
+    for step in 0..2 {
+        let source = tmp.path().join(format!("v{step}"));
+        fs::create_dir(&source).unwrap();
+        let data = make_simulated_binary(91, 400_000, step);
+        fs::write(source.join("GameAssembly.dll"), &data).unwrap();
+        bytes.push(data);
+        trees.push(
+            ingest_snapshot(&store, &source, &cfg, None, &[], |_, _, _| {})
+                .unwrap()
+                .0,
+        );
+    }
+    // Protect both possible targets: another game's recipe depends on each base.
+    let mut before = Vec::new();
+    for (index, tree) in trees.iter().enumerate() {
+        let base_hash = tree.files[0].file_hash.clone();
+        before.push(fs::read(store.recipe_path(&base_hash).unwrap()).unwrap());
+        let target = [bytes[index].as_slice(), b"external delta"].concat();
+        let patch = store
+            .put_object(&encode_zstd_patch(&bytes[index], &target, 3).unwrap(), None)
+            .unwrap();
+        store
+            .put_recipe(&FileRecipeRecord {
+                file_hash: blake3_hex(&target),
+                size: target.len() as u64,
+                sketch: None,
+                recipe: FileRecipe::Delta {
+                    algo: DeltaAlgo::ZstdPatch,
+                    base_file_hash: base_hash,
+                    delta_object: patch.hash,
+                    delta_stored_size: patch.stored_size,
+                    chain_depth: 1,
+                },
+            })
+            .unwrap();
+    }
+    let hashes = trees
+        .iter()
+        .map(|tree| store.put_tree(tree).unwrap())
+        .collect::<Vec<_>>();
+    let report =
+        repack_snapshots_with_progress(&store, &RepackConfig::default(), &hashes, |_, _, _| {})
+            .unwrap();
+    assert_eq!(report.recipes_redeltaed, 0);
+    for (tree, original) in trees.iter().zip(before) {
+        assert_eq!(
+            fs::read(store.recipe_path(&tree.files[0].file_hash).unwrap()).unwrap(),
+            original
+        );
+    }
+    assert!(fsck(&store, true).unwrap().is_ok());
+}
+
+#[test]
+fn gc_missing_live_recipe_fails_before_deleting_any_objects() {
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let source = tmp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("game.exe"), b"retained game").unwrap();
+    let (tree, _) = ingest_snapshot(
+        &store,
+        &source,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    let orphan = store
+        .put_object(b"orphan must remain on failed collection", None)
+        .unwrap();
+    let live = store.get_recipe(&tree.files[0].file_hash).unwrap();
+    fs::remove_file(store.recipe_path(&live.file_hash).unwrap()).unwrap();
+    assert!(gc(&store).is_err());
+    assert!(store.get_object(&orphan.hash).is_ok());
+    if let FileRecipe::Whole { object, .. } = live.recipe {
+        assert!(store.get_object(&object).is_ok());
+    }
+}

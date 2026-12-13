@@ -49,6 +49,92 @@ try {
   const first = JSON.parse(readFileSync(path.join(store, "refs.json"))).tags.v1;
   assert.match(first, /^[a-f0-9]{64}$/);
 
+  const scoped = run(
+    binary,
+    [
+      "cas",
+      "verify",
+      "--store",
+      store,
+      "--snapshots-stdin",
+      "--deep",
+      "--progress-json",
+    ],
+    { input: JSON.stringify([first]) },
+  );
+  const scopedEvents = scoped
+    .split("\n")
+    .filter((line) => line.startsWith("CAS_PROGRESS "))
+    .map((line) => JSON.parse(line.slice(13)));
+  assert.ok(
+    !scopedEvents.some((event) => event.phase.startsWith("verify.scan_")),
+  );
+  assert.ok(
+    scopedEvents.some(
+      (event) =>
+        event.phase === "verify.objects" &&
+        event.total > 0 &&
+        event.completed === event.total,
+    ),
+  );
+  assert.match(
+    run(binary, ["cas", "verify", "--store", store, "--snapshots-stdin"], {
+      input: "[]",
+    }),
+    /Verified 0 trees, 0 recipes, 0 objects/,
+  );
+  for (const input of ["not JSON", JSON.stringify(["../invalid"])]) {
+    const invalid = spawnSync(
+      binary,
+      ["cas", "verify", "--store", store, "--snapshots-stdin"],
+      { input, encoding: "utf8" },
+    );
+    assert.notEqual(invalid.status, 0);
+  }
+
+  assert.notEqual(
+    spawnSync(
+      binary,
+      [
+        "cas",
+        "verify",
+        "--store",
+        store,
+        "--snapshots-stdin",
+        "--rebuild-refs",
+      ],
+      { input: "[]", encoding: "utf8" },
+    ).status,
+    0,
+  );
+
+  const scopedRepack = run(
+    binary,
+    [
+      "cas",
+      "repack",
+      "--store",
+      store,
+      "--snapshots-stdin",
+      "--no-gc",
+      "--progress-json",
+    ],
+    { input: JSON.stringify([first]) },
+  );
+  const repackEvents = scopedRepack
+    .split("\n")
+    .filter((line) => line.startsWith("CAS_PROGRESS "))
+    .map((line) => JSON.parse(line.slice(13)));
+  assert.ok(!repackEvents.some((event) => event.phase.startsWith("gc.")));
+  assert.notEqual(
+    spawnSync(
+      binary,
+      ["cas", "repack", "--store", store, "--snapshots-stdin"],
+      { input: "[]", encoding: "utf8" },
+    ).status,
+    0,
+  );
+
   // Exercise the Rust ZIP and 7z readers, including a solid 7z archive.
   for (const [extension, args] of [
     ["zip", ["a", "-tzip"]],
@@ -213,7 +299,28 @@ try {
     "first build\n",
   );
   cas("verify", "--deep", "--store", store);
-  cas("gc", "--store", store);
+  const gcOutput = cas("gc", "--store", store, "--progress-json");
+  const gcProgress = gcOutput
+    .split("\n")
+    .filter((line) => line.startsWith("CAS_PROGRESS "))
+    .map((line) => JSON.parse(line.slice(13)));
+  assert.ok(
+    gcProgress.some(
+      (event) => event.phase === "gc.scan_objects" && event.total === null,
+    ),
+  );
+  assert.ok(
+    gcProgress.some(
+      (event) =>
+        event.phase === "gc.sweep_objects" && event.completed === event.total,
+    ),
+  );
+  assert.deepEqual(gcProgress.at(-1), {
+    phase: "gc.complete",
+    completed: 1,
+    total: 1,
+  });
+
   cas("verify", "--deep", "--store", store);
   cas("repack", "--dry-run", "--store", store);
 
