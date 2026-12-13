@@ -1,8 +1,10 @@
+import { imageUploadFixture } from "./image-fixture.mjs";
 import { uploadFixture } from "./upload-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 
 const image = process.argv[2];
 assert.ok(image, "Usage: node scripts/smoke/container.mjs <built-image>");
@@ -91,8 +93,17 @@ try {
         .status === 0,
   );
   containers.push(app);
+  // An optional candidate config enables config-only regression checks against an
+  // already-built runtime. CI omits it and tests the config packaged in the image.
+  const candidateProxy = process.env.SMOKE_PROXY_CONFIG;
   call([
     "run",
+    ...(candidateProxy
+      ? [
+          "--mount",
+          `type=bind,src=${resolve(candidateProxy)},dst=/nginx.conf,readonly`,
+        ]
+      : []),
     "--detach",
     "--name",
     app,
@@ -122,7 +133,13 @@ try {
       ).status === 0,
   );
   await ready("client certificate authority", () => clientAuthorityReady(app));
-  for (const name of ["web.mjs", "cas.mjs", "uploads.mjs", "shared-stats.mjs"])
+  for (const name of [
+    "web.mjs",
+    "cas.mjs",
+    "uploads.mjs",
+    "shared-stats.mjs",
+    "image-uploads.mjs",
+  ])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   call([
     "cp",
@@ -140,10 +157,10 @@ try {
     app,
     "node",
     "-e",
-    "const assert=require('node:assert/strict'); (async()=>{const body=Buffer.alloc(64*1024*1024+1);for(const [path,size,status] of [['/api/v1/cas/admin/games/smoke/upload',body.length-1,403],['/api/v1/cas/admin/games/smoke/upload',body.length,413],['/api/v1/cas/admin/games/smoke/tracks',2*1024*1024,413]]){const r=await fetch('http://127.0.0.1:3000'+path,{method:'POST',body:body.subarray(0,size),signal:AbortSignal.timeout(10000)});assert.equal(r.status,status,path);await r.arrayBuffer();}})().catch(e=>{console.error(e.message);process.exitCode=1;})",
+    "const assert=require('node:assert/strict'); (async()=>{const body=Buffer.alloc(64*1024*1024+1);for(const [path,size,status] of [['/api/v1/cas/admin/games/smoke/upload',body.length-1,403],['/api/v1/cas/admin/games/smoke/upload',body.length,413],['/api/v1/cas/admin/games/smoke/tracks',2*1024*1024,413],...['game/image','game/image/','game/smoke/metadata','company/smoke/icon','company/smoke/banner','settings/logo','news'].flatMap(p=>[['/api/v1/admin/'+p,2*1024*1024,403],['/api/v1/admin/'+p,body.length,413]]),...['game/image-extra','game/smoke/metadata-extra','settings/logo-extra'].map(p=>['/api/v1/admin/'+p,2*1024*1024,413])]){const r=await fetch('http://127.0.0.1:3000'+path,{method:'POST',headers:{Connection:'close'},body:body.subarray(0,size),signal:AbortSignal.timeout(10000)});assert.equal(r.status,status,path);await r.arrayBuffer();}})().catch(e=>{console.error(e.message);process.exitCode=1;})",
   ]);
   console.log(
-    "Upload proxy smoke passed: 64 MiB chunks reach authorization, oversized chunks and large requests to other routes remain blocked.",
+    "Upload proxy smoke passed: CAS and exact media upload routes reach authorization above 1 MiB; oversized uploads and unrelated/lookalike routes remain blocked.",
   );
   call([
     "exec",
@@ -181,6 +198,35 @@ try {
     ],
     true,
     seed,
+  );
+  const { config: imageFixture, sql: imageSeed } = imageUploadFixture();
+  secrets.push(
+    imageFixture.token,
+    imageFixture.readToken,
+    imageFixture.gameOnlyToken,
+  );
+  call(
+    [
+      "exec",
+      "-i",
+      db,
+      "psql",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+      "-v",
+      "ON_ERROR_STOP=1",
+    ],
+    true,
+    imageSeed,
+  );
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-image-uploads.mjs"],
+      true,
+      JSON.stringify(imageFixture),
+    ).stdout,
   );
   const uploads = call(
     ["exec", "-i", app, "node", "/tmp/drop-uploads.mjs"],
