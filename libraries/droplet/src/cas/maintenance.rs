@@ -1,15 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use droplet_types::{CasRefs, DeltaAlgo, FileRecipe, FileRecipeRecord, SnapshotMeta};
 
 use crate::cas::delta::{
-    MAX_RECONSTRUCT_DEPTH, decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes,
+    decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes, MAX_RECONSTRUCT_DEPTH,
 };
-use crate::cas::store::{CasFileIndex, LocalCasStore, blake3_hex};
+use crate::cas::store::{blake3_hex, CasFileIndex, LocalCasStore};
 
 /// Integrity verification report returned by [`fsck`].
 #[derive(Debug, Clone, Default)]
@@ -73,14 +73,57 @@ pub fn fsck_with_progress<F>(
 where
     F: FnMut(&str, usize, usize) + Send,
 {
+    fsck_selected_with_progress(store, deep, None, on_progress)
+}
+
+/// Verify only the selected snapshot closure, including all transitive delta bases.
+/// Unrelated trees, recipes and unreferenced objects are deliberately excluded.
+/// During recipe discovery, a zero total means that the total is not yet known.
+pub fn fsck_snapshots_with_progress<F>(
+    store: &LocalCasStore,
+    deep: bool,
+    snapshots: &[String],
+    on_progress: F,
+) -> Result<FsckReport>
+where
+    F: FnMut(&str, usize, usize) + Send,
+{
+    fsck_selected_with_progress(store, deep, Some(snapshots), on_progress)
+}
+
+fn fsck_selected_with_progress<F>(
+    store: &LocalCasStore,
+    deep: bool,
+    snapshots: Option<&[String]>,
+    on_progress: F,
+) -> Result<FsckReport>
+where
+    F: FnMut(&str, usize, usize) + Send,
+{
     let progress_cb = Mutex::new(on_progress);
     let mut report = FsckReport::default();
     let mut required_file_hashes: HashSet<String> = HashSet::new();
     let mut required_objects: HashSet<String> = HashSet::new();
     let mut recipes_by_hash: HashMap<String, FileRecipeRecord> = HashMap::new();
 
-    let tree_hashes = store.list_tree_hashes()?;
+    let tree_hashes = match snapshots {
+        Some(selected) => {
+            for hash in selected {
+                crate::cas::store::validate_hash(hash)?;
+            }
+            selected
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect()
+        }
+        None => store.list_tree_hashes()?,
+    };
     let tree_total = tree_hashes.len();
+    if let Ok(mut cb) = progress_cb.lock() {
+        cb("trees", 0, tree_total);
+    }
     for (idx, thash) in tree_hashes.into_iter().enumerate() {
         report.trees_checked += 1;
         match store.get_tree(&thash) {
@@ -98,10 +141,36 @@ where
         }
     }
 
-    // Load and verify all recipes on disk.
-    let recipe_entries = store.list_recipe_hashes()?;
-    let recipe_total = recipe_entries.len();
-    for (idx, (rhash, _, _)) in recipe_entries.into_iter().enumerate() {
+    // Whole-store verification discovers every recipe; scoped verification follows
+    // only tree file references and delta bases, without scanning the pool.
+    let mut recipe_hashes: Vec<String> = if snapshots.is_some() {
+        required_file_hashes.iter().cloned().collect()
+    } else {
+        if let Ok(mut cb) = progress_cb.lock() {
+            cb("scan recipes", 0, 0);
+        }
+        store
+            .list_recipe_hashes_with_progress(|done| {
+                if let Ok(mut cb) = progress_cb.lock() {
+                    cb("scan recipes", done, 0);
+                }
+            })?
+            .into_iter()
+            .map(|(hash, _, _)| hash)
+            .collect()
+    };
+    let mut queued: HashSet<String> = recipe_hashes.iter().cloned().collect();
+    let recipe_total = if snapshots.is_some() {
+        0
+    } else {
+        recipe_hashes.len()
+    };
+    if let Ok(mut cb) = progress_cb.lock() {
+        cb("recipes", 0, recipe_total);
+    }
+    let mut idx = 0;
+    while idx < recipe_hashes.len() {
+        let rhash = recipe_hashes[idx].clone();
         report.recipes_checked += 1;
         match store.get_recipe(&rhash) {
             Ok(rec) => {
@@ -114,8 +183,15 @@ where
                             required_objects.insert(c.object.clone());
                         }
                     }
-                    FileRecipe::Delta { delta_object, .. } => {
+                    FileRecipe::Delta {
+                        delta_object,
+                        base_file_hash,
+                        ..
+                    } => {
                         required_objects.insert(delta_object.clone());
+                        if snapshots.is_some() && queued.insert(base_file_hash.clone()) {
+                            recipe_hashes.push(base_file_hash.clone());
+                        }
                     }
                 }
                 recipes_by_hash.insert(rec.file_hash.clone(), rec);
@@ -124,11 +200,15 @@ where
                 report.errors.push(format!("recipe {rhash}: {err}"));
             }
         }
-        if (idx + 1) % 256 == 0 || idx + 1 == recipe_total {
+        idx += 1;
+        if idx % 256 == 0 {
             if let Ok(mut cb) = progress_cb.lock() {
-                cb("recipes", idx + 1, recipe_total);
+                cb("recipes", idx, recipe_total);
             }
         }
+    }
+    if let Ok(mut cb) = progress_cb.lock() {
+        cb("recipes", idx, idx);
     }
 
     // Ensure every file referenced by any tree has a recipe.
@@ -141,7 +221,11 @@ where
     }
 
     // Verify all delta chains (existence, no cycles, bounded depth).
-    for rec in recipes_by_hash.values() {
+    let chain_total = recipes_by_hash.len();
+    if let Ok(mut cb) = progress_cb.lock() {
+        cb("chains", 0, chain_total);
+    }
+    for (idx, rec) in recipes_by_hash.values().enumerate() {
         if let FileRecipe::Delta { .. } = &rec.recipe {
             report.delta_chains_checked += 1;
             let mut cur = rec;
@@ -174,20 +258,35 @@ where
                 }
             }
         }
+        if (idx + 1) % 256 == 0 || idx + 1 == chain_total {
+            if let Ok(mut cb) = progress_cb.lock() {
+                cb("chains", idx + 1, chain_total);
+            }
+        }
     }
 
     // Collect all objects to verify (both required by recipes and any unreferenced objects on disk).
-    let mut all_objects: Vec<(String, bool)> = required_objects
-        .iter()
-        .map(|h| (h.clone(), true))
-        .collect();
-    for (obj_hash, _, _) in store.list_object_hashes()? {
-        if !required_objects.contains(&obj_hash) {
-            all_objects.push((obj_hash, false));
+    let mut all_objects: Vec<(String, bool)> =
+        required_objects.iter().map(|h| (h.clone(), true)).collect();
+    if snapshots.is_none() {
+        if let Ok(mut cb) = progress_cb.lock() {
+            cb("scan objects", 0, 0);
+        }
+        for (obj_hash, _, _) in store.list_object_hashes_with_progress(|done| {
+            if let Ok(mut cb) = progress_cb.lock() {
+                cb("scan objects", done, 0);
+            }
+        })? {
+            if !required_objects.contains(&obj_hash) {
+                all_objects.push((obj_hash, false));
+            }
         }
     }
     let obj_total = all_objects.len();
     report.objects_checked = obj_total;
+    if let Ok(mut cb) = progress_cb.lock() {
+        cb("objects", 0, obj_total);
+    }
 
     // Parallel BLAKE3 verification of all objects across CPU cores.
     if obj_total > 0 {
@@ -248,6 +347,9 @@ where
             .filter(|r| matches!(r.recipe, FileRecipe::Delta { .. }))
             .collect();
         let delta_total = deltas.len();
+        if let Ok(mut cb) = progress_cb.lock() {
+            cb("deep deltas", 0, delta_total);
+        }
         for (idx, rec) in deltas.into_iter().enumerate() {
             report.deltas_reconstructed += 1;
             if let Err(err) = reconstruct_file_bytes(store, &index, rec) {
@@ -296,13 +398,22 @@ pub fn rebuild_refs_from_trees(store: &LocalCasStore) -> Result<CasRefs> {
 /// unreachable from any live snapshot/track/tag in `refs.json`, while recursively
 /// protecting all `Delta` base recipes & objects so no surviving snapshot can ever break.
 pub fn gc(store: &LocalCasStore) -> Result<GcReport> {
+    gc_with_progress(store, |_, _, _| {})
+}
+
+/// Report measured phase counts. `None` means discovery has no known total yet.
+/// The callback must not mutate the store. Deletion and liveness rules match [`gc`].
+pub fn gc_with_progress<F>(store: &LocalCasStore, mut on_progress: F) -> Result<GcReport>
+where
+    F: FnMut(&str, usize, Option<usize>),
+{
     let refs = store.load_refs()?;
     let mut live_trees: HashSet<String> = HashSet::new();
     live_trees.extend(refs.snapshots.keys().cloned());
     live_trees.extend(refs.tracks.values().cloned());
     live_trees.extend(refs.tags.values().cloned());
 
-    let full_index = store.build_file_index()?;
+    let full_index = store.build_file_index_with_progress(&mut on_progress)?;
     let mut live_recipes: HashSet<String> = HashSet::new();
     let mut live_objects: HashSet<String> = HashSet::new();
 
@@ -311,9 +422,9 @@ pub fn gc(store: &LocalCasStore) -> Result<GcReport> {
         full_index: &CasFileIndex,
         live_recipes: &mut HashSet<String>,
         live_objects: &mut HashSet<String>,
-    ) {
+    ) -> Result<()> {
         if !live_recipes.insert(file_hash.to_string()) {
-            return;
+            return Ok(());
         }
         if let Some(rec) = full_index.by_file_hash.get(file_hash) {
             match &rec.recipe {
@@ -331,13 +442,18 @@ pub fn gc(store: &LocalCasStore) -> Result<GcReport> {
                     ..
                 } => {
                     live_objects.insert(delta_object.clone());
-                    mark_recipe_live(base_file_hash, full_index, live_recipes, live_objects);
+                    mark_recipe_live(base_file_hash, full_index, live_recipes, live_objects)?;
                 }
             }
+        } else {
+            bail!("Cannot collect: missing or unreadable live recipe {file_hash}");
         }
+        Ok(())
     }
 
-    for thash in &live_trees {
+    let total = live_trees.len();
+    on_progress("mark_trees", 0, Some(total));
+    for (index, thash) in live_trees.iter().enumerate() {
         let tree = store.get_tree(thash)?;
         for entry in &tree.files {
             mark_recipe_live(
@@ -345,10 +461,12 @@ pub fn gc(store: &LocalCasStore) -> Result<GcReport> {
                 &full_index,
                 &mut live_recipes,
                 &mut live_objects,
-            );
+            )?;
         }
+        on_progress("mark_trees", index + 1, Some(total));
     }
 
+    on_progress("mark_trees", total, Some(total));
     let mut report = GcReport {
         live_trees: live_trees.len(),
         live_recipes: live_recipes.len(),
@@ -356,23 +474,37 @@ pub fn gc(store: &LocalCasStore) -> Result<GcReport> {
         ..Default::default()
     };
 
-    for (rhash, path, size) in store.list_recipe_hashes()? {
+    on_progress("scan_recipe_sweep", 0, None);
+    let recipes = store
+        .list_recipe_hashes_with_progress(|done| on_progress("scan_recipe_sweep", done, None))?;
+    let total = recipes.len();
+    on_progress("sweep_recipes", 0, Some(total));
+    for (index, (rhash, path, size)) in recipes.into_iter().enumerate() {
         if !live_recipes.contains(&rhash) {
             fs::remove_file(&path)?;
             report.removed_recipes += 1;
             report.reclaimed_bytes += size;
         }
+        on_progress("sweep_recipes", index + 1, Some(total));
     }
 
-    for (obj_hash, path, size) in store.list_object_hashes()? {
+    on_progress("scan_objects", 0, None);
+    let objects =
+        store.list_object_hashes_with_progress(|done| on_progress("scan_objects", done, None))?;
+    let total = objects.len();
+    on_progress("sweep_objects", 0, Some(total));
+    for (index, (obj_hash, path, size)) in objects.into_iter().enumerate() {
         if !live_objects.contains(&obj_hash) {
             fs::remove_file(&path)?;
             report.removed_objects += 1;
             report.reclaimed_bytes += size;
         }
+        on_progress("sweep_objects", index + 1, Some(total));
     }
 
     // Also sweep any leftover `.tmp*` files left behind by a crashed ingest.
+    let mut visited = 0;
+    on_progress("clean_temporary", visited, None);
     for sub in ["objects", "recipes", "trees"] {
         let dir = store.root().join(sub);
         if !dir.is_dir() {
@@ -385,6 +517,8 @@ pub fn gc(store: &LocalCasStore) -> Result<GcReport> {
             if !entry.file_type().is_file() {
                 continue;
             }
+            visited += 1;
+            on_progress("clean_temporary", visited, None);
             if let Some(name) = entry.file_name().to_str() {
                 if name.starts_with(".tmp") {
                     let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
@@ -396,6 +530,7 @@ pub fn gc(store: &LocalCasStore) -> Result<GcReport> {
         }
     }
 
+    on_progress("complete", 1, Some(1));
     Ok(report)
 }
 
@@ -548,6 +683,31 @@ pub fn repack(store: &LocalCasStore, cfg: &RepackConfig) -> Result<RepackReport>
 pub fn repack_with_progress<F>(
     store: &LocalCasStore,
     cfg: &RepackConfig,
+    on_progress: F,
+) -> Result<RepackReport>
+where
+    F: FnMut(&str, usize, usize),
+{
+    repack_selected_with_progress(store, cfg, None, on_progress)
+}
+
+/// Optimize only recipes appearing in the selected snapshots. Pool-wide indexing
+/// protects shared delta bases; scoped optimization never performs collection.
+pub fn repack_snapshots_with_progress<F>(
+    store: &LocalCasStore,
+    cfg: &RepackConfig,
+    snapshots: &[String],
+    on_progress: F,
+) -> Result<RepackReport>
+where
+    F: FnMut(&str, usize, usize),
+{
+    repack_selected_with_progress(store, cfg, Some(snapshots), on_progress)
+}
+fn repack_selected_with_progress<F>(
+    store: &LocalCasStore,
+    cfg: &RepackConfig,
+    snapshots: Option<&[String]>,
     mut on_progress: F,
 ) -> Result<RepackReport>
 where
@@ -558,28 +718,69 @@ where
         ..Default::default()
     };
 
-    let mut index = store.build_file_index()?;
-    let all_hashes: Vec<String> = index.by_file_hash.keys().cloned().collect();
-    report.recipes_inspected = all_hashes.len();
+    let mut recipe_count = 0;
+    let mut index = store.build_file_index_with_progress(|phase, done, total| {
+        if phase == "read_recipes" {
+            recipe_count = total.unwrap_or(0);
+        }
+        on_progress(&format!("index.{phase}"), done, total.unwrap_or(0))
+    })?;
+    if index.by_file_hash.len() != recipe_count {
+        bail!("Cannot optimize with unreadable recipe metadata; verify the store first");
+    }
+    let tree_hashes = match snapshots {
+        Some(selected) => selected.to_vec(),
+        None => store.list_tree_hashes()?,
+    };
+    let mut targets = HashSet::new();
 
     // Map each file_hash to the filenames it appears under across all trees on disk.
     let mut names_by_hash: HashMap<String, Vec<String>> = HashMap::new();
-    for thash in store.list_tree_hashes()? {
-        if let Ok(tree) = store.get_tree(&thash) {
-            for f in tree.files {
-                let fname = f
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&f.path)
-                    .to_ascii_lowercase();
-                let list = names_by_hash.entry(f.file_hash).or_default();
-                if !list.contains(&fname) {
-                    list.push(fname);
-                }
+    for thash in tree_hashes {
+        // Selected roots must be valid; silently dropping one would misrepresent scope.
+        let tree = store.get_tree(&thash)?;
+        for f in tree.files {
+            targets.insert(f.file_hash.clone());
+            let fname = f
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&f.path)
+                .to_ascii_lowercase();
+            let list = names_by_hash.entry(f.file_hash).or_default();
+            if !list.contains(&fname) {
+                list.push(fname);
             }
         }
     }
+    if snapshots.is_none() {
+        targets.extend(index.by_file_hash.keys().cloned());
+    }
+    for hash in &targets {
+        if !index.by_file_hash.contains_key(hash) {
+            bail!("Missing recipe for selected snapshot file {hash}");
+        }
+    }
+    // Rewriting a delta base changes dependent depths, including other games'.
+    // Scoped repacking leaves these bases intact instead of editing out-of-scope recipes.
+    let protected_bases: HashSet<String> = if snapshots.is_some() {
+        index
+            .by_file_hash
+            .values()
+            .filter_map(|record| match &record.recipe {
+                FileRecipe::Delta { base_file_hash, .. } => Some(base_file_hash.clone()),
+                _ => None,
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let all_hashes: Vec<String> = targets
+        .iter()
+        .filter(|hash| !protected_bases.contains(*hash))
+        .cloned()
+        .collect();
+    report.recipes_inspected = targets.len();
 
     // Phase 1: Flatten delta chains deeper than `cfg.max_delta_depth`.
     let deep_deltas: Vec<(String, String)> = all_hashes
@@ -595,6 +796,7 @@ where
         .collect();
 
     let flatten_total = deep_deltas.len();
+    on_progress("flatten", 0, flatten_total);
     for (idx, (target_hash, root_hash)) in deep_deltas.into_iter().enumerate() {
         let Some(target_rec) = index.by_file_hash.get(&target_hash).cloned() else {
             continue;
@@ -606,7 +808,9 @@ where
         let root_bytes = reconstruct_file_bytes(store, &index, &root_rec)?;
 
         let old_delta_size = match &target_rec.recipe {
-            FileRecipe::Delta { delta_stored_size, .. } => *delta_stored_size,
+            FileRecipe::Delta {
+                delta_stored_size, ..
+            } => *delta_stored_size,
             _ => target_rec.size,
         };
 
@@ -679,6 +883,9 @@ where
     // anchor and try delta-encoding the others against it.
     let mut groups_by_name: HashMap<String, Vec<String>> = HashMap::new();
     for (fhash, rec) in &index.by_file_hash {
+        if !targets.contains(fhash) {
+            continue;
+        }
         if let FileRecipe::Whole { .. } = &rec.recipe {
             if rec.size >= cfg.min_delta_file_size && rec.size <= cfg.max_delta_file_size {
                 if let Some(names) = names_by_hash.get(fhash) {
@@ -709,13 +916,17 @@ where
         });
         let base_hash = hashes[0].clone();
         for target_hash in hashes.into_iter().skip(1) {
-            if target_hash != base_hash && scheduled_targets.insert(target_hash.clone()) {
+            if target_hash != base_hash
+                && !protected_bases.contains(&target_hash)
+                && scheduled_targets.insert(target_hash.clone())
+            {
                 pairs.push((target_hash, base_hash.clone()));
             }
         }
     }
 
     let pair_total = pairs.len();
+    on_progress("redelta", 0, pair_total);
     for (idx, (target_hash, base_hash)) in pairs.into_iter().enumerate() {
         if would_violate_chain(&index, &target_hash, &base_hash, cfg.max_delta_depth) {
             on_progress("redelta", idx + 1, pair_total);
@@ -780,9 +991,15 @@ where
     }
 
     // Phase 3: Reclaim superseded objects via GC unless skipped or dry-run.
-    if !cfg.dry_run && cfg.run_gc && (report.chains_flattened > 0 || report.recipes_redeltaed > 0) {
+    if snapshots.is_none()
+        && !cfg.dry_run
+        && cfg.run_gc
+        && (report.chains_flattened > 0 || report.recipes_redeltaed > 0)
+    {
         on_progress("gc", 0, 1);
-        let gc_report = gc(store)?;
+        let gc_report = gc_with_progress(store, |phase, done, total| {
+            on_progress(&format!("gc.{phase}"), done, total.unwrap_or(0))
+        })?;
         report.gc_reclaimed_bytes = gc_report.reclaimed_bytes;
         on_progress("gc", 1, 1);
     }

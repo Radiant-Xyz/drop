@@ -5,8 +5,10 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use clap::Subcommand;
 use droplet_rs::cas::{
-    IngestConfig, LocalCasStore, RepackConfig, cas_stats, checkout_or_patch, fsck_with_progress,
-    gc, ingest_snapshot_with_password, rebuild_refs_from_trees, repack_with_progress,
+    IngestConfig, LocalCasStore, RepackConfig, cas_stats, checkout_or_patch,
+    fsck_snapshots_with_progress, fsck_with_progress, gc_with_progress,
+    ingest_snapshot_with_password, rebuild_refs_from_trees, repack_snapshots_with_progress,
+    repack_with_progress,
 };
 use indicatif::{ProgressBar, ProgressStyle};
 
@@ -81,9 +83,15 @@ pub enum CasCommands {
         /// Deep scrub: also reconstruct every Delta file end-to-end and verify its BLAKE3
         #[arg(long)]
         deep: bool,
+        /// Read a JSON array of snapshot hashes from stdin; an empty array verifies nothing
+        #[arg(long, conflicts_with = "rebuild_refs")]
+        snapshots_stdin: bool,
         /// Rebuild refs.json snapshot entries from immutable trees on disk
         #[arg(long)]
         rebuild_refs: bool,
+        /// Emit measured maintenance phase counts as JSON lines
+        #[arg(long)]
+        progress_json: bool,
     },
     /// Explicitly delete a snapshot (and any tracks/tags pointing to it)
     DeleteSnapshot {
@@ -98,12 +106,18 @@ pub enum CasCommands {
         /// Path to the CAS store directory
         #[arg(short, long)]
         store: PathBuf,
+        /// Emit measured maintenance phase counts as JSON lines
+        #[arg(long)]
+        progress_json: bool,
     },
     /// Optimize delta chains and retroactively deduplicate stored files
     Repack {
         /// Path to the CAS store directory
         #[arg(short, long)]
         store: PathBuf,
+        /// Read snapshot target hashes as JSON from stdin; cleanup remains separate
+        #[arg(long, requires = "no_gc")]
+        snapshots_stdin: bool,
         /// Maximum delta chain depth (chains deeper than this are flattened)
         #[arg(long, default_value_t = 4)]
         max_depth: u8,
@@ -116,6 +130,9 @@ pub enum CasCommands {
         /// Skip running garbage collection after repacking
         #[arg(long)]
         no_gc: bool,
+        /// Emit measured maintenance phase counts as JSON lines
+        #[arg(long)]
+        progress_json: bool,
     },
     /// Show CAS storage efficiency and recipe breakdown
     Stats {
@@ -138,6 +155,30 @@ fn fmt_bytes(b: u64) -> String {
         format!("{:.2} KiB", f / KIB)
     } else {
         format!("{b} B")
+    }
+}
+
+fn make_maintenance_progress_reporter() -> impl FnMut(&str, usize, Option<usize>) {
+    let mut previous: Option<(String, usize, Option<usize>)> = None;
+    let mut last_update = Instant::now();
+    move |phase, completed, total| {
+        let same = previous.as_ref().is_some_and(|(p, _, _)| p == phase);
+        if previous
+            .as_ref()
+            .is_some_and(|(p, c, t)| p == phase && *c == completed && *t == total)
+        {
+            return;
+        }
+        if same && total != Some(completed) && last_update.elapsed().as_millis() < 500 {
+            return;
+        }
+        println!(
+            "CAS_PROGRESS {}",
+            serde_json::json!({"phase":phase,"completed":completed,"total":total})
+        );
+        let _ = std::io::stdout().flush();
+        previous = Some((phase.to_string(), completed, total));
+        last_update = Instant::now();
     }
 }
 
@@ -341,6 +382,8 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
             store: store_path,
             deep,
             rebuild_refs,
+            snapshots_stdin,
+            progress_json,
         } => {
             let store = LocalCasStore::open(&store_path)?;
             if rebuild_refs {
@@ -350,10 +393,36 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                     refs.snapshots.len()
                 );
             }
+            let snapshots: Option<Vec<String>> = if snapshots_stdin {
+                Some(serde_json::from_reader(std::io::stdin().lock())?)
+            } else {
+                None
+            };
             let mut report_progress = make_progress_reporter("Verifying");
-            let report = fsck_with_progress(&store, deep, |phase, done, total| {
-                report_progress(done, total, phase);
-            })?;
+            let mut structured = make_maintenance_progress_reporter();
+            let mut report_update = |phase: &str, done, total| {
+                if progress_json {
+                    structured(
+                        &format!("verify.{}", phase.replace(' ', "_")),
+                        done,
+                        if phase.starts_with("scan ")
+                            || (snapshots_stdin && phase == "recipes" && total == 0)
+                        {
+                            None
+                        } else {
+                            Some(total)
+                        },
+                    );
+                } else {
+                    report_progress(done, total, phase);
+                }
+            };
+            let report = match snapshots {
+                Some(hashes) => {
+                    fsck_snapshots_with_progress(&store, deep, &hashes, &mut report_update)?
+                }
+                None => fsck_with_progress(&store, deep, &mut report_update)?,
+            };
             println!(
                 "Verified {} trees, {} recipes, {} objects, {} delta chains ({} deep-reconstructed).",
                 report.trees_checked,
@@ -374,9 +443,17 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                 );
             }
         }
-        CasCommands::Gc { store: store_path } => {
+        CasCommands::Gc {
+            store: store_path,
+            progress_json,
+        } => {
             let store = LocalCasStore::open(&store_path)?;
-            let report = gc(&store)?;
+            let mut structured = make_maintenance_progress_reporter();
+            let report = gc_with_progress(&store, |phase, completed, total| {
+                if progress_json {
+                    structured(&format!("gc.{phase}"), completed, total);
+                }
+            })?;
             println!(
                 "GC complete: {} live trees, {} live recipes, {} live objects; removed {} recipes and {} objects ({} reclaimed).",
                 report.live_trees,
@@ -393,8 +470,15 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
             level,
             dry_run,
             no_gc,
+            snapshots_stdin,
+            progress_json,
         } => {
             let start = Instant::now();
+            let snapshots: Option<Vec<String>> = if snapshots_stdin {
+                Some(serde_json::from_reader(std::io::stdin().lock())?)
+            } else {
+                None
+            };
             let store = LocalCasStore::open(&store_path)?;
             let cfg = RepackConfig {
                 max_delta_depth: max_depth,
@@ -406,7 +490,23 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
             let is_tty = std::io::stdout().is_terminal();
             let mut last_pct: usize = usize::MAX;
             let mut last_phase = String::new();
-            let report = repack_with_progress(&store, &cfg, |phase, done, total| {
+            let mut structured = make_maintenance_progress_reporter();
+            let mut report_update = |phase: &str, done, total| {
+                if progress_json {
+                    if phase == "gc" {
+                        return;
+                    }
+                    let phase = if let Some(index) = phase.strip_prefix("index.") {
+                        format!("repack.{index}")
+                    } else if phase.starts_with("gc.") {
+                        phase.to_string()
+                    } else {
+                        format!("repack.{phase}")
+                    };
+                    let unknown = phase.contains("scan_") || phase.ends_with("clean_temporary");
+                    structured(&phase, done, if unknown { None } else { Some(total) });
+                    return;
+                }
                 let pct = if total == 0 {
                     100
                 } else {
@@ -422,7 +522,13 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
                         println!("Repack [{phase}] {done}/{total} ({pct}%)");
                     }
                 }
-            })?;
+            };
+            let report = match snapshots {
+                Some(hashes) => {
+                    repack_snapshots_with_progress(&store, &cfg, &hashes, &mut report_update)?
+                }
+                None => repack_with_progress(&store, &cfg, &mut report_update)?,
+            };
             if is_tty {
                 println!();
             }

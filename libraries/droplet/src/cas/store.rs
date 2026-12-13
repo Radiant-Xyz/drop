@@ -398,6 +398,13 @@ impl LocalCasStore {
 
     /// List all recipe file hashes present on disk under `recipes/`.
     pub fn list_recipe_hashes(&self) -> Result<Vec<(String, PathBuf, u64)>> {
+        self.list_recipe_hashes_with_progress(|_| {})
+    }
+
+    pub fn list_recipe_hashes_with_progress<F: FnMut(usize)>(
+        &self,
+        mut on_progress: F,
+    ) -> Result<Vec<(String, PathBuf, u64)>> {
         let mut out = Vec::new();
         let recipes_dir = self.root.join("recipes");
         if !recipes_dir.is_dir() {
@@ -415,6 +422,7 @@ impl LocalCasStore {
                     if validate_hash(stem).is_ok() {
                         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                         out.push((stem.to_string(), entry.into_path(), size));
+                        on_progress(out.len());
                     }
                 }
             }
@@ -425,6 +433,13 @@ impl LocalCasStore {
 
     /// List all object hashes present on disk under `objects/`.
     pub fn list_object_hashes(&self) -> Result<Vec<(String, PathBuf, u64)>> {
+        self.list_object_hashes_with_progress(|_| {})
+    }
+
+    pub fn list_object_hashes_with_progress<F: FnMut(usize)>(
+        &self,
+        mut on_progress: F,
+    ) -> Result<Vec<(String, PathBuf, u64)>> {
         let mut out = Vec::new();
         let objects_dir = self.root.join("objects");
         if !objects_dir.is_dir() {
@@ -441,6 +456,7 @@ impl LocalCasStore {
                 if validate_hash(name).is_ok() {
                     let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     out.push((name.to_string(), entry.into_path(), size));
+                    on_progress(out.len());
                 }
             }
         }
@@ -534,21 +550,37 @@ impl LocalCasStore {
     /// Build an in-memory lookup index of all known recipes, latest path mappings,
     /// and MinHash similarity sketches across the CAS.
     pub fn build_file_index(&self) -> Result<CasFileIndex> {
+        self.build_file_index_with_progress(|_, _, _| {})
+    }
+
+    pub fn build_file_index_with_progress<F>(&self, mut on_progress: F) -> Result<CasFileIndex>
+    where
+        F: FnMut(&str, usize, Option<usize>),
+    {
         let mut by_file_hash: HashMap<String, FileRecipeRecord> = HashMap::new();
         let mut sketch_index = SketchIndex::default();
 
-        for (file_hash, _, _) in self.list_recipe_hashes()? {
+        on_progress("scan_recipes", 0, None);
+        let recipes =
+            self.list_recipe_hashes_with_progress(|done| on_progress("scan_recipes", done, None))?;
+        let total = recipes.len();
+        on_progress("read_recipes", 0, Some(total));
+        for (index, (file_hash, _, _)) in recipes.into_iter().enumerate() {
             if let Ok(rec) = self.get_recipe(&file_hash) {
                 if let Some(sketch) = &rec.sketch {
                     sketch_index.insert(&rec.file_hash, sketch);
                 }
                 by_file_hash.insert(rec.file_hash.clone(), rec);
             }
+            on_progress("read_recipes", index + 1, Some(total));
         }
 
         let refs = self.load_refs().unwrap_or_default();
         let mut by_path_ts: BTreeMap<String, (i64, String)> = BTreeMap::new();
-        for thash in self.list_tree_hashes()? {
+        let trees = self.list_tree_hashes()?;
+        let total = trees.len();
+        on_progress("index_trees", 0, Some(total));
+        for (index, thash) in trees.into_iter().enumerate() {
             if let Ok(tree) = self.get_tree(&thash) {
                 let ts = refs
                     .snapshots
@@ -565,8 +597,10 @@ impl LocalCasStore {
                     }
                 }
             }
+            on_progress("index_trees", index + 1, Some(total));
         }
 
+        on_progress("index_trees", total, Some(total));
         Ok(CasFileIndex {
             by_file_hash,
             by_path: by_path_ts.into_iter().map(|(k, (_, h))| (k, h)).collect(),

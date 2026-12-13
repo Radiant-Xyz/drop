@@ -60,3 +60,39 @@ python3 -c 'import getpass,json,sys; json.dump(getpass.getpass("Archive password
 The CLI's explicit `--track` option still advances a track; omit it when no head
 change is intended. For existing tracks, web uploads expose promotion as a
 separate, default-off choice alongside track membership.
+
+## CAS maintenance progress
+
+`downpour cas gc --store ./cas --progress-json` emits newline-delimited
+`CAS_PROGRESS ` records containing `phase`, `completed`, and `total`. A `null`
+total means the phase is discovering files, so only the measured count is known.
+Known totals describe the current phase. The server maps measured phase work into
+a declared stage plan for overall task progress; the UI labels both overall
+completion and stage X of N. This is completion in stage units, not an ETA or a
+claim that every stage takes the same amount of time.
+Normal CLI output remains unchanged when the flag is omitted.
+
+The web task displays those server-generated counts, followed by object/recipe
+statistics and cache persistence. It only reports success after both operations
+finish. Progress records remain in the structured task logs for reconnects and
+historical task views. Legacy task logs continue to display their recorded bar.
+
+To verify selected snapshots and their required shared objects/delta bases, pass a
+JSON array of full tree hashes through standard input:
+
+```sh
+printf '%s' '["<64-character-tree-hash>"]' | downpour cas verify --store ./cas --snapshots-stdin --deep --progress-json
+```
+
+An empty array verifies nothing. Invalid selections fail; they never fall back to
+checking the whole store. Omit `--snapshots-stdin` for the whole-store scrub,
+including unrelated and unreferenced objects. Selected snapshots cannot be
+combined with `--rebuild-refs`.
+
+Scoped optimization uses the same JSON snapshot selection with
+`repack --snapshots-stdin --no-gc`. It modifies only selected snapshot recipes,
+protects existing delta bases and leaves collection to an explicit maintenance
+operation. Recipe records are shared by content hash, so their storage changes
+apply to every snapshot using that recipe. Pool-wide metadata is still indexed to
+check dependencies outside the selection. Without the selection flag, the CLI
+continues to optimize the whole store.
