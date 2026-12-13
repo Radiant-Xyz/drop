@@ -508,7 +508,6 @@ export class PCGamingWikiProvider implements MetadataProvider {
     context?: TaskRunContext,
   ): Promise<GameMetadata> {
     context?.logger.info("Using PCGamingWiki provider");
-    context?.progress(0);
 
     const searchParams = new URLSearchParams({
       action: "cargoquery",
@@ -546,8 +545,6 @@ export class PCGamingWikiProvider implements MetadataProvider {
       }
     }
 
-    context?.progress(40);
-
     const developers: CompanyModel[] = [];
     if (game.Developers !== null) {
       context?.logger.info("Found developers, importing...");
@@ -563,8 +560,6 @@ export class PCGamingWikiProvider implements MetadataProvider {
         developers.push(res);
       }
     }
-
-    context?.progress(80);
 
     const icon = createObject(
       game["Cover URL"] !== null
@@ -597,7 +592,6 @@ export class PCGamingWikiProvider implements MetadataProvider {
     };
 
     context?.logger.info("PCGamingWiki provider finished.");
-    context?.progress(100);
 
     return metadata;
   }

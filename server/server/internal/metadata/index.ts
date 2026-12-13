@@ -1,3 +1,4 @@
+import { taskStages } from "../tasks/progress";
 import type { Prisma } from "~/prisma/client/client";
 import type { GameType } from "~/prisma/client/enums";
 import { MetadataSource } from "~/prisma/client/enums";
@@ -16,7 +17,7 @@ import { ObjectTransactionalHandler } from "../objects/transactional";
 import { PriorityListIndexed } from "../utils/prioritylist";
 import { systemConfig } from "../config/sys-conf";
 import type { TaskRunContext } from "../tasks";
-import taskHandler, { wrapTaskContext } from "../tasks";
+import taskHandler from "../tasks";
 import { randomUUID } from "crypto";
 import { fuzzy } from "fast-fuzzy";
 import { logger } from "~/server/internal/logging";
@@ -224,19 +225,20 @@ export class MetadataHandler {
       taskGroup: "import:game",
       acls: ["system:import:game:read"],
       async run(context) {
-        const { progress, logger } = context;
+        const { logger } = context;
 
-        progress(0);
+        const stages = taskStages(context, [
+          "Fetching metadata",
+          "Importing media objects",
+          "Saving game",
+        ]);
+        stages.start("Fetching metadata");
 
         const [createObject, pullObjects, dumpObjects] =
           metadataHandler.objectHandler.new(
             {},
             ["internal:read"],
-            wrapTaskContext(context, {
-              min: 60,
-              max: 95,
-              prefix: "[object import] ",
-            }),
+            stages.context("Importing media objects"),
           );
 
         const companyLookupCache: {
@@ -260,25 +262,23 @@ export class MetadataHandler {
               },
               createObject,
             },
-            wrapTaskContext(context, {
-              min: 0,
-              max: 60,
-              prefix: "[metadata import] ",
-            }),
+            stages.context("Fetching metadata"),
           );
         } catch (e) {
           dumpObjects();
           throw e;
         }
 
-        context?.progress(60);
+        stages.complete("Fetching metadata");
+        stages.start("Importing media objects");
 
         logger.info(`Successfully fetched all metadata.`);
         logger.info(`Importing objects...`);
 
         await pullObjects();
 
-        progress(95);
+        stages.complete("Importing media objects");
+        stages.start("Saving game");
 
         await prisma.game.create({
           data: {
@@ -324,7 +324,7 @@ export class MetadataHandler {
         });
 
         logger.info(`Finished game import.`);
-        progress(100);
+        stages.complete("Saving game");
 
         context.addAction(`View Game:/admin/library/${gameId}`);
       },

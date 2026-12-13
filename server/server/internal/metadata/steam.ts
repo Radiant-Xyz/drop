@@ -272,7 +272,6 @@ export class SteamProvider implements MetadataProvider {
     context?: TaskRunContext,
   ): Promise<GameMetadata> {
     context?.logger.info(`Starting Steam metadata fetch for game ID: ${id}`);
-    context?.progress(0);
 
     context?.logger.info("Fetching game details from Steam API...");
     const response = await this._fetchGameDetails([id], {
@@ -293,7 +292,6 @@ export class SteamProvider implements MetadataProvider {
     const currentGame = response[0] as SteamAppDetailsLarge;
 
     context?.logger.info(`Found game: "${currentGame.name}" on Steam`);
-    context?.progress(10);
 
     context?.logger.info("Processing game images and assets...");
     const { icon, cover, banner, images } = this._processImages(
@@ -314,8 +312,6 @@ export class SteamProvider implements MetadataProvider {
       );
     }
 
-    context?.progress(60);
-
     context?.logger.info(
       `Fetching tags from Steam (${currentGame.tagids?.length || 0} tags to process)...`,
     );
@@ -324,7 +320,6 @@ export class SteamProvider implements MetadataProvider {
     context?.logger.info(
       `Successfully fetched ${tags.length} tags: ${tags.slice(0, 5).join(", ")}${tags.length > 5 ? "..." : ""}`,
     );
-    context?.progress(70);
 
     context?.logger.info("Processing publishers and developers...");
     const storePage = await $fetch<string>(
@@ -395,7 +390,6 @@ export class SteamProvider implements MetadataProvider {
     context?.logger.info(
       `Company processing complete: ${publishers.length} publishers, ${developers.length} developers`,
     );
-    context?.progress(80);
 
     context?.logger.info("Fetching detailed description and reviews...");
     const webAppDetails = (await this._getWebAppDetails(
@@ -421,8 +415,6 @@ export class SteamProvider implements MetadataProvider {
       context?.logger.info("Using fallback description from basic game info");
       description = currentGame.full_description ?? "";
     }
-
-    context?.progress(90);
 
     context?.logger.info("Processing review ratings...");
     const reviews = [
@@ -467,7 +459,6 @@ export class SteamProvider implements MetadataProvider {
     context?.logger.info(
       `Review processing complete: ${reviews.length} rating sources found`,
     );
-    context?.progress(100);
 
     context?.logger.info("Steam metadata fetch completed successfully!");
 
@@ -730,7 +721,6 @@ export class SteamProvider implements MetadataProvider {
     }
 
     const icon = createObject(iconRaw);
-    context?.progress(20);
 
     context?.logger.info("Processing game cover art...");
     let coverRaw;
@@ -749,7 +739,6 @@ export class SteamProvider implements MetadataProvider {
     }
 
     const cover = createObject(coverRaw);
-    context?.progress(30);
 
     context?.logger.info("Processing game banner...");
     let bannerRaw;
@@ -762,7 +751,6 @@ export class SteamProvider implements MetadataProvider {
     }
 
     const banner = createObject(bannerRaw);
-    context?.progress(40);
 
     const images = [cover, banner];
 
@@ -780,7 +768,6 @@ export class SteamProvider implements MetadataProvider {
     context?.logger.info(
       `Image processing complete: icon, cover, banner and ${screenshots.length} screenshots`,
     );
-    context?.progress(50);
 
     return { icon, cover, banner, images };
   }

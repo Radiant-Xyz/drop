@@ -263,8 +263,6 @@ export class GiantBombProvider implements MetadataProvider {
       }
     }
 
-    context?.progress(35);
-
     const developers: CompanyModel[] = [];
     if (gameData.developers) {
       for (const dev of gameData.developers) {
@@ -280,8 +278,6 @@ export class GiantBombProvider implements MetadataProvider {
       }
     }
 
-    context?.progress(70);
-
     const icon = createObject(gameData.image.icon_url);
     const banner = createObject(gameData.image.screen_large_url);
 
@@ -294,8 +290,6 @@ export class GiantBombProvider implements MetadataProvider {
     const releaseDate = gameData.original_release_date
       ? DateTime.fromISO(gameData.original_release_date).toJSDate()
       : new Date();
-
-    context?.progress(85);
 
     const reviews: GameMetadataRating[] = [];
     if (gameData.reviews) {
@@ -375,7 +369,6 @@ export class GiantBombProvider implements MetadataProvider {
     };
 
     context?.logger.info("GiantBomb provider finished.");
-    context?.progress(100);
 
     return metadata;
   }
