@@ -63,6 +63,9 @@ pub struct ProcessHandlerOption {
 }
 
 impl ProcessManager<'_> {
+    pub fn is_game_running(&self, game_id: &str) -> bool {
+        self.processes.contains_key(game_id)
+    }
     pub fn new(app_handle: AppHandle) -> Self {
         let log_output_dir = DATA_ROOT_DIR.join("logs");
 
@@ -330,6 +333,12 @@ impl ProcessManager<'_> {
         }
 
         let mut db_lock = borrow_db_mut_checked();
+
+        if db_lock.applications.transient_statuses.iter().any(|(meta, status)| {
+            meta.id == game_id && meta.version.starts_with("cas:") && !matches!(status, ApplicationTransientStatus::Running {})
+        }) {
+            return Err(ProcessError::FailedLaunch("The installation is busy; wait for its current operation to finish".into()));
+        }
 
         let meta = db_lock
             .applications

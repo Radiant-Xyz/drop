@@ -11,6 +11,8 @@ mod confined;
 pub use confined::Root;
 mod state;
 pub use state::{read_state, update_state};
+mod ownership;
+pub use ownership::{InstallationLease, install_directory_name};
 
 pub const BACKUPS: &str = ".drop-cas-backups";
 pub const INSTALLED_TREE: &str = ".drop-cas-tree.json";

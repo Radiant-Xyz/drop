@@ -174,10 +174,47 @@ struct CasActiveDownload {
     last_emit: Instant,
     phase_base_bytes: u64,
     is_checking: bool,
+    completed: tokio::sync::watch::Receiver<bool>,
 }
 
 static CAS_ACTIVE_DOWNLOADS: LazyLock<Mutex<HashMap<String, CasActiveDownload>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static CAS_UNINSTALLING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct UninstallGuard(String);
+impl Drop for UninstallGuard {
+    fn drop(&mut self) { CAS_UNINSTALLING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0); }
+}
+
+fn reserve_cas_destination(game_id: &str, path: &Path) -> Result<cas_install::InstallationLease> {
+    let installs = load_cas_installs()?;
+    let pending = load_cas_pending()?;
+    let canonical = fs::canonicalize(path).ok();
+    if let Some(target) = &canonical {
+        let application_data = fs::canonicalize(DATA_ROOT_DIR.as_path())?;
+        if application_data.starts_with(target) { bail!("The installation must not contain Drop's application data"); }
+    }
+    let shared = |other: &str| {
+        let other = Path::new(other);
+        other.starts_with(path) || path.starts_with(other) || canonical.as_ref().is_some_and(|target| fs::canonicalize(other).is_ok_and(|candidate| candidate.starts_with(target) || target.starts_with(candidate)))
+    };
+    if installs.iter().any(|(id, rec)| id != game_id && shared(&rec.install_dir)) || pending.iter().any(|(id, rec)| id != game_id && shared(&rec.dest_dir)) {
+        bail!("This installation directory is also registered to another game; its files were preserved");
+    }
+    if borrow_db_checked().applications.game_statuses.iter().any(|(id, status)| {
+        id != game_id && matches!(status, GameDownloadStatus::Installed { install_dir, .. } if shared(install_dir))
+    }) { bail!("This directory is registered to another installed game"); }
+    let previous = installs.get(game_id).map(|rec| rec.tree_hash.as_str());
+    cas_install::InstallationLease::acquire(path, game_id, previous, pending.contains_key(game_id))
+}
+
+fn clear_cas_transient(game_id: &str, uninstall: bool) {
+    let mut db = borrow_db_mut_checked();
+    db.applications.transient_statuses.retain(|meta, status| {
+        meta.id != game_id || meta.version != cas_version_id(game_id) || matches!(status, ApplicationTransientStatus::Running {}) || (!uninstall && matches!(status, ApplicationTransientStatus::Uninstalling {}))
+    });
+}
 
 static CAS_LAST_ERRORS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -249,24 +286,6 @@ fn update_cas_installs<T>(update: impl FnOnce(&mut HashMap<String, CasInstalledR
     cas_install::update_state(&cas_installs_path(), update)
 }
 
-fn sanitize_dir_name(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "game".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
 
 fn current_cas_queue_entries() -> Vec<CasQueueEntry> {
     let guard = CAS_ACTIVE_DOWNLOADS
@@ -408,6 +427,11 @@ fn emit_cas_transient_status(
     game_id: &str,
     transient: ApplicationTransientStatus,
 ) {
+    {
+        let mut db = borrow_db_mut_checked();
+        let meta = DownloadableMetadata::new(game_id.to_owned(), cas_version_id(game_id), Platform::HOST, DownloadType::Game);
+        db.applications.transient_statuses.insert(meta, transient.clone());
+    }
     let _ = app.emit(
         &format!("update_game/{game_id}"),
         GameStatusEventPayload {
@@ -611,7 +635,6 @@ pub async fn start_cas_download(
 
     let installs = load_cas_installs().map_err(|error| error.to_string())?;
     let dest_dir = if let Some(existing) = installs.get(&game_id)
-        && Path::new(&existing.install_dir).exists()
     {
         PathBuf::from(&existing.install_dir)
     } else if let Some(pending) = load_cas_pending().map_err(|error| error.to_string())?.get(&game_id) {
@@ -624,11 +647,10 @@ pub async fn start_cas_download(
         let idx = install_dir_index.unwrap_or(0);
         let base = base_dirs
             .get(idx)
-            .or_else(|| base_dirs.first())
             .ok_or_else(|| {
                 "No install directory configured. Add one in Settings → Downloads.".to_string()
             })?;
-        base.join(sanitize_dir_name(&game_name))
+        base.join(cas_install::install_directory_name(&game_name, &game_id))
     };
 
     spawn_cas_download(
@@ -651,6 +673,11 @@ fn spawn_cas_download(
     ref_name: String,
     dest_dir: PathBuf,
 ) -> Result<()> {
+    let processes = process::PROCESS_MANAGER.lock();
+    if processes.is_game_running(&game_id) { bail!("Close the game before updating or changing tracks"); }
+    if CAS_UNINSTALLING.lock().unwrap_or_else(|e| e.into_inner()).contains(&game_id) { bail!("Wait for the current uninstallation to finish"); }
+    let destination = reserve_cas_destination(&game_id, &dest_dir)?;
+    let (completed, completion) = tokio::sync::watch::channel(false);
     let dest_str = dest_dir.to_string_lossy().to_string();
     let was_installed = load_cas_installs()?.get(&game_id).is_some_and(|record| Path::new(&record.install_dir).exists());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -681,7 +708,7 @@ fn spawn_cas_download(
         })?;
         guard.insert(game_id.clone(), CasActiveDownload {
             cancel: cancel.clone(), entry: initial_entry, started_at: Instant::now(),
-            last_emit: Instant::now() - Duration::from_secs(1), phase_base_bytes: 0, is_checking: true,
+            last_emit: Instant::now() - Duration::from_secs(1), phase_base_bytes: 0, is_checking: true, completed: completion,
         });
     }
     CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).remove(&game_id);
@@ -691,9 +718,10 @@ fn spawn_cas_download(
         if was_installed { ApplicationTransientStatus::Updating { version_id: tree_hash.clone() } }
         else { ApplicationTransientStatus::Downloading { version_id: tree_hash.clone() } });
 
+    drop(processes);
     tokio::spawn(async move {
         let result: Result<()> = async {
-            cas_patch_game_inner(&app_handle, &game_id, &tree_hash, &dest_dir, Some(cancel.clone())).await?;
+            cas_patch_game_inner(&app_handle, &game_id, &tree_hash, &destination.root, Some(cancel.clone())).await?;
             let rec = CasInstalledRecord {
                 install_dir: dest_str, tree_hash: tree_hash.clone(), ref_kind, ref_name,
                 updated_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -710,13 +738,16 @@ fn spawn_cas_download(
                 if let Err(cleanup) = remove_cas_pending(&game_id) {
                     CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).insert(game_id.clone(), format!("{cleanup:#}"));
                 }
-                if let Ok(root) = cas_install::Root::open(&dest_dir) { let _ = root.remove_dir_all(&dest_dir.join(STAGING_DIR_NAME)); }
+                let _ = destination.root.remove_dir_all(&dest_dir.join(STAGING_DIR_NAME));
             } else {
                 // Keep the durable pending entry even when registry publication fails.
                 CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).insert(game_id.clone(), format!("{error:#}"));
             }
             restore_persisted_cas_status(&app_handle, &game_id);
         }
+        clear_cas_transient(&game_id, false);
+        drop(destination);
+        completed.send_replace(true);
         CAS_ACTIVE_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner()).remove(&game_id);
         emit_cas_queue(&app_handle, 0.0, 0.0);
         emit_cas_game_state(&app_handle, &game_id);
@@ -724,28 +755,60 @@ fn spawn_cas_download(
     Ok(())
 }
 
+async fn wait_for_cas_cleanup(completion: Option<tokio::sync::watch::Receiver<bool>>) -> Result<()> {
+    if let Some(mut completion) = completion {
+        completion.wait_for(|done| *done).await.context("The downloader stopped without confirming cleanup; no installation files were removed")?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn uninstall_cas_game(app_handle: AppHandle, game_id: String) -> Result<(), String> {
-    cancel_cas_download(&game_id);
-    remove_cas_pending(&game_id).map_err(|error| error.to_string())?;
-    let installs = load_cas_installs().map_err(|error| error.to_string())?;
-    if let Some(rec) = installs.get(&game_id) {
-        let p = PathBuf::from(&rec.install_dir);
-        if p.exists() {
-            fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
-        }
-        update_cas_installs(|map| { map.remove(&game_id); Ok(()) }).map_err(|error| error.to_string())?;
-    }
     {
-        let mut db = borrow_db_mut_checked();
-        db.applications.installed_game_version.remove(&game_id);
-        db.applications
-            .game_versions
-            .remove(&cas_version_id(&game_id));
+        let processes = process::PROCESS_MANAGER.lock();
+        if processes.is_game_running(&game_id) { return Err("Close the game before uninstalling".into()); }
+        if !CAS_UNINSTALLING.lock().unwrap_or_else(|e| e.into_inner()).insert(game_id.clone()) { return Err("Uninstallation is already running".into()); }
+        emit_cas_transient_status(&app_handle, &game_id, ApplicationTransientStatus::Uninstalling {});
     }
-    sync_cas_game_status(&app_handle, &game_id, GameDownloadStatus::Remote {}, None);
+    let _operation = UninstallGuard(game_id.clone());
+    let result: Result<()> = async {
+        let completion = {
+            let active = CAS_ACTIVE_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+            active.get(&game_id).map(|download| {
+                download.cancel.store(true, Ordering::Relaxed);
+                download.completed.clone()
+            })
+        };
+        wait_for_cas_cleanup(completion).await?;
+        let destination = {
+            let processes = process::PROCESS_MANAGER.lock();
+            if processes.is_game_running(&game_id) { bail!("Close the game before uninstalling"); }
+            emit_cas_transient_status(&app_handle, &game_id, ApplicationTransientStatus::Uninstalling {});
+            let installs = load_cas_installs()?;
+            if let Some(record) = installs.get(&game_id) {
+                let path = Path::new(&record.install_dir);
+                if path.exists() { Some(reserve_cas_destination(&game_id, path)?) } else { None }
+            } else { None }
+        };
+        let id = game_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _removal_lease = destination.map(|destination| destination.remove()).transpose()?;
+            update_cas_installs(|installs| { installs.remove(&id); Ok(()) })?;
+            remove_cas_pending(&id)?;
+            Ok(())
+        }).await.context("Uninstallation worker failed")??;
+        {
+            let mut db = borrow_db_mut_checked();
+            db.applications.installed_game_version.remove(&game_id);
+            db.applications.game_versions.remove(&cas_version_id(&game_id));
+        }
+        sync_cas_game_status(&app_handle, &game_id, GameDownloadStatus::Remote {}, None);
+        Ok(())
+    }.await;
+    clear_cas_transient(&game_id, true);
+    if result.is_err() { restore_persisted_cas_status(&app_handle, &game_id); }
     emit_cas_game_state(&app_handle, &game_id);
-    Ok(())
+    result.map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -874,9 +937,18 @@ pub async fn cas_patch_game(
     tree_hash: String,
     install_dir: String,
 ) -> Result<CasPatchResult, String> {
-    cas_patch_game_inner(&app_handle, &game_id, &tree_hash, Path::new(&install_dir), None)
-        .await
-        .map_err(|e| e.to_string())
+    let destination = {
+        let processes = process::PROCESS_MANAGER.lock();
+        if processes.is_game_running(&game_id) { return Err("Close the game before updating".into()); }
+        if CAS_UNINSTALLING.lock().unwrap_or_else(|e| e.into_inner()).contains(&game_id) { return Err("Uninstallation is still running".into()); }
+        let destination = reserve_cas_destination(&game_id, Path::new(&install_dir)).map_err(|error| error.to_string())?;
+        emit_cas_transient_status(&app_handle, &game_id, ApplicationTransientStatus::Updating { version_id: tree_hash.clone() });
+        destination
+    };
+    let result = cas_patch_game_inner(&app_handle, &game_id, &tree_hash, &destination.root, None).await;
+    clear_cas_transient(&game_id, false);
+    restore_persisted_cas_status(&app_handle, &game_id);
+    result.map_err(|error| error.to_string())
 }
 
 fn blake3_hex(data: &[u8]) -> String {
@@ -1225,15 +1297,14 @@ async fn cas_patch_game_inner(
     app_handle: &AppHandle,
     game_id: &str,
     tree_hash: &str,
-    dest_dir: &Path,
+    filesys: &cas_install::Root,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<CasPatchResult> {
     let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
     if is_cancelled() {
         bail!("Download cancelled");
     }
-    fs::create_dir_all(dest_dir)?;
-    let filesys = cas_install::Root::open(dest_dir)?;
+    let dest_dir = filesys.path();
     let staging_dir = dest_dir.join(STAGING_DIR_NAME);
     // Preserve existing verified staged files so interrupted downloads resume!
     filesys.create_dir_all(&staging_dir)?;
@@ -1766,4 +1837,27 @@ async fn cas_patch_game_inner(
     let _ = filesys.remove_dir_all(&staging_dir);
 
     Ok(stats)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn uninstall_waits_for_confirmed_cleanup_and_observes_prior_completion() {
+        let (finished, waiting) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(wait_for_cas_cleanup(Some(waiting.clone())));
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        finished.send_replace(true);
+        task.await.unwrap().unwrap();
+        wait_for_cas_cleanup(Some(waiting)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_downloader_cannot_authorize_destructive_cleanup() {
+        let (finished, waiting) = tokio::sync::watch::channel(false);
+        drop(finished);
+        assert!(wait_for_cas_cleanup(Some(waiting)).await.is_err());
+    }
 }

@@ -54,6 +54,7 @@ where
         .with_context(|| format!("failed to create destination dir {}", dest_dir.display()))?;
 
     let filesys = cas_install::Root::open(dest_dir)?;
+    let _lease = filesys.lock_install()?;
     let staging_dir = dest_dir.join(STAGING_DIR_NAME);
     if staging_dir.exists() {
         filesys.remove_dir_all(&staging_dir)?;

@@ -26,6 +26,28 @@ impl Root {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    pub fn entries(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        self.directory
+            .entries()?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect()
+    }
+    pub fn lock_install(&self) -> anyhow::Result<fs::File> {
+        // Keep the lock outside the game directory so Windows can remove the
+        // installation while its operation still owns the lease. Persistent lock
+        // files must not be unlinked while another process could be waiting.
+        let canonical = fs::canonicalize(&self.path)?;
+        let parent = canonical
+            .parent()
+            .ok_or_else(|| io::Error::other("Cannot own a filesystem root"))?;
+        let parent_root = Root::open(parent)?;
+        let identity = blake3::hash(canonical.as_os_str().as_encoded_bytes());
+        let lock = parent_root.open_lock(&parent.join(format!(".drop-cas-lock-{identity}")))?;
+        lock.try_lock().map_err(|error| {
+            anyhow::anyhow!("Another installation operation is using this directory: {error}")
+        })?;
+        Ok(lock)
+    }
     fn relative(&self, path: &Path) -> io::Result<PathBuf> {
         let relative = path
             .strip_prefix(&self.path)
@@ -167,6 +189,9 @@ impl Root {
         let owned = dir.open_dir_nofollow(&name)?;
         drop(owned);
         dir.remove_dir_all(name)
+    }
+    pub fn remove_owned(self) -> io::Result<()> {
+        self.directory.remove_open_dir_all()
     }
     pub fn set_permissions(&self, path: &Path, permissions: fs::Permissions) -> io::Result<()> {
         self.open_file(path)?.set_permissions(permissions)
