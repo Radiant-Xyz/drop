@@ -1709,3 +1709,23 @@ fn gc_missing_live_recipe_fails_before_deleting_any_objects() {
         assert!(store.get_object(&object).is_ok());
     }
 }
+
+#[test]
+fn storage_generation_is_durable_and_changes_on_each_transition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = LocalCasStore::open(tmp.path()).unwrap();
+    store.mark_storage_generation(true).unwrap();
+    let first: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(tmp.path().join(".storage-generation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first["active"], true);
+    store.mark_storage_generation(false).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(tmp.path().join(".storage-generation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(second["active"], false);
+    assert_ne!(first["generation"], second["generation"]);
+    assert_eq!(second["version"], 1);
+}
