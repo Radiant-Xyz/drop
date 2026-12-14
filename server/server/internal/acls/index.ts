@@ -2,6 +2,7 @@ import { APITokenMode } from "~/prisma/client/enums";
 import prisma from "../db/database";
 import sessionHandler from "../session";
 import type { MinimumRequestObject } from "~/server/h3";
+import { tokenGlobalACLs } from "./token-acls";
 
 export const userACLs = [
   "read",
@@ -264,7 +265,7 @@ class ACLManager {
         where: { token: authorizationToken },
       });
       if (!token) return undefined;
-      return token.acls as GlobalACL[];
+      return tokenGlobalACLs(token) as GlobalACL[];
     }
 
     const user = await prisma.user.findUnique({
