@@ -109,7 +109,7 @@ impl LocalCasStore {
 
     /// Advisory ownership shared by the managed server session and standalone CLI.
     /// Keep the returned file alive through filesystem and database publication.
-    pub fn lock_writer(&self, wait: bool) -> Result<File> {
+    pub fn lock_writer(&self, wait: bool) -> Result<cas_install::FileLock> {
         cas_install::Root::open(&self.root)?.lock_exclusive(wait)
     }
 

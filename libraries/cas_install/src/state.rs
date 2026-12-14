@@ -17,6 +17,7 @@ pub fn read_state<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     };
     let lock = root.open_lock(&path.with_extension("lock"))?;
     lock.lock_shared()?;
+    let _lease = super::FileLock::held(lock);
     read_unlocked(&root, path)
 }
 
@@ -43,6 +44,7 @@ where
     let root = Root::open(parent)?;
     let lock = root.open_lock(&path.with_extension("lock"))?;
     lock.lock()?;
+    let _lease = super::FileLock::held(lock);
     let mut state = read_unlocked(&root, path)?;
     let result = update(&mut state)?;
     let bytes = serde_json::to_vec_pretty(&state)?;

@@ -32,10 +32,10 @@ impl Root {
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect()
     }
-    pub fn lock_install(&self) -> anyhow::Result<fs::File> {
+    pub fn lock_install(&self) -> anyhow::Result<super::FileLock> {
         self.lock_exclusive(false)
     }
-    pub fn lock_exclusive(&self, wait: bool) -> anyhow::Result<fs::File> {
+    pub fn lock_exclusive(&self, wait: bool) -> anyhow::Result<super::FileLock> {
         // Keep the lock outside the game directory so Windows can remove the
         // installation while its operation still owns the lease. Persistent lock
         // files must not be unlinked while another process could be waiting.
@@ -53,7 +53,7 @@ impl Root {
                 anyhow::anyhow!("Another operation is using this directory: {error}")
             })?;
         }
-        Ok(lock)
+        Ok(super::FileLock::held(lock))
     }
     fn relative(&self, path: &Path) -> io::Result<PathBuf> {
         let relative = path
