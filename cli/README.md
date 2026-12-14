@@ -2,6 +2,21 @@
 
 The cli way to access Drop. Used for admin tasks that require local access, like uploading game content.
 
+## Player files during CAS updates
+
+Updates and track changes preserve files created by the game or player. Cleanup
+removes only unchanged files owned by the previous snapshot. Modified obsolete
+files and user directories remain in place.
+
+When a target snapshot replaces a locally modified file, or a first installation
+collides with an existing file, the installer first verifies and saves a backup
+under `<install>/.drop-cas-backups/<content-hash>/<original-relative-path>`.
+Updating stops if the backup cannot be created or verified. Backups remain across
+updates and rollbacks; restore a desired file manually after stopping the game.
+The target snapshot's managed files are still installed so its binaries remain
+consistent. Explicitly uninstalling an installation also removes its backup
+directory; copy any saves or backups you want to retain before uninstalling.
+
 ## Multipart CAS archives
 
 In the game editor, select every part of one archive together. Drop orders the

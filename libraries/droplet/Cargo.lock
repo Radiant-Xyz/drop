@@ -262,6 +262,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cas-install"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "droplet_types",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cbc"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -521,6 +532,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bzip2",
+ "cas-install",
  "droplet_types",
  "dyn-clone",
  "fastcdc",

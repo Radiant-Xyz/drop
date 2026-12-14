@@ -1,0 +1,12 @@
+[package]
+name = "cas-install"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1.8"
+droplet_types = { path = "../droplet_types" }
+serde_json = "1"
+tempfile = "3.19"

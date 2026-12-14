@@ -23,7 +23,6 @@ use remote::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_opener::OpenerExt;
-use walkdir::WalkDir;
 
 const OBJECT_MAGIC: &[u8; 4] = b"DCAS";
 const OBJECT_VERSION: u8 = 1;
@@ -125,6 +124,7 @@ pub struct CasPatchResult {
     pub files_reused_locally: usize,
     pub files_written: usize,
     pub files_removed: usize,
+    pub files_backed_up: usize,
     pub unchanged_bytes: u64,
     pub reused_local_bytes: u64,
     pub transferred_bytes: u64,
@@ -164,6 +164,7 @@ pub struct CasGameStateResponse {
     pub installed: Option<CasInstalledRecord>,
     pub active: Option<CasQueueEntry>,
     pub last_error: Option<String>,
+    pub player_backups_available: bool,
 }
 
 struct CasActiveDownload {
@@ -609,10 +610,14 @@ fn build_cas_game_state(game_id: &str) -> CasGameStateResponse {
         .unwrap_or_else(|e| e.into_inner())
         .get(game_id)
         .cloned();
+    let player_backups_available = installed.as_ref().is_some_and(|record| {
+        Path::new(&record.install_dir).join(cas_install::BACKUPS).is_dir()
+    });
     CasGameStateResponse {
         installed,
         active,
         last_error,
+        player_backups_available,
     }
 }
 
@@ -1379,6 +1384,7 @@ async fn cas_patch_game_inner(
         fetch_tree(game_id, tree_hash)
     })
     .await?;
+    cas_install::validate_tree(&target_tree)?;
     let total_raw_bytes: u64 = target_tree.files.iter().map(|f| f.size).sum();
 
     if let Some(active) = CAS_ACTIVE_DOWNLOADS
@@ -1399,10 +1405,9 @@ async fn cas_patch_game_inner(
     let mut local_by_hash: HashMap<String, PathBuf> = HashMap::new();
     let mut local_by_path_hash: HashMap<String, String> = HashMap::new();
 
-    if let Ok(prev_bytes) = fs::read(dest_dir.join(INSTALLED_TREE_FILE))
-        && let Ok(prev_tree) = serde_json::from_slice::<TreeManifest>(&prev_bytes)
-    {
-        for prev in prev_tree.files {
+    let installed_tree = cas_install::load_installed_tree(dest_dir)?;
+    if let Some(previous) = &installed_tree {
+        for prev in &previous.files {
             let full = dest_dir.join(&prev.path);
             if full.is_file()
                 && fs::metadata(&full).map(|m| m.len()).unwrap_or(0) == prev.size
@@ -1410,7 +1415,7 @@ async fn cas_patch_game_inner(
                 local_by_hash
                     .entry(prev.file_hash.clone())
                     .or_insert_with(|| full.clone());
-                local_by_path_hash.insert(prev.path, prev.file_hash);
+                local_by_path_hash.insert(prev.path.clone(), prev.file_hash.clone());
             }
         }
     }
@@ -1886,35 +1891,13 @@ async fn cas_patch_game_inner(
         #[cfg(not(unix))]
         let _ = executable;
 
-        if target_path.exists() {
-            fs::remove_file(&target_path)?;
-        }
-        fs::rename(&staged_path, &target_path)?;
-    }
-
-    // Remove stale files
-    let target_paths: HashSet<String> = target_tree
-        .files
-        .iter()
-        .filter_map(|f| normalize_rel_path(&f.path).ok())
-        .collect();
-    for entry in WalkDir::new(dest_dir).follow_links(false) {
-        let entry = entry?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let rel = entry.path().strip_prefix(dest_dir)?;
-        let rel_str = rel.to_string_lossy();
-        if rel_str.starts_with(STAGING_DIR_NAME) || rel_str == INSTALLED_TREE_FILE {
-            continue;
-        }
-        if let Ok(norm) = normalize_rel_path(&rel_str)
-            && !target_paths.contains(&norm)
-        {
-            fs::remove_file(entry.path())?;
-            stats.files_removed += 1;
+        let relative = target_path.strip_prefix(dest_dir)?.to_str().context("Non-UTF-8 install path")?;
+        if cas_install::replace_file(dest_dir, relative, &staged_path, installed_tree.as_ref())? {
+            stats.files_backed_up += 1;
+            log::info!("Preserved locally changed file in .drop-cas-backups: {relative}");
         }
     }
+    stats.files_removed = cas_install::remove_obsolete(dest_dir, installed_tree.as_ref(), &target_tree)?;
 
     // Persist `.drop-cas-tree.json` marker and clean up staging
     let marker_tmp = staging_dir.join(INSTALLED_TREE_FILE);

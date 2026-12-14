@@ -6,9 +6,60 @@ use droplet_types::{DeltaAlgo, FileRecipe, FileRecipeRecord};
 use tempfile::TempDir;
 
 use crate::cas::{
-    cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot, normalize_rel_path, probe_compression,
-    rebuild_refs_from_trees, IngestConfig, LocalCasStore,
+    IngestConfig, LocalCasStore, cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot,
+    normalize_rel_path, probe_compression, rebuild_refs_from_trees,
 };
+
+#[test]
+fn patch_preserves_user_files_and_modified_obsolete_files() {
+    let temp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(temp.path().join("store")).unwrap();
+    let source = temp.path().join("source");
+    let install = temp.path().join("install");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("game.bin"), b"version one").unwrap();
+    fs::write(source.join("obsolete.bin"), b"managed obsolete file").unwrap();
+    fs::write(source.join("settings.ini"), b"default settings").unwrap();
+    let config = IngestConfig::default();
+    let (first, _) = ingest_snapshot(&store, &source, &config, None, &[], |_, _, _| {}).unwrap();
+    fs::create_dir(&install).unwrap();
+    fs::write(
+        install.join("existing-save.sav"),
+        b"existing player progress",
+    )
+    .unwrap();
+    fs::create_dir(install.join("screenshots")).unwrap();
+    checkout_or_patch(&store, &first, &install, |_, _, _| {}).unwrap();
+    assert!(install.join("existing-save.sav").is_file());
+    assert!(install.join("screenshots").is_dir());
+
+    fs::write(install.join("new-save.sav"), b"new player progress").unwrap();
+    fs::write(install.join("settings.ini"), b"player settings").unwrap();
+    fs::remove_file(source.join("obsolete.bin")).unwrap();
+    fs::remove_file(source.join("settings.ini")).unwrap();
+    fs::write(source.join("game.bin"), b"version two").unwrap();
+    let (second, _) = ingest_snapshot(&store, &source, &config, None, &[], |_, _, _| {}).unwrap();
+    let report = checkout_or_patch(&store, &second, &install, |_, _, _| {}).unwrap();
+    assert_eq!(report.files_removed, 1);
+    assert!(!install.join("obsolete.bin").exists());
+    assert_eq!(
+        fs::read(install.join("settings.ini")).unwrap(),
+        b"player settings"
+    );
+    assert_eq!(
+        fs::read(install.join("new-save.sav")).unwrap(),
+        b"new player progress"
+    );
+    assert_eq!(
+        fs::read(install.join("existing-save.sav")).unwrap(),
+        b"existing player progress"
+    );
+    assert!(install.join("screenshots").is_dir());
+
+    checkout_or_patch(&store, &first, &install, |_, _, _| {}).unwrap();
+    assert!(install.join("existing-save.sav").is_file());
+    assert!(install.join("new-save.sav").is_file());
+}
 
 /// Deterministic pseudo-random byte generator (incompressible high-entropy data).
 fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {

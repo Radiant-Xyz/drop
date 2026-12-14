@@ -364,6 +364,7 @@ fn run_cas_command_inner(cmd: CasCommands) -> Result<()> {
                 fmt_bytes(stats.transferred_stored_bytes)
             );
             println!("  Removed stale : {} files", stats.files_removed);
+            println!("  Player backups: {} files in .drop-cas-backups/", stats.files_backed_up);
         }
         CasCommands::List { store: store_path } => {
             let store = LocalCasStore::open(&store_path)?;

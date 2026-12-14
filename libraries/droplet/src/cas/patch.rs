@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ pub struct PatchStats {
     pub files_moved_or_copied_locally: usize,
     pub files_patched_or_written: usize,
     pub files_removed: usize,
+    pub files_backed_up: usize,
     pub unchanged_bytes: u64,
     pub reused_local_bytes: u64,
     pub transferred_stored_bytes: u64,
@@ -48,6 +49,7 @@ pub fn checkout_or_patch<F>(
 where
     F: FnMut(usize, usize, &str) + Send,
 {
+    cas_install::validate_tree(target_tree)?;
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("failed to create destination dir {}", dest_dir.display()))?;
 
@@ -60,11 +62,7 @@ where
     let cas_index = store.build_file_index()?;
 
     // Load previously installed tree marker if present (enables instant local chunk & hash lookup).
-    let installed_tree: Option<TreeManifest> =
-        match fs::read(dest_dir.join(INSTALLED_TREE_FILE)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
-            Err(_) => None,
-        };
+    let installed_tree = cas_install::load_installed_tree(dest_dir)?;
 
     // Index existing local files (file_hash -> local path) and local chunks (chunk_hash -> loc).
     let mut local_by_hash: HashMap<String, PathBuf> = HashMap::new();
@@ -355,62 +353,13 @@ where
         #[cfg(not(unix))]
         let _ = executable;
 
-        if target_path.exists() {
-            fs::remove_file(&target_path)?;
+        let relative = target_path.strip_prefix(dest_dir)?.to_str().context("Non-UTF-8 install path")?;
+        if cas_install::replace_file(dest_dir, relative, &staged_path, installed_tree.as_ref())? {
+            stats.files_backed_up += 1;
         }
-        fs::rename(&staged_path, &target_path).with_context(|| {
-            format!(
-                "failed to swap staged file {} -> {}",
-                staged_path.display(),
-                target_path.display()
-            )
-        })?;
     }
 
-    // Phase 3: Remove stale files no longer in target_tree.
-    let target_paths: HashSet<String> = target_tree
-        .files
-        .iter()
-        .filter_map(|f| normalize_rel_path(&f.path).ok())
-        .collect();
-
-    let mut to_remove = Vec::new();
-    for entry in WalkDir::new(dest_dir).follow_links(false) {
-        let entry = entry?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let rel = entry.path().strip_prefix(dest_dir)?;
-        let rel_str = rel.to_string_lossy();
-        if rel_str.starts_with(STAGING_DIR_NAME) || rel_str == INSTALLED_TREE_FILE {
-            continue;
-        }
-        if let Ok(norm) = normalize_rel_path(&rel_str) {
-            if !target_paths.contains(&norm) {
-                to_remove.push(entry.into_path());
-            }
-        }
-    }
-    for path in to_remove {
-        fs::remove_file(&path)?;
-        stats.files_removed += 1;
-    }
-
-    // Remove empty leftover directories (excluding dest_dir itself).
-    let mut dirs: Vec<PathBuf> = WalkDir::new(dest_dir)
-        .min_depth(1)
-        .into_iter()
-        .filter_map(std::result::Result::ok)
-        .filter(|e| e.file_type().is_dir())
-        .map(|e| e.into_path())
-        .collect();
-    dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
-    for d in dirs {
-        if d.file_name().and_then(|n| n.to_str()) == Some(STAGING_DIR_NAME) {
-            continue;
-        }
-        let _ = fs::remove_dir(&d);
-    }
+    stats.files_removed = cas_install::remove_obsolete(dest_dir, installed_tree.as_ref(), target_tree)?;
 
     // Persist installed tree marker atomically and clean up staging directory.
     let marker_bytes = serde_json::to_vec(target_tree)?;
