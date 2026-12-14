@@ -1,8 +1,15 @@
+import { parseCasRefTarget } from "~/utils/cas-ref-target";
 import aclManager from "~/server/internal/acls";
-import { upsertCasTrack } from "~/server/internal/cas/db";
+import {
+  requireCasSnapshot,
+  withCasGameTransaction,
+  upsertCasTrack,
+} from "~/server/internal/cas/db";
 import { broadcastClientEvent } from "~/server/internal/clients/events";
 import {
   resolveGameCasLocation,
+  casStoreRefName,
+  withCasStoreMutation,
   runDownpourCas,
   validateCasHash,
   validateGameId,
@@ -14,18 +21,29 @@ export default defineEventHandler(async (h3) => {
   if (!allowed) throw createError({ statusCode: 403 });
 
   const gameId = validateGameId(getRouterParam(h3, "id") ?? "");
-  const body = await readBody<{ name?: string; treeHash?: string }>(h3);
-  const name = validateRefName(body?.name?.trim() ?? "");
-  const treeHash = validateCasHash(body?.treeHash?.trim() ?? "");
+  let body;
+  try {
+    body = parseCasRefTarget(await readBody(h3));
+  } catch (error) {
+    throw createError({ statusCode: 400, message: (error as Error).message });
+  }
+  const name = validateRefName(body.name);
+  const treeHash = validateCasHash(body.treeHash);
 
   const { storeDir, scope } = await resolveGameCasLocation(gameId);
-  const storeRefName = scope === "shared" ? `${gameId}__${name}` : name;
+  const storeRefName = casStoreRefName(gameId, name, scope === "shared");
 
-  await runDownpourCas(
-    ["track", storeRefName, treeHash, "--store", storeDir],
-    () => {},
+  await withCasStoreMutation(storeDir, (storeReservation) =>
+    withCasGameTransaction(gameId, async (tx) => {
+      await requireCasSnapshot(gameId, treeHash, tx);
+      await runDownpourCas(
+        ["track", storeRefName, treeHash, "--store", storeDir],
+        () => {},
+        { gameId, taskRef: {}, storeReservation },
+      );
+      await upsertCasTrack(gameId, name, treeHash, tx);
+    }),
   );
-  await upsertCasTrack(gameId, name, treeHash);
   broadcastClientEvent({
     type: "version_available",
     gameId,

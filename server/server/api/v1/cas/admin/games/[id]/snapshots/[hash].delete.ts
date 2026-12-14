@@ -1,3 +1,4 @@
+import { withCasGameTransaction } from "~/server/internal/cas/db";
 import aclManager from "~/server/internal/acls";
 import prisma from "~/server/internal/db/database";
 import {
@@ -50,7 +51,7 @@ export default defineEventHandler(async (h3) => {
         { gameId, taskRef: {}, storeReservation },
       );
     }
-    await prisma.$transaction(async (tx) => {
+    await withCasGameTransaction(gameId, async (tx) => {
       await tx.$executeRawUnsafe(
         `DELETE FROM drop_cas.track_snapshots WHERE game_id = $1 AND tree_hash = $2`,
         gameId,
@@ -60,6 +61,12 @@ export default defineEventHandler(async (h3) => {
         `DELETE FROM drop_cas.tracks WHERE game_id = $1 AND head_tree_hash = $2`,
         gameId,
         treeHash,
+      );
+      await tx.$executeRawUnsafe(
+        `UPDATE drop_cas.tracks SET is_default=TRUE WHERE game_id=$1 AND name=(
+          SELECT name FROM drop_cas.tracks WHERE game_id=$1 ORDER BY name LIMIT 1
+        ) AND NOT EXISTS (SELECT 1 FROM drop_cas.tracks WHERE game_id=$1 AND is_default)`,
+        gameId,
       );
       await tx.$executeRawUnsafe(
         `DELETE FROM drop_cas.tags WHERE game_id = $1 AND tree_hash = $2`,

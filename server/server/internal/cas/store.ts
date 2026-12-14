@@ -1,4 +1,6 @@
 import { libraryStorageBasis } from "./library-storage-cache";
+import { casStoreRefName } from "~/utils/cas-store-ref";
+export { casStoreRefName } from "~/utils/cas-store-ref";
 import { physicalStoreIdentity } from "./store-identity";
 import { bindCasStoreMutation } from "./store-mutation";
 export { physicalStoreIdentity } from "./store-identity";
@@ -40,6 +42,7 @@ import {
   upsertCasTag,
   upsertCasTrack,
   addSnapshotToCasTrack,
+  withCasGameTransaction,
 } from "./db";
 
 export type { CasDiskStats } from "./disk-stats";
@@ -47,8 +50,8 @@ export type { CasDiskStats } from "./disk-stats";
 const HASH_RE = /^[0-9a-f]{64}$/;
 const GAME_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
-export function validateCasHash(hash: string): string {
-  if (!HASH_RE.test(hash)) {
+export function validateCasHash(hash: unknown): string {
+  if (typeof hash !== "string" || !HASH_RE.test(hash)) {
     throw createError({
       statusCode: 400,
       message: "Invalid BLAKE3 hash parameter",
@@ -57,8 +60,8 @@ export function validateCasHash(hash: string): string {
   return hash;
 }
 
-export function validateGameId(gameId: string): string {
-  if (!GAME_ID_RE.test(gameId)) {
+export function validateGameId(gameId: unknown): string {
+  if (typeof gameId !== "string" || !GAME_ID_RE.test(gameId)) {
     throw createError({
       statusCode: 400,
       message: "Invalid game ID parameter",
@@ -67,8 +70,8 @@ export function validateGameId(gameId: string): string {
   return gameId;
 }
 
-export function validateRefName(name: string): string {
-  if (!isCasRefName(name)) {
+export function validateRefName(name: unknown): string {
+  if (typeof name !== "string" || !isCasRefName(name)) {
     throw createError({
       statusCode: 400,
       message:
@@ -109,6 +112,7 @@ export async function resolveGameCasLocation(
       library: { select: { id: true, backend: true, options: true } },
     },
   });
+  if (!game) throw createError({ statusCode: 404, message: "Game not found" });
 
   if (
     game?.library?.backend === LibraryBackend.ContentAddressableStorage ||
@@ -593,71 +597,136 @@ export async function runDownpourCas(
   });
 }
 
-/** Sync `refs.json` from a per-game CAS directory into `drop_cas.*` tables. */
+const importedRefs = new Map<string, string>();
+async function refsFingerprint(file: string) {
+  try {
+    const st = await fsp.stat(file, { bigint: true });
+    return JSON.stringify([
+      file,
+      String(st.dev),
+      String(st.ino),
+      String(st.size),
+      String(st.mtimeNs),
+      String(st.ctimeNs),
+    ]);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/** Import only while owning both the physical pool and game publication. */
 export async function syncGameRefsToDb(
   gameId: string,
   onlyTreeHash?: string,
   extraRefs?: { track?: string; tags?: string[]; advanceTrackHead?: boolean },
+  inherited?: () => void,
 ): Promise<void> {
   const loc = await resolveGameCasLocation(gameId);
+  if (loc.scope === "shared" && !onlyTreeHash) return;
   const refsPath = path.join(loc.storeDir, "refs.json");
-  if (!fs.existsSync(refsPath)) return;
-
-  const refs = JSON.parse(await fsp.readFile(refsPath, "utf8")) as {
-    snapshots?: Record<
-      string,
-      {
-        tree_hash: string;
-        source_name?: string | null;
-        total_size: number;
-        file_count: number;
-      }
-    >;
-    tracks?: Record<string, string>;
-    tags?: Record<string, string>;
-  };
-
-  if (loc.scope === "shared") {
-    // In a shared CAS pool, only sync the newly ingested snapshot + explicit refs for this game
-    if (onlyTreeHash) {
-      const snap = refs.snapshots?.[onlyTreeHash];
-      if (snap) {
-        await upsertCasSnapshot({
-          treeHash: snap.tree_hash,
-          gameId,
-          sourceName: snap.source_name ?? null,
-          totalSize: Number(snap.total_size) || 0,
-          fileCount: Number(snap.file_count) || 0,
-        });
-      }
-      if (extraRefs?.track) {
-        if (extraRefs.advanceTrackHead)
-          await upsertCasTrack(gameId, extraRefs.track, onlyTreeHash);
-        else await addSnapshotToCasTrack(gameId, extraRefs.track, onlyTreeHash);
-      }
-      for (const tag of extraRefs?.tags ?? []) {
-        await upsertCasTag(gameId, tag, onlyTreeHash);
-      }
-    }
+  const fingerprint = await refsFingerprint(refsPath);
+  if (
+    !onlyTreeHash &&
+    (!fingerprint || importedRefs.get(gameId) === fingerprint)
+  )
     return;
-  }
+  let publishing = false;
+  const publish = async (reservation: () => void) => {
+    publishing = true;
+    const current = await resolveGameCasLocation(gameId);
+    if (
+      (await physicalStoreIdentity(current.storeDir)) !==
+      writerIdentities.get(reservation)
+    )
+      throw new Error("CAS source changed before reference publication");
+    await withCasGameTransaction(gameId, async (tx) => {
+      const refs = JSON.parse(await fsp.readFile(refsPath, "utf8")) as {
+        snapshots?: Record<
+          string,
+          {
+            tree_hash: string;
+            source_name?: string | null;
+            total_size: number;
+            file_count: number;
+          }
+        >;
+        tracks?: Record<string, string>;
+        tags?: Record<string, string>;
+      };
 
-  for (const snap of Object.values(refs.snapshots ?? {})) {
-    await upsertCasSnapshot({
-      treeHash: snap.tree_hash,
-      gameId,
-      sourceName: snap.source_name ?? null,
-      totalSize: Number(snap.total_size) || 0,
-      fileCount: Number(snap.file_count) || 0,
+      if (loc.scope === "shared") {
+        // In a shared CAS pool, only sync the newly ingested snapshot + explicit refs for this game
+        if (onlyTreeHash) {
+          const snap = refs.snapshots?.[onlyTreeHash];
+          if (!snap)
+            throw new Error("Ingested snapshot is missing from CAS refs");
+          if (snap) {
+            await upsertCasSnapshot(
+              {
+                treeHash: snap.tree_hash,
+                gameId,
+                sourceName: snap.source_name ?? null,
+                totalSize: Number(snap.total_size) || 0,
+                fileCount: Number(snap.file_count) || 0,
+              },
+              tx,
+            );
+          }
+          if (extraRefs?.track) {
+            if (extraRefs.advanceTrackHead)
+              await upsertCasTrack(gameId, extraRefs.track, onlyTreeHash, tx);
+            else
+              await addSnapshotToCasTrack(
+                gameId,
+                extraRefs.track,
+                onlyTreeHash,
+                tx,
+              );
+          }
+          for (const tag of extraRefs?.tags ?? []) {
+            await upsertCasTag(gameId, tag, onlyTreeHash, tx);
+          }
+        }
+        return;
+      }
+
+      for (const snap of Object.values(refs.snapshots ?? {})) {
+        await upsertCasSnapshot(
+          {
+            treeHash: snap.tree_hash,
+            gameId,
+            sourceName: snap.source_name ?? null,
+            totalSize: Number(snap.total_size) || 0,
+            fileCount: Number(snap.file_count) || 0,
+          },
+          tx,
+        );
+      }
+      for (const [name, headHash] of Object.entries(refs.tracks ?? {})) {
+        await upsertCasTrack(gameId, name, headHash, tx);
+      }
+      if (onlyTreeHash && extraRefs?.track && !extraRefs.advanceTrackHead)
+        await addSnapshotToCasTrack(gameId, extraRefs.track, onlyTreeHash, tx);
+      for (const [name, treeHash] of Object.entries(refs.tags ?? {})) {
+        await upsertCasTag(gameId, name, treeHash, tx);
+      }
     });
-  }
-  for (const [name, headHash] of Object.entries(refs.tracks ?? {})) {
-    await upsertCasTrack(gameId, name, headHash);
-  }
-  if (onlyTreeHash && extraRefs?.track && !extraRefs.advanceTrackHead)
-    await addSnapshotToCasTrack(gameId, extraRefs.track, onlyTreeHash);
-  for (const [name, treeHash] of Object.entries(refs.tags ?? {})) {
-    await upsertCasTag(gameId, name, treeHash);
+    const currentFingerprint = await refsFingerprint(refsPath);
+    if (currentFingerprint) {
+      importedRefs.delete(gameId);
+      importedRefs.set(gameId, currentFingerprint);
+      if (importedRefs.size > 256)
+        importedRefs.delete(importedRefs.keys().next().value!);
+    }
+  };
+  if (inherited) return publish(inherited);
+  try {
+    await withCasStoreMutation(loc.storeDir, publish);
+  } catch (error) {
+    if (publishing) throw error;
+    // GET serves committed DB state if a local or external writer owns the pool.
+    logger.warn(`[CAS] deferred refs import for ${gameId}: ${error}`);
   }
 }
 
@@ -773,7 +842,7 @@ export async function deleteCasGameData(
             [
               "delete-ref",
               kind,
-              `${gameId}__${ref.name}`,
+              casStoreRefName(gameId, ref.name, true),
               "--store",
               loc.storeDir,
             ],

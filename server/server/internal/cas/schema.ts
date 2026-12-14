@@ -23,12 +23,21 @@ async function initializeCasSchema(
       const versions = await tx.$queryRawUnsafe<Array<{ version: number }>>(
         `SELECT version FROM drop_cas.schema_migrations ORDER BY version`,
       );
-      if (versions.some(({ version }) => version > 1))
+      if (versions.some(({ version }) => version > 2))
         throw new Error("CAS schema is newer than this server supports");
       if (!versions.some(({ version }) => version === 1)) {
         await migrateLegacyCasSchema(tx);
         await tx.$executeRawUnsafe(
           `INSERT INTO drop_cas.schema_migrations (version) VALUES (1)`,
+        );
+      }
+      if (!versions.some(({ version }) => version === 2)) {
+        // Existing duplicate defaults require an explicit administrator choice;
+        // migration must not silently change which track clients follow.
+        await tx.$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS idx_drop_cas_one_default_track
+          ON drop_cas.tracks (game_id) WHERE is_default`);
+        await tx.$executeRawUnsafe(
+          `INSERT INTO drop_cas.schema_migrations (version) VALUES (2)`,
         );
       }
     },

@@ -2,6 +2,7 @@ import aclManager from "~/server/internal/acls";
 import { deleteCasTrack } from "~/server/internal/cas/db";
 import {
   resolveGameCasLocation,
+  casStoreRefName,
   runDownpourCas,
   withCasStoreMutation,
   validateGameId,
@@ -18,7 +19,7 @@ export default defineEventHandler(async (h3) => {
   );
 
   const { storeDir, scope } = await resolveGameCasLocation(gameId);
-  const storeRefName = scope === "shared" ? `${gameId}__${name}` : name;
+  const storeRefName = casStoreRefName(gameId, name, scope === "shared");
   await withCasStoreMutation(storeDir, async (storeReservation) => {
     await runDownpourCas(
       ["delete-ref", "track", storeRefName, "--store", storeDir],

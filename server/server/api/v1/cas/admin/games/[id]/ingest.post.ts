@@ -266,11 +266,16 @@ export default defineEventHandler(async (h3) => {
 
               passwordInput = undefined;
               report({ phase: "ingest.references", completed: 0, total: 1 });
-              await syncGameRefsToDb(gameId, ingestedTreeHash, {
-                track,
-                tags,
-                advanceTrackHead,
-              });
+              await syncGameRefsToDb(
+                gameId,
+                ingestedTreeHash,
+                {
+                  track,
+                  tags,
+                  advanceTrackHead,
+                },
+                storeReservation,
+              );
               report({ phase: "ingest.references", completed: 1, total: 1 });
             });
             await refreshGameCasStats(gameId, report);
