@@ -78,7 +78,7 @@ impl LocalCasStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         for sub in ["objects", "recipes", "trees"] {
-            fs::create_dir_all(root.join(sub)).with_context(|| {
+            super::durability::create_dir_all(&root.join(sub)).with_context(|| {
                 format!("failed to create CAS {sub} dir under {}", root.display())
             })?;
         }
@@ -95,11 +95,8 @@ impl LocalCasStore {
         let value = serde_json::json!({"version":1,"generation":format!("{}-{nonce}", std::process::id()),"active":active});
         let mut tmp = NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(&mut tmp, &value)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(self.root.join(".storage-generation.json"))
-            .map_err(|error| error.error)?;
-        #[cfg(unix)]
-        File::open(&self.root)?.sync_all()?;
+        let path = self.root.join(".storage-generation.json");
+        super::durability::persist(tmp, &path, true)?;
         Ok(())
     }
 
@@ -216,14 +213,12 @@ impl LocalCasStore {
             .parent()
             .ok_or_else(|| anyhow!("object path missing parent"))?;
         if !parent.is_dir() {
-            fs::create_dir_all(parent)?;
+            super::durability::create_dir_all(parent)?;
         }
 
         // Write to a sibling temp file and atomically rename (`persist_noclobber`).
-        // We deliberately skip per-chunk `fsync()` here because flushing the drive
-        // write cache on 1M+ individual chunks turns an 80 GiB ingest into >1 hour;
-        // durability is enforced when committing the final `TreeManifest` and `refs.json`,
-        // and any incomplete `.tmp*` file from a crash is ignored and swept by `gc`.
+        // Data and the directory entry must be durable before this hash becomes
+        // reusable. Otherwise a failed ingest could reuse an unflushed object.
         let mut tmp = NamedTempFile::new_in(parent)?;
         let mut header = [0u8; HEADER_LEN];
         header[0..4].copy_from_slice(OBJECT_MAGIC);
@@ -237,14 +232,14 @@ impl LocalCasStore {
         tmp.write_all(&payload)?;
 
         let stored_size = (HEADER_LEN + payload.len()) as u64;
-        match tmp.persist_noclobber(&path) {
-            Ok(_) => Ok(StoredObject {
+        match super::durability::persist(tmp, &path, false) {
+            Ok(()) => Ok(StoredObject {
                 hash: hash.to_string(),
                 stored_size,
                 compressed,
                 already_existed: false,
             }),
-            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 let (existing_size, existing_comp) = self
                     .stat_object(hash)?
                     .ok_or_else(|| anyhow!("object disappeared after AlreadyExists: {hash}"))?;
@@ -255,7 +250,7 @@ impl LocalCasStore {
                     already_existed: true,
                 })
             }
-            Err(err) => Err(err.error.into()),
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -297,14 +292,13 @@ impl LocalCasStore {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow!("recipe path missing parent"))?;
-        fs::create_dir_all(parent)?;
+        super::durability::create_dir_all(parent)?;
 
         let json = serde_json::to_vec(record)?;
         let compressed = zstd::bulk::compress(&json, 3)?;
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(&compressed)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&path).map_err(|e| e.error)?;
+        super::durability::persist(tmp, &path, true)?;
         Ok(())
     }
 
@@ -358,17 +352,16 @@ impl LocalCasStore {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow!("tree path missing parent"))?;
-        fs::create_dir_all(parent)?;
+        super::durability::create_dir_all(parent)?;
 
         let compressed = zstd::bulk::compress(&json, 3)?;
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(&compressed)?;
-        tmp.as_file().sync_all()?;
 
-        match tmp.persist_noclobber(&path) {
-            Ok(_) => Ok(hash),
-            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(hash),
-            Err(err) => Err(err.error.into()),
+        match super::durability::persist(tmp, &path, false) {
+            Ok(()) => Ok(hash),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(hash),
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -504,8 +497,7 @@ impl LocalCasStore {
         let bytes = serde_json::to_vec_pretty(refs)?;
         let mut tmp = NamedTempFile::new_in(&self.root)?;
         tmp.write_all(&bytes)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&path).map_err(|e| e.error)?;
+        super::durability::persist(tmp, &path, true)?;
         Ok(())
     }
 

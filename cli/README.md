@@ -51,6 +51,19 @@ Generation-marker failures stop mutations before they start. Repair a damaged or
 unwritable `.storage-generation.json` rather than running untracked changes that
 could leave cached statistics current-looking but incorrect.
 
+## Ingest durability
+
+New objects, recipes, trees and references are flushed before atomic publication;
+the containing directory entries are synchronized before success. Windows uses
+write-through moves. An object must be durable before its permanent hash becomes
+reusable, including after a failed ingest. This costs synchronous I/O but keeps
+retry safety independent of an earlier writer's buffered data.
+
+Synchronization failures fail the operation, so the server keeps its staged
+archive for retry. Archive cleanup follows successful CLI and database publication.
+These guarantees require the filesystem and storage server to honor synchronization
+requests. Flushing metadata alone does not commit its referenced payloads.
+
 ## Multipart CAS archives
 
 In the game editor, select every part of one archive together. Drop orders the

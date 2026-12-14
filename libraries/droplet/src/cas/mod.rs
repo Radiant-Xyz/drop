@@ -1,5 +1,6 @@
 mod archive;
 mod archive_scratch;
+mod durability;
 pub mod delta;
 pub mod ingest;
 pub mod maintenance;
