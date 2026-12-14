@@ -407,6 +407,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "droplet_types",
+ "serde",
  "serde_json",
  "uuid",
 ]

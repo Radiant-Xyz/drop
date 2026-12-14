@@ -9,6 +9,8 @@ use std::{
 
 mod confined;
 pub use confined::Root;
+mod state;
+pub use state::{read_state, update_state};
 
 pub const BACKUPS: &str = ".drop-cas-backups";
 pub const INSTALLED_TREE: &str = ".drop-cas-tree.json";
@@ -222,8 +224,8 @@ pub fn remove_obsolete(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use droplet_types::TreeFileEntry;
+    use std::fs;
     fn tree(path: &str, data: &[u8]) -> TreeManifest {
         TreeManifest {
             format: CAS_TREE_FORMAT.into(),

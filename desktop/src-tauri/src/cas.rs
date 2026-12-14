@@ -197,47 +197,32 @@ fn cas_pending_path() -> PathBuf {
     DATA_ROOT_DIR.join("cas_pending.json")
 }
 
-fn load_cas_pending() -> HashMap<String, CasPendingDownload> {
-    let path = cas_pending_path();
-    let Ok(bytes) = fs::read(&path) else {
-        return HashMap::new();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+fn load_cas_pending() -> Result<HashMap<String, CasPendingDownload>> {
+    cas_install::read_state(&cas_pending_path())
 }
 
-fn save_cas_pending(map: &HashMap<String, CasPendingDownload>) -> Result<()> {
-    let path = cas_pending_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(map)?)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+fn record_cas_pending(pending: CasPendingDownload) -> Result<()> {
+    cas_install::update_state::<HashMap<String, CasPendingDownload>, _>(&cas_pending_path(), |map| {
+        map.insert(pending.game_id.clone(), pending); Ok(())
+    })
 }
 
-fn record_cas_pending(pending: CasPendingDownload) {
-    let mut map = load_cas_pending();
-    map.insert(pending.game_id.clone(), pending);
-    let _ = save_cas_pending(&map);
-}
-
-fn remove_cas_pending(game_id: &str) {
-    let mut map = load_cas_pending();
-    if map.remove(game_id).is_some() {
-        let _ = save_cas_pending(&map);
-    }
+fn remove_cas_pending(game_id: &str) -> Result<()> {
+    cas_install::update_state::<HashMap<String, CasPendingDownload>, _>(&cas_pending_path(), |map| {
+        map.remove(game_id); Ok(())
+    })
 }
 
 pub fn resume_pending_cas_downloads(app_handle: AppHandle) {
-    let pending = load_cas_pending();
+    let pending = match load_cas_pending() { Ok(pending) => pending, Err(error) => { log::error!("Cannot resume CAS downloads: {error:#}"); return; } };
     for item in pending.into_values() {
         log::info!(
             "Auto-resuming pending CAS download for {} ({})",
             item.game_name,
             item.game_id
         );
-        spawn_cas_download(
+        let id = item.game_id.clone();
+        if let Err(error) = spawn_cas_download(
             app_handle.clone(),
             item.game_id,
             item.game_name,
@@ -245,7 +230,10 @@ pub fn resume_pending_cas_downloads(app_handle: AppHandle) {
             item.ref_kind,
             item.ref_name,
             PathBuf::from(item.dest_dir),
-        );
+        ) {
+            CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), format!("{error:#}"));
+            emit_cas_game_state(&app_handle, &id);
+        }
     }
 }
 
@@ -253,23 +241,12 @@ fn cas_installs_path() -> PathBuf {
     DATA_ROOT_DIR.join("cas_installs.json")
 }
 
-fn load_cas_installs() -> HashMap<String, CasInstalledRecord> {
-    let path = cas_installs_path();
-    let Ok(bytes) = fs::read(&path) else {
-        return HashMap::new();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+fn load_cas_installs() -> Result<HashMap<String, CasInstalledRecord>> {
+    cas_install::read_state(&cas_installs_path())
 }
 
-fn save_cas_installs(map: &HashMap<String, CasInstalledRecord>) -> Result<()> {
-    let path = cas_installs_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(map)?)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+fn update_cas_installs<T>(update: impl FnOnce(&mut HashMap<String, CasInstalledRecord>) -> Result<T>) -> Result<T> {
+    cas_install::update_state(&cas_installs_path(), update)
 }
 
 fn sanitize_dir_name(name: &str) -> String {
@@ -535,7 +512,7 @@ fn upsert_cas_game_version_in_db(
 }
 
 fn restore_persisted_cas_status(app: &AppHandle, game_id: &str) {
-    let installs = load_cas_installs();
+    let installs = match load_cas_installs() { Ok(installs) => installs, Err(error) => { log::error!("Cannot restore CAS state: {error:#}"); return; } };
     match installs.get(game_id) {
         Some(rec) if Path::new(&rec.install_dir).exists() => {
             let (status, gv) = upsert_cas_game_version_in_db(game_id, rec, None, None, None);
@@ -552,35 +529,12 @@ fn restore_persisted_cas_status(app: &AppHandle, game_id: &str) {
 /// maps on startup so the sidebar, `GameOptionsModal`, `PROCESS_MANAGER`,
 /// offline mode, and collections all work natively.
 pub fn sync_all_cas_statuses_on_startup() {
-    let mut installs = load_cas_installs();
-    let mut dirty = false;
-
-    let mut missing = Vec::new();
+    let installs = match load_cas_installs() { Ok(installs) => installs, Err(error) => { log::error!("Cannot read CAS installs: {error:#}"); return; } };
     for (game_id, rec) in &installs {
         if Path::new(&rec.install_dir).exists() {
             let _ = upsert_cas_game_version_in_db(game_id, rec, None, None, None);
-        } else {
-            missing.push(game_id.clone());
         }
-    }
-
-    if !missing.is_empty() {
-        let mut db = borrow_db_mut_checked();
-        for game_id in missing {
-            installs.remove(&game_id);
-            db.applications
-                .game_statuses
-                .insert(game_id.clone(), GameDownloadStatus::Remote {});
-            db.applications.installed_game_version.remove(&game_id);
-            db.applications
-                .game_versions
-                .remove(&cas_version_id(&game_id));
-            dirty = true;
-        }
-    }
-
-    if dirty {
-        let _ = save_cas_installs(&installs);
+        // Missing storage may be temporarily offline. Never delete its registry entry.
     }
 }
 
@@ -590,16 +544,9 @@ fn emit_cas_game_state(app: &AppHandle, game_id: &str) {
 }
 
 fn build_cas_game_state(game_id: &str) -> CasGameStateResponse {
-    let mut installs = load_cas_installs();
-    let installed = match installs.get(game_id).cloned() {
-        Some(rec) if Path::new(&rec.install_dir).exists() => Some(rec),
-        Some(_) => {
-            installs.remove(game_id);
-            let _ = save_cas_installs(&installs);
-            None
-        }
-        None => None,
-    };
+    let state = load_cas_installs();
+    let state_error = state.as_ref().err().map(|error| format!("{error:#}"));
+    let installed = state.ok().and_then(|installs| installs.get(game_id).cloned()).filter(|record| Path::new(&record.install_dir).exists());
     let active = CAS_ACTIVE_DOWNLOADS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -610,6 +557,7 @@ fn build_cas_game_state(game_id: &str) -> CasGameStateResponse {
         .unwrap_or_else(|e| e.into_inner())
         .get(game_id)
         .cloned();
+    let last_error = state_error.or(last_error);
     let player_backups_available = installed.as_ref().is_some_and(|record| {
         Path::new(&record.install_dir).join(cas_install::BACKUPS).is_dir()
     });
@@ -661,12 +609,12 @@ pub async fn start_cas_download(
         }
     }
 
-    let installs = load_cas_installs();
+    let installs = load_cas_installs().map_err(|error| error.to_string())?;
     let dest_dir = if let Some(existing) = installs.get(&game_id)
         && Path::new(&existing.install_dir).exists()
     {
         PathBuf::from(&existing.install_dir)
-    } else if let Some(pending) = load_cas_pending().get(&game_id) {
+    } else if let Some(pending) = load_cas_pending().map_err(|error| error.to_string())?.get(&game_id) {
         PathBuf::from(&pending.dest_dir)
     } else {
         let base_dirs = {
@@ -691,8 +639,7 @@ pub async fn start_cas_download(
         ref_kind,
         ref_name,
         dest_dir,
-    );
-    Ok(())
+    ).map_err(|error| error.to_string())
 }
 
 fn spawn_cas_download(
@@ -703,17 +650,9 @@ fn spawn_cas_download(
     ref_kind: String,
     ref_name: String,
     dest_dir: PathBuf,
-) {
+) -> Result<()> {
     let dest_str = dest_dir.to_string_lossy().to_string();
-    record_cas_pending(CasPendingDownload {
-        game_id: game_id.clone(),
-        game_name,
-        tree_hash: tree_hash.clone(),
-        ref_kind: ref_kind.clone(),
-        ref_name: ref_name.clone(),
-        dest_dir: dest_str.clone(),
-    });
-
+    let was_installed = load_cas_installs()?.get(&game_id).is_some_and(|record| Path::new(&record.install_dir).exists());
     let cancel = Arc::new(AtomicBool::new(false));
     let meta = DownloadableMetadata::new(
         game_id.clone(),
@@ -732,129 +671,70 @@ fn spawn_cas_download(
         disk_max: 0,
     };
 
-    {
-        let mut errs = CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
-        errs.remove(&game_id);
-    }
-    {
-        let mut guard = CAS_ACTIVE_DOWNLOADS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.contains_key(&game_id) {
-            return;
-        }
-        guard.insert(
-            game_id.clone(),
-            CasActiveDownload {
-                cancel: cancel.clone(),
-                entry: initial_entry,
-                started_at: Instant::now(),
-                last_emit: Instant::now() - Duration::from_secs(1),
-                phase_base_bytes: 0,
-                is_checking: true,
-            },
-        );
-    }
 
+    {
+        let mut guard = CAS_ACTIVE_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(&game_id) { return Ok(()); }
+        record_cas_pending(CasPendingDownload {
+            game_id: game_id.clone(), game_name, tree_hash: tree_hash.clone(),
+            ref_kind: ref_kind.clone(), ref_name: ref_name.clone(), dest_dir: dest_str.clone(),
+        })?;
+        guard.insert(game_id.clone(), CasActiveDownload {
+            cancel: cancel.clone(), entry: initial_entry, started_at: Instant::now(),
+            last_emit: Instant::now() - Duration::from_secs(1), phase_base_bytes: 0, is_checking: true,
+        });
+    }
+    CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).remove(&game_id);
     emit_cas_queue(&app_handle, 0.0, 0.0);
     emit_cas_game_state(&app_handle, &game_id);
-
-    let was_installed = load_cas_installs()
-        .get(&game_id)
-        .is_some_and(|r| Path::new(&r.install_dir).exists());
-    emit_cas_transient_status(
-        &app_handle,
-        &game_id,
-        if was_installed {
-            ApplicationTransientStatus::Updating {
-                version_id: tree_hash.clone(),
-            }
-        } else {
-            ApplicationTransientStatus::Downloading {
-                version_id: tree_hash.clone(),
-            }
-        },
-    );
+    emit_cas_transient_status(&app_handle, &game_id,
+        if was_installed { ApplicationTransientStatus::Updating { version_id: tree_hash.clone() } }
+        else { ApplicationTransientStatus::Downloading { version_id: tree_hash.clone() } });
 
     tokio::spawn(async move {
-        let res = cas_patch_game_inner(
-            &app_handle,
-            &game_id,
-            &tree_hash,
-            &dest_dir,
-            Some(cancel.clone()),
-        )
-        .await;
-
-        {
-            let mut guard = CAS_ACTIVE_DOWNLOADS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.remove(&game_id);
-        }
-
-        match res {
-            Ok(_) => {
-                remove_cas_pending(&game_id);
-                let mut installs = load_cas_installs();
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let rec = CasInstalledRecord {
-                    install_dir: dest_str.clone(),
-                    tree_hash: tree_hash.clone(),
-                    ref_kind,
-                    ref_name,
-                    updated_at: now,
-                };
-                installs.insert(game_id.clone(), rec.clone());
-                let _ = save_cas_installs(&installs);
-
-                let server_launches = fetch_cas_game_info_inner(&game_id)
-                    .await
-                    .ok()
-                    .map(|info| resolve_launches_for_install(&rec, &info));
-                let (status, gv) = upsert_cas_game_version_in_db(
-                    &game_id,
-                    &rec,
-                    server_launches.as_deref(),
-                    Some(false),
-                    Some(rec.ref_kind == "track"),
-                );
-                sync_cas_game_status(&app_handle, &game_id, status, Some(gv));
-            }
-            Err(err) => {
-                if cancel.load(Ordering::Relaxed) {
-                    // Explicit user cancel: discard pending record and staging dir
-                    remove_cas_pending(&game_id);
-                    let _ = fs::remove_dir_all(dest_dir.join(STAGING_DIR_NAME));
-                } else {
-                    // Transient error / disconnect: keep staging dir intact for resume!
-                    log::error!("CAS download failed for {game_id}: {err:?}");
-                    let mut errs = CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
-                    errs.insert(game_id.clone(), format!("{err:#}"));
+        let result: Result<()> = async {
+            cas_patch_game_inner(&app_handle, &game_id, &tree_hash, &dest_dir, Some(cancel.clone())).await?;
+            let rec = CasInstalledRecord {
+                install_dir: dest_str, tree_hash: tree_hash.clone(), ref_kind, ref_name,
+                updated_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            };
+            update_cas_installs(|installs| { installs.insert(game_id.clone(), rec.clone()); Ok(()) })?;
+            remove_cas_pending(&game_id)?;
+            let launches = fetch_cas_game_info_inner(&game_id).await.ok().map(|info| resolve_launches_for_install(&rec, &info));
+            let (status, version) = upsert_cas_game_version_in_db(&game_id, &rec, launches.as_deref(), Some(false), Some(rec.ref_kind == "track"));
+            sync_cas_game_status(&app_handle, &game_id, status, Some(version));
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            if cancel.load(Ordering::Relaxed) {
+                if let Err(cleanup) = remove_cas_pending(&game_id) {
+                    CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).insert(game_id.clone(), format!("{cleanup:#}"));
                 }
-                restore_persisted_cas_status(&app_handle, &game_id);
+                if let Ok(root) = cas_install::Root::open(&dest_dir) { let _ = root.remove_dir_all(&dest_dir.join(STAGING_DIR_NAME)); }
+            } else {
+                // Keep the durable pending entry even when registry publication fails.
+                CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).insert(game_id.clone(), format!("{error:#}"));
             }
+            restore_persisted_cas_status(&app_handle, &game_id);
         }
-
+        CAS_ACTIVE_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner()).remove(&game_id);
         emit_cas_queue(&app_handle, 0.0, 0.0);
         emit_cas_game_state(&app_handle, &game_id);
     });
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn uninstall_cas_game(app_handle: AppHandle, game_id: String) -> Result<(), String> {
     cancel_cas_download(&game_id);
-    remove_cas_pending(&game_id);
-    let mut installs = load_cas_installs();
-    if let Some(rec) = installs.remove(&game_id) {
+    remove_cas_pending(&game_id).map_err(|error| error.to_string())?;
+    let installs = load_cas_installs().map_err(|error| error.to_string())?;
+    if let Some(rec) = installs.get(&game_id) {
         let p = PathBuf::from(&rec.install_dir);
         if p.exists() {
             fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
         }
-        save_cas_installs(&installs).map_err(|e| e.to_string())?;
+        update_cas_installs(|map| { map.remove(&game_id); Ok(()) }).map_err(|error| error.to_string())?;
     }
     {
         let mut db = borrow_db_mut_checked();
@@ -870,7 +750,7 @@ pub async fn uninstall_cas_game(app_handle: AppHandle, game_id: String) -> Resul
 
 #[tauri::command]
 pub fn open_cas_install_dir(app_handle: AppHandle, game_id: String) -> Result<(), String> {
-    let installs = load_cas_installs();
+    let installs = load_cas_installs().map_err(|error| error.to_string())?;
     let rec = installs
         .get(&game_id)
         .ok_or_else(|| "Game is not installed".to_string())?;
@@ -887,7 +767,7 @@ pub async fn check_cas_game_update(
     app_handle: &AppHandle,
     game_id: &str,
 ) -> Result<()> {
-    let installs = load_cas_installs();
+    let installs = load_cas_installs()?;
     let Some(rec) = installs.get(game_id) else {
         return Ok(());
     };
@@ -918,7 +798,8 @@ pub async fn check_cas_game_update(
 /// Check all CAS-installed track-following games for updates (used by the
 /// periodic background scheduler as a fallback to live SSE notifications).
 pub async fn check_all_cas_game_updates(app_handle: &AppHandle) {
-    let game_ids: Vec<String> = load_cas_installs()
+    let installs = match load_cas_installs() { Ok(installs) => installs, Err(error) => { log::error!("Cannot check CAS updates: {error:#}"); return; } };
+    let game_ids: Vec<String> = installs
         .into_iter()
         .filter(|(_, rec)| rec.ref_kind == "track" && Path::new(&rec.install_dir).exists())
         .map(|(id, _)| id)
@@ -943,7 +824,7 @@ pub async fn fetch_cas_game_info(
     // If this CAS game is installed locally, sync the server's configured
     // launches and track update status into Drop's native `drop.db` so
     // `GameOptionsModal` and `PROCESS_MANAGER` always have fresh launch info.
-    if let Some(rec) = load_cas_installs().get(&game_id)
+    if let Some(rec) = load_cas_installs().map_err(|error| error.to_string())?.get(&game_id)
         && Path::new(&rec.install_dir).exists()
     {
         let update_avail = rec.ref_kind == "track"

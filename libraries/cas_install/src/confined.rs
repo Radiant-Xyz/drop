@@ -99,6 +99,19 @@ impl Root {
             )?
             .into_std())
     }
+    pub fn open_lock(&self, path: &Path) -> io::Result<fs::File> {
+        let (dir, name) = self.parent(path, true)?;
+        Ok(dir
+            .open_with(
+                name,
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .follow(FollowSymlinks::No),
+            )?
+            .into_std())
+    }
     /// Only for owned scratch files. Unlink rather than truncating an inode which
     /// might have another hard link outside the installation.
     pub fn create_file(&self, path: &Path) -> io::Result<fs::File> {
