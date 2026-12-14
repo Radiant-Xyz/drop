@@ -61,6 +61,41 @@ fn patch_preserves_user_files_and_modified_obsolete_files() {
     assert!(install.join("new-save.sav").is_file());
 }
 
+#[cfg(unix)]
+#[test]
+fn checkout_refuses_a_directory_symlink_without_modifying_external_data() {
+    let temp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(temp.path().join("store")).unwrap();
+    let source = temp.path().join("source");
+    let install = temp.path().join("install");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(source.join("nested")).unwrap();
+    fs::create_dir(&install).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(source.join("nested/config.ini"), b"new default").unwrap();
+    fs::write(outside.join("config.ini"), b"external player data").unwrap();
+    std::os::unix::fs::symlink(&outside, install.join("nested")).unwrap();
+    let (tree, _) = ingest_snapshot(&store, &source, &IngestConfig::default(), None, &[], |_, _, _| {}).unwrap();
+    assert!(checkout_or_patch(&store, &tree, &install, |_, _, _| {}).is_err());
+    assert_eq!(fs::read(outside.join("config.ini")).unwrap(), b"external player data");
+    assert!(!install.join(".drop-cas-tree.json").exists());
+}
+
+#[test]
+fn zip_refuses_duplicate_normalized_paths_before_publishing() {
+    let temp = TempDir::new().unwrap();
+    let archive = temp.path().join("duplicate.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    for name in ["game.bin", "./game.bin"] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"fixture").unwrap();
+    }
+    zip.finish().unwrap();
+    let store = LocalCasStore::open(temp.path().join("store")).unwrap();
+    assert!(ingest_snapshot(&store, &archive, &IngestConfig::default(), None, &[], |_, _, _| {}).is_err());
+    assert!(store.load_refs().unwrap().snapshots.is_empty());
+}
+
 /// Deterministic pseudo-random byte generator (incompressible high-entropy data).
 fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);

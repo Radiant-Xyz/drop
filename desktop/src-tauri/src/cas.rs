@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1003,35 +1003,9 @@ fn blake3_hex(data: &[u8]) -> String {
 }
 
 fn normalize_rel_path(raw: &str) -> Result<String> {
-    let replaced = raw.replace('\\', "/");
-    let trimmed = replaced.trim_start_matches('/');
-    let mut parts = Vec::new();
-    for part in trimmed.split('/') {
-        match part {
-            "" | "." => continue,
-            ".." => bail!("invalid relative path containing '..': {raw}"),
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        bail!("empty relative path: {raw}");
-    }
-    Ok(parts.join("/"))
+    cas_install::normalize_relative_path(raw)
 }
 
-fn hash_file_streaming(path: &Path) -> Result<String> {
-    let mut f = File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().to_hex().to_string())
-}
 
 fn is_permanent_cas_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}");
@@ -1294,6 +1268,7 @@ fn decode_zstd_patch(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
 
 async fn reconstruct_remote_file(
     game_id: &str,
+    filesys: &cas_install::Root,
     record: &FileRecipeRecord,
     local_by_hash: &HashMap<String, PathBuf>,
     depth: u8,
@@ -1309,9 +1284,9 @@ async fn reconstruct_remote_file(
     // Fast path: if this file already exists locally, read it directly.
     if let Some(local_path) = local_by_hash.get(&record.file_hash)
         && local_path.is_file()
-        && hash_file_streaming(local_path)? == record.file_hash
+        && filesys.hash_file(local_path)? == record.file_hash
     {
-        let bytes = fs::read(local_path)?;
+        let bytes = filesys.read(local_path)?;
         let len = bytes.len() as u64;
         return Ok((bytes, 0, len));
     }
@@ -1343,6 +1318,7 @@ async fn reconstruct_remote_file(
             let base_rec = fetch_recipe(game_id, base_file_hash).await?;
             let (base_bytes, base_wire, base_reused) = Box::pin(reconstruct_remote_file(
                 game_id,
+                filesys,
                 &base_rec,
                 local_by_hash,
                 depth + 1,
@@ -1376,9 +1352,10 @@ async fn cas_patch_game_inner(
         bail!("Download cancelled");
     }
     fs::create_dir_all(dest_dir)?;
+    let filesys = cas_install::Root::open(dest_dir)?;
     let staging_dir = dest_dir.join(STAGING_DIR_NAME);
     // Preserve existing verified staged files so interrupted downloads resume!
-    fs::create_dir_all(&staging_dir)?;
+    filesys.create_dir_all(&staging_dir)?;
 
     let target_tree = retry_cas_request(app_handle, game_id, cancel.as_ref(), || {
         fetch_tree(game_id, tree_hash)
@@ -1405,12 +1382,12 @@ async fn cas_patch_game_inner(
     let mut local_by_hash: HashMap<String, PathBuf> = HashMap::new();
     let mut local_by_path_hash: HashMap<String, String> = HashMap::new();
 
-    let installed_tree = cas_install::load_installed_tree(dest_dir)?;
+    let installed_tree = cas_install::load_installed_tree(&filesys)?;
     if let Some(previous) = &installed_tree {
         for prev in &previous.files {
             let full = dest_dir.join(&prev.path);
             if full.is_file()
-                && fs::metadata(&full).map(|m| m.len()).unwrap_or(0) == prev.size
+                && filesys.metadata(&full).map(|m| m.len()).unwrap_or(0) == prev.size
             {
                 local_by_hash
                     .entry(prev.file_hash.clone())
@@ -1515,7 +1492,7 @@ async fn cas_patch_game_inner(
 
         if local_by_path_hash.get(&norm_path) == Some(&file.file_hash)
             && target_path.is_file()
-            && hash_file_streaming(&target_path)? == file.file_hash
+            && filesys.hash_file(&target_path)? == file.file_hash
         {
             stats.files_unchanged += 1;
             stats.unchanged_bytes += file.size;
@@ -1534,13 +1511,13 @@ async fn cas_patch_game_inner(
 
         let staged_path = staging_dir.join(&norm_path);
         if let Some(parent) = staged_path.parent() {
-            fs::create_dir_all(parent)?;
+            filesys.create_dir_all(parent)?;
         }
 
         // Resume path: if this file was already downloaded & verified in staging, reuse it!
         if staged_path.is_file()
-            && fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(0) == file.size
-            && hash_file_streaming(&staged_path)? == file.file_hash
+            && filesys.metadata(&staged_path).map(|m| m.len()).unwrap_or(0) == file.size
+            && filesys.hash_file(&staged_path)? == file.file_hash
         {
             stats.files_reused_locally += 1;
             stats.reused_local_bytes += file.size;
@@ -1560,9 +1537,9 @@ async fn cas_patch_game_inner(
 
         if let Some(existing) = local_by_hash.get(&file.file_hash)
             && existing.is_file()
-            && hash_file_streaming(existing)? == file.file_hash
+            && filesys.hash_file(existing)? == file.file_hash
         {
-            fs::copy(existing, &staged_path)?;
+            filesys.copy(existing, &staged_path)?;
             stats.files_reused_locally += 1;
             stats.reused_local_bytes += file.size;
             staged_swaps.push((staged_path, target_path, file.executable));
@@ -1699,8 +1676,8 @@ async fn cas_patch_game_inner(
                     .and_then(|n| n.to_str())
                     .unwrap_or("file")
             ));
-            fs::write(&part_path, &bytes)?;
-            fs::rename(&part_path, &w.staged_path)?;
+            filesys.write(&part_path, &bytes)?;
+            filesys.rename(&part_path, &w.staged_path)?;
             stats.files_written += 1;
             staged_swaps.push((w.staged_path.clone(), w.target_path.clone(), w.executable));
             processed_bytes = processed_bytes.saturating_add(w.size);
@@ -1733,7 +1710,7 @@ async fn cas_patch_game_inner(
                         .and_then(|n| n.to_str())
                         .unwrap_or("file")
                 ));
-                let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(&part_path)?);
+                let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, filesys.create_file(&part_path)?);
                 let mut hasher = blake3::Hasher::new();
                 let mut written_len = 0u64;
 
@@ -1744,7 +1721,7 @@ async fn cas_patch_game_inner(
                 loop {
                     if is_cancelled() {
                         drop(writer);
-                        let _ = fs::remove_file(&part_path);
+                        let _ = filesys.remove_file(&part_path);
                         bail!("Download cancelled");
                     }
                     while pipeline.len() < BATCH_PIPELINE_DEPTH {
@@ -1788,10 +1765,10 @@ async fn cas_patch_game_inner(
                 drop(writer);
                 let actual_hash = hasher.finalize().to_hex().to_string();
                 if written_len != w.size || actual_hash != w.file_hash {
-                    let _ = fs::remove_file(&part_path);
+                    let _ = filesys.remove_file(&part_path);
                     bail!("reconstructed file verification failed for {}", w.file_hash);
                 }
-                fs::rename(&part_path, &w.staged_path)?;
+                filesys.rename(&part_path, &w.staged_path)?;
                 stats.files_written += 1;
                 staged_swaps.push((w.staged_path.clone(), w.target_path.clone(), w.executable));
                 done_files += 1;
@@ -1806,6 +1783,7 @@ async fn cas_patch_game_inner(
             }
             FileRecipe::Delta { .. } => {
                 let local_ref = &local_by_hash;
+                let filesys_ref = &filesys;
                 let (bytes, wire, reused) = retry_cas_request(
                     app_handle,
                     game_id,
@@ -1815,6 +1793,7 @@ async fn cas_patch_game_inner(
                         async move {
                             reconstruct_remote_file(
                                 game_id,
+                                filesys_ref,
                                 rec,
                                 local_ref,
                                 0,
@@ -1832,8 +1811,8 @@ async fn cas_patch_game_inner(
                     .and_then(|n| n.to_str())
                     .unwrap_or("file")
             ));
-            fs::write(&part_path, &bytes)?;
-            fs::rename(&part_path, &w.staged_path)?;
+            filesys.write(&part_path, &bytes)?;
+            filesys.rename(&part_path, &w.staged_path)?;
                 stats.files_written += 1;
                 stats.transferred_bytes += wire;
                 stats.reused_local_bytes += reused;
@@ -1880,30 +1859,30 @@ async fn cas_patch_game_inner(
     // Atomic swap into install_dir
     for (staged_path, target_path, executable) in staged_swaps {
         if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
+            filesys.create_dir_all(parent)?;
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = if executable { 0o755 } else { 0o644 };
-            let _ = fs::set_permissions(&staged_path, fs::Permissions::from_mode(mode));
+            let _ = filesys.set_permissions(&staged_path, fs::Permissions::from_mode(mode));
         }
         #[cfg(not(unix))]
         let _ = executable;
 
         let relative = target_path.strip_prefix(dest_dir)?.to_str().context("Non-UTF-8 install path")?;
-        if cas_install::replace_file(dest_dir, relative, &staged_path, installed_tree.as_ref())? {
+        if cas_install::replace_file(&filesys, relative, &staged_path, installed_tree.as_ref())? {
             stats.files_backed_up += 1;
             log::info!("Preserved locally changed file in .drop-cas-backups: {relative}");
         }
     }
-    stats.files_removed = cas_install::remove_obsolete(dest_dir, installed_tree.as_ref(), &target_tree)?;
+    stats.files_removed = cas_install::remove_obsolete(&filesys, installed_tree.as_ref(), &target_tree)?;
 
     // Persist `.drop-cas-tree.json` marker and clean up staging
     let marker_tmp = staging_dir.join(INSTALLED_TREE_FILE);
-    fs::write(&marker_tmp, serde_json::to_vec(&target_tree)?)?;
-    fs::rename(&marker_tmp, dest_dir.join(INSTALLED_TREE_FILE))?;
-    let _ = fs::remove_dir_all(&staging_dir);
+    filesys.write(&marker_tmp, &serde_json::to_vec(&target_tree)?)?;
+    filesys.rename(&marker_tmp, &dest_dir.join(INSTALLED_TREE_FILE))?;
+    let _ = filesys.remove_dir_all(&staging_dir);
 
     Ok(stats)
 }

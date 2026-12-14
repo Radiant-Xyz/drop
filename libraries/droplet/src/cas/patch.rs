@@ -53,16 +53,17 @@ where
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("failed to create destination dir {}", dest_dir.display()))?;
 
+    let filesys = cas_install::Root::open(dest_dir)?;
     let staging_dir = dest_dir.join(STAGING_DIR_NAME);
     if staging_dir.exists() {
-        fs::remove_dir_all(&staging_dir)?;
+        filesys.remove_dir_all(&staging_dir)?;
     }
-    fs::create_dir_all(&staging_dir)?;
+    filesys.create_dir_all(&staging_dir)?;
 
     let cas_index = store.build_file_index()?;
 
     // Load previously installed tree marker if present (enables instant local chunk & hash lookup).
-    let installed_tree = cas_install::load_installed_tree(dest_dir)?;
+    let installed_tree = cas_install::load_installed_tree(&filesys)?;
 
     // Index existing local files (file_hash -> local path) and local chunks (chunk_hash -> loc).
     let mut local_by_hash: HashMap<String, PathBuf> = HashMap::new();
@@ -72,10 +73,10 @@ where
     if let Some(prev) = &installed_tree {
         for prev_file in &prev.files {
             let full = dest_dir.join(&prev_file.path);
-            if !full.is_file() {
+            if !filesys.is_file(&full) {
                 continue;
             }
-            if let Ok(meta) = fs::metadata(&full) {
+            if let Ok(meta) = filesys.metadata(&full) {
                 if meta.len() == prev_file.size {
                     local_by_hash
                         .entry(prev_file.file_hash.clone())
@@ -112,7 +113,7 @@ where
                 continue;
             }
             if let Ok(norm) = normalize_rel_path(&rel_str) {
-                if let Ok(hash) = hash_file_streaming(entry.path()) {
+                if let Ok(hash) = filesys.hash_file(entry.path()) {
                     local_by_hash
                         .entry(hash.clone())
                         .or_insert_with(|| entry.path().to_path_buf());
@@ -157,8 +158,8 @@ where
 
                     // 1. Already present at target path with matching hash? Verify on disk.
                     if local_by_path_hash.get(&norm_path) == Some(&file.file_hash)
-                        && target_path.is_file()
-                        && hash_file_streaming(&target_path)? == file.file_hash
+                        && filesys.is_file(&target_path)
+                        && filesys.hash_file(&target_path)? == file.file_hash
                     {
                         local_stats.files_unchanged += 1;
                         local_stats.unchanged_bytes += file.size;
@@ -166,17 +167,17 @@ where
                         let staged_path = staging_dir.join(&norm_path);
                         if let Some(parent) = staged_path.parent() {
                             if !parent.is_dir() {
-                                fs::create_dir_all(parent)?;
+                                filesys.create_dir_all(parent)?;
                             }
                         }
 
                         // 2. Identical file exists elsewhere in dest_dir (moved/renamed/copied)?
                         let mut copied_locally = false;
                         if let Some(existing_path) = local_by_hash.get(&file.file_hash) {
-                            if existing_path.is_file()
-                                && hash_file_streaming(existing_path)? == file.file_hash
+                            if filesys.is_file(existing_path)
+                                && filesys.hash_file(existing_path)? == file.file_hash
                             {
-                                fs::copy(existing_path, &staged_path)?;
+                                filesys.copy(existing_path, &staged_path)?;
                                 local_stats.files_moved_or_copied_locally += 1;
                                 local_stats.reused_local_bytes += file.size;
                                 local_swaps.push((staged_path.clone(), target_path.clone(), file.executable));
@@ -204,18 +205,18 @@ where
                                     ..
                                 } => {
                                     let bytes = store.get_object(object)?;
-                                    write_and_verify(&staged_path, &bytes, &file.file_hash, file.size)?;
+                                    write_and_verify(&filesys, &staged_path, &bytes, &file.file_hash, file.size)?;
                                     local_stats.transferred_stored_bytes += *stored_size;
                                 }
                                 FileRecipe::Chunked { chunks } => {
-                                    let mut out = File::create(&staged_path)?;
+                                    let mut out = filesys.create_file(&staged_path)?;
                                     let mut hasher = blake3::Hasher::new();
                                     let mut written: u64 = 0;
 
                                     for chunk in chunks {
                                         let mut reused = false;
                                         if let Some(loc) = local_chunks.get(&chunk.object) {
-                                            if let Ok(local_bytes) = read_local_slice(
+                                            if let Ok(local_bytes) = read_local_slice(&filesys,
                                                 &loc.path,
                                                 loc.offset,
                                                 loc.length as usize,
@@ -264,15 +265,15 @@ where
                                 } => {
                                     let mut patched_locally = false;
                                     if let Some(local_base_path) = local_by_hash.get(base_file_hash) {
-                                        if local_base_path.is_file()
-                                            && hash_file_streaming(local_base_path)?
+                                        if filesys.is_file(local_base_path)
+                                            && filesys.hash_file(local_base_path)?
                                                 == *base_file_hash
                                         {
-                                            let base_bytes = fs::read(local_base_path)?;
+                                            let base_bytes = filesys.read(local_base_path)?;
                                             let delta_bytes = store.get_object(delta_object)?;
                                             let target_bytes =
                                                 apply_delta(*algo, &base_bytes, &delta_bytes)?;
-                                            write_and_verify(
+                                            write_and_verify(&filesys,
                                                 &staged_path,
                                                 &target_bytes,
                                                 &file.file_hash,
@@ -289,7 +290,7 @@ where
                                     if !patched_locally {
                                         let target_bytes =
                                             reconstruct_file_bytes(store, &cas_index, rec)?;
-                                        write_and_verify(
+                                        write_and_verify(&filesys,
                                             &staged_path,
                                             &target_bytes,
                                             &file.file_hash,
@@ -341,39 +342,40 @@ where
     for (staged_path, target_path, executable) in staged_swaps {
         if let Some(parent) = target_path.parent() {
             if !parent.is_dir() {
-                fs::create_dir_all(parent)?;
+                filesys.create_dir_all(parent)?;
             }
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = if executable { 0o755 } else { 0o644 };
-            let _ = fs::set_permissions(&staged_path, fs::Permissions::from_mode(mode));
+            let _ = filesys.set_permissions(&staged_path, fs::Permissions::from_mode(mode));
         }
         #[cfg(not(unix))]
         let _ = executable;
 
         let relative = target_path.strip_prefix(dest_dir)?.to_str().context("Non-UTF-8 install path")?;
-        if cas_install::replace_file(dest_dir, relative, &staged_path, installed_tree.as_ref())? {
+        if cas_install::replace_file(&filesys, relative, &staged_path, installed_tree.as_ref())? {
             stats.files_backed_up += 1;
         }
     }
 
-    stats.files_removed = cas_install::remove_obsolete(dest_dir, installed_tree.as_ref(), target_tree)?;
+    stats.files_removed = cas_install::remove_obsolete(&filesys, installed_tree.as_ref(), target_tree)?;
 
     // Persist installed tree marker atomically and clean up staging directory.
     let marker_bytes = serde_json::to_vec(target_tree)?;
     let marker_tmp = staging_dir.join(INSTALLED_TREE_FILE);
-    let mut mf = File::create(&marker_tmp)?;
+    let mut mf = filesys.create_file(&marker_tmp)?;
     mf.write_all(&marker_bytes)?;
     mf.sync_all()?;
-    fs::rename(&marker_tmp, dest_dir.join(INSTALLED_TREE_FILE))?;
-    let _ = fs::remove_dir_all(&staging_dir);
+    filesys.rename(&marker_tmp, &dest_dir.join(INSTALLED_TREE_FILE))?;
+    let _ = filesys.remove_dir_all(&staging_dir);
 
     Ok(stats)
 }
 
 fn write_and_verify(
+    filesys: &cas_install::Root,
     path: &Path,
     bytes: &[u8],
     expected_hash: &str,
@@ -393,13 +395,13 @@ fn write_and_verify(
             path.display()
         );
     }
-    let mut f = File::create(path)?;
+    let mut f = filesys.create_file(path)?;
     f.write_all(bytes)?;
     Ok(())
 }
 
-fn read_local_slice(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>> {
-    let mut f = File::open(path)?;
+fn read_local_slice(filesys: &cas_install::Root, path: &Path, offset: u64, length: usize) -> Result<Vec<u8>> {
+    let mut f = filesys.open_file(path)?;
     f.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; length];
     f.read_exact(&mut buf)?;

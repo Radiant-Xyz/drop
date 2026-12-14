@@ -17,6 +17,12 @@ The target snapshot's managed files are still installed so its binaries remain
 consistent. Explicitly uninstalling an installation also removes its backup
 directory; copy any saves or backups you want to retain before uninstalling.
 
+CAS paths must be relative and must not contain parent traversal, Windows device
+names, drive prefixes or alternate streams. Internal `.drop-cas-*` names are
+reserved. Archives with duplicate normalized paths are rejected. Install reads,
+staging writes, backups and cleanup use directory handles and reject symbolic-link
+parents rather than following them outside the installation.
+
 ## Multipart CAS archives
 
 In the game editor, select every part of one archive together. Drop orders the
