@@ -1,0 +1,18 @@
+[package]
+name = "cas-install"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+blake3 = "1.8"
+droplet_types = { path = "../droplet_types" }
+serde_json = "1"
+serde = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.19"

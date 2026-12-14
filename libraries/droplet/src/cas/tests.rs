@@ -6,9 +6,95 @@ use droplet_types::{DeltaAlgo, FileRecipe, FileRecipeRecord};
 use tempfile::TempDir;
 
 use crate::cas::{
-    cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot, normalize_rel_path, probe_compression,
-    rebuild_refs_from_trees, IngestConfig, LocalCasStore,
+    IngestConfig, LocalCasStore, cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot,
+    normalize_rel_path, probe_compression, rebuild_refs_from_trees,
 };
+
+#[test]
+fn patch_preserves_user_files_and_modified_obsolete_files() {
+    let temp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(temp.path().join("store")).unwrap();
+    let source = temp.path().join("source");
+    let install = temp.path().join("install");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("game.bin"), b"version one").unwrap();
+    fs::write(source.join("obsolete.bin"), b"managed obsolete file").unwrap();
+    fs::write(source.join("settings.ini"), b"default settings").unwrap();
+    let config = IngestConfig::default();
+    let (first, _) = ingest_snapshot(&store, &source, &config, None, &[], |_, _, _| {}).unwrap();
+    fs::create_dir(&install).unwrap();
+    fs::write(
+        install.join("existing-save.sav"),
+        b"existing player progress",
+    )
+    .unwrap();
+    fs::create_dir(install.join("screenshots")).unwrap();
+    checkout_or_patch(&store, &first, &install, |_, _, _| {}).unwrap();
+    assert!(install.join("existing-save.sav").is_file());
+    assert!(install.join("screenshots").is_dir());
+
+    fs::write(install.join("new-save.sav"), b"new player progress").unwrap();
+    fs::write(install.join("settings.ini"), b"player settings").unwrap();
+    fs::remove_file(source.join("obsolete.bin")).unwrap();
+    fs::remove_file(source.join("settings.ini")).unwrap();
+    fs::write(source.join("game.bin"), b"version two").unwrap();
+    let (second, _) = ingest_snapshot(&store, &source, &config, None, &[], |_, _, _| {}).unwrap();
+    let report = checkout_or_patch(&store, &second, &install, |_, _, _| {}).unwrap();
+    assert_eq!(report.files_removed, 1);
+    assert!(!install.join("obsolete.bin").exists());
+    assert_eq!(
+        fs::read(install.join("settings.ini")).unwrap(),
+        b"player settings"
+    );
+    assert_eq!(
+        fs::read(install.join("new-save.sav")).unwrap(),
+        b"new player progress"
+    );
+    assert_eq!(
+        fs::read(install.join("existing-save.sav")).unwrap(),
+        b"existing player progress"
+    );
+    assert!(install.join("screenshots").is_dir());
+
+    checkout_or_patch(&store, &first, &install, |_, _, _| {}).unwrap();
+    assert!(install.join("existing-save.sav").is_file());
+    assert!(install.join("new-save.sav").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_refuses_a_directory_symlink_without_modifying_external_data() {
+    let temp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(temp.path().join("store")).unwrap();
+    let source = temp.path().join("source");
+    let install = temp.path().join("install");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(source.join("nested")).unwrap();
+    fs::create_dir(&install).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(source.join("nested/config.ini"), b"new default").unwrap();
+    fs::write(outside.join("config.ini"), b"external player data").unwrap();
+    std::os::unix::fs::symlink(&outside, install.join("nested")).unwrap();
+    let (tree, _) = ingest_snapshot(&store, &source, &IngestConfig::default(), None, &[], |_, _, _| {}).unwrap();
+    assert!(checkout_or_patch(&store, &tree, &install, |_, _, _| {}).is_err());
+    assert_eq!(fs::read(outside.join("config.ini")).unwrap(), b"external player data");
+    assert!(!install.join(".drop-cas-tree.json").exists());
+}
+
+#[test]
+fn zip_refuses_duplicate_normalized_paths_before_publishing() {
+    let temp = TempDir::new().unwrap();
+    let archive = temp.path().join("duplicate.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    for name in ["game.bin", "./game.bin"] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"fixture").unwrap();
+    }
+    zip.finish().unwrap();
+    let store = LocalCasStore::open(temp.path().join("store")).unwrap();
+    assert!(ingest_snapshot(&store, &archive, &IngestConfig::default(), None, &[], |_, _, _| {}).is_err());
+    assert!(store.load_refs().unwrap().snapshots.is_empty());
+}
 
 /// Deterministic pseudo-random byte generator (incompressible high-entropy data).
 fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {

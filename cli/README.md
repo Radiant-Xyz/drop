@@ -2,6 +2,35 @@
 
 The cli way to access Drop. Used for admin tasks that require local access, like uploading game content.
 
+## Player files during CAS updates
+
+Updates and track changes preserve files created by the game or player. Cleanup
+removes only unchanged files owned by the previous snapshot. Modified obsolete
+files and user directories remain in place.
+
+When a target snapshot replaces a locally modified file, or a first installation
+collides with an existing file, the installer first verifies and saves a backup
+under `<install>/.drop-cas-backups/<content-hash>/<original-relative-path>`.
+Updating stops if the backup cannot be created or verified. Backups remain across
+updates and rollbacks; restore a desired file manually after stopping the game.
+The target snapshot's managed files are still installed so its binaries remain
+consistent. Explicitly uninstalling an installation also removes its backup
+directory; copy any saves or backups you want to retain before uninstalling.
+
+CAS paths must be relative and must not contain parent traversal, Windows device
+names, drive prefixes or alternate streams. Internal `.drop-cas-*` names are
+reserved. Archives with duplicate normalized paths are rejected. Install reads,
+staging writes, backups and cleanup use directory handles and reject symbolic-link
+parents rather than following them outside the installation.
+
+New desktop installations include a stable game identity in their directory name.
+Existing locations are retained, but their saved snapshot must match before Drop
+adopts them. Ownership metadata and an exclusive destination lock prevent two
+games or downloaders from sharing an installation. Uninstall waits for an active
+download to confirm cleanup before removing files. Small sibling
+`.drop-cas-lock-*` files intentionally remain after uninstall: removing a lock file
+could allow another process to bypass a waiting writer.
+
 ## Multipart CAS archives
 
 In the game editor, select every part of one archive together. Drop orders the

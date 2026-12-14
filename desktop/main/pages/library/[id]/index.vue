@@ -129,6 +129,14 @@
             >
               Last download error: {{ casState.lastError }}
             </div>
+            <p
+              v-if="isCasGame && casState?.playerBackupsAvailable"
+              class="rounded-xl bg-zinc-800/50 px-4 py-3 text-sm text-zinc-300"
+            >
+              Locally modified files were preserved in .drop-cas-backups inside
+              this game's folder. Copy any backups you want to keep before
+              uninstalling.
+            </p>
             <div class="bg-zinc-800/50 rounded-xl p-6 backdrop-blur-sm">
               <div
                 v-html="htmlDescription"
@@ -883,6 +891,7 @@ interface CasGameStateResponse {
   installed: CasInstalledRecord | null;
   active: unknown | null;
   lastError: string | null;
+  playerBackupsAvailable?: boolean;
 }
 
 interface CasSelectableVersion {

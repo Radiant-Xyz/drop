@@ -90,20 +90,7 @@ pub struct IngestStats {
 
 /// Normalize a relative path to forward slashes and reject traversal attempts.
 pub fn normalize_rel_path(raw: &str) -> Result<String> {
-    let replaced = raw.replace('\\', "/");
-    let trimmed = replaced.trim_start_matches('/');
-    let mut parts = Vec::new();
-    for part in trimmed.split('/') {
-        match part {
-            "" | "." => continue,
-            ".." => bail!("invalid relative path containing '..': {raw}"),
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        bail!("empty relative path: {raw}");
-    }
-    Ok(parts.join("/"))
+    cas_install::normalize_relative_path(raw)
 }
 
 /// Ingest a directory or `.zip` archive into the CAS as an immutable `TreeManifest`
@@ -248,12 +235,14 @@ where
             .with_context(|| format!("failed to parse zip archive {}", source.display()))?;
 
         let mut zip_entries: Vec<(String, usize, u64, bool)> = Vec::new();
+        let mut paths = std::collections::HashSet::new();
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i)?;
             if entry.is_dir() {
                 continue;
             }
             let norm = normalize_rel_path(entry.name())?;
+            if !paths.insert(norm.clone()) { bail!("Duplicate archive path: {norm}"); }
             let executable = entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
             zip_entries.push((norm, i, entry.size(), executable));
         }
@@ -351,6 +340,7 @@ where
         files,
     };
 
+    cas_install::validate_tree(&tree)?;
     let tree_hash = store.put_tree(&tree)?;
     let source_name = source.file_name().map(|n| n.to_string_lossy().to_string());
     store.register_snapshot(&tree_hash, &tree, created_at, source_name, track, tags)?;
