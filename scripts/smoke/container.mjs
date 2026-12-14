@@ -167,6 +167,7 @@ try {
     "library-storage.mjs",
     "snapshot-deletion.mjs",
     "writer-session.mjs",
+    "generation-recovery.mjs",
   ])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   call([
@@ -542,6 +543,45 @@ try {
       JSON.stringify({ ...shared.config, checkOnly: true, expectedStored }),
     ).stdout,
   );
+  // Standalone maintenance must invalidate game caches without a web-side revision bump.
+  call([
+    "exec",
+    db,
+    "psql",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-U",
+    "drop",
+    "-d",
+    "drop",
+    "-c",
+    `UPDATE drop_cas.game_stats SET stored_bytes=999999 WHERE game_id='${shared.config.game}'`,
+  ]);
+  call([
+    "exec",
+    app,
+    "/usr/local/bin/downpour",
+    "cas",
+    "repack",
+    "--store",
+    "/data/shared-stats-library/shared",
+    "--no-gc",
+  ]);
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-shared-stats.mjs"],
+      true,
+      JSON.stringify({ ...shared.config, checkOnly: true, expectedStored }),
+    ).stdout,
+  );
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-generation-recovery.mjs"],
+      true,
+      JSON.stringify({ ...shared.config, expectedStored }),
+    ).stdout,
+  );
+
   for (let verifyCase = 0; verifyCase < 3; verifyCase++) {
     const scopedResult = call(
       ["exec", "-i", app, "node", "/tmp/drop-shared-stats.mjs"],

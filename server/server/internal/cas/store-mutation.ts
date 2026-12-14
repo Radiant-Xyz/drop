@@ -20,3 +20,7 @@ export function ownsCasStoreMutation(
 ) {
   return writers.get(canonicalPath) === reservation;
 }
+
+export function hasCasStoreMutation(canonicalPath: string): boolean {
+  return writers.has(canonicalPath);
+}

@@ -1,3 +1,4 @@
+import { libraryStorageBasis } from "./library-storage-cache";
 import { withUploadLock } from "~/utils/upload-lock";
 import { openCasWriterSession } from "./writer-session";
 import {
@@ -202,19 +203,28 @@ async function statsContext(gameId: string) {
   const location = await resolveGameCasLocation(gameId);
   const storePath = await canonicalStorePath(location.storeDir);
   const { snapshots } = await listCasGameState(gameId);
+  const generation = await libraryStorageBasis(storePath, true);
   const revision = await casStoreRevision(storePath);
   const basis = createHash("sha256")
     .update(
       JSON.stringify({
-        version: 1,
+        version: 2,
         storePath,
+        generation: generation.basis,
         revision,
         scope: location.scope,
         snapshots: snapshots.map((s) => [s.treeHash, s.totalSize]).sort(),
       }),
     )
     .digest("hex");
-  return { ...location, storePath, snapshots, revision, basis };
+  return {
+    ...location,
+    storePath,
+    snapshots,
+    revision,
+    basis,
+    stable: generation.stable,
+  };
 }
 async function computeGameStats(
   context: Awaited<ReturnType<typeof statsContext>>,
@@ -246,7 +256,8 @@ async function computeAndCacheGameStats(
   const stats = await computeGameStats(context, report);
   report?.({ phase: "stats.save", completed: 0, total: 1 });
   // A concurrent store mutation makes this result unsuitable for caching.
-  if ((await casStoreRevision(context.storePath)) === context.revision)
+  const after = await statsContext(gameId);
+  if (context.stable && after.stable && after.basis === context.basis)
     await upsertCachedCasStats(gameId, stats, context.basis);
   report?.({ phase: "stats.save", completed: 1, total: 1 });
   return stats;
@@ -263,7 +274,7 @@ export async function getOrComputeGameCasStats(
 ): Promise<GameCasStats> {
   const context = await statsContext(gameId);
   const cached = await getCachedCasStats(gameId, context.basis);
-  if (cached)
+  if (cached && context.stable)
     return {
       ...cached,
       storageScope: context.scope === "shared" ? "referenced" : "store",

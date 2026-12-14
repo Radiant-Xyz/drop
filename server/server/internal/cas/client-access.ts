@@ -37,7 +37,7 @@ export async function authorizeCasResources(
     return;
   }
   const dir = await resolveGameCasDir(gameId);
-  const generation = await libraryStorageBasis(dir, true);
+  const generation = await libraryStorageBasis(dir, true, false);
   if (!generation.stable)
     throw createError({
       statusCode: 503,
@@ -55,7 +55,7 @@ export async function authorizeCasResources(
       ),
     );
     const stableValue = value.then(async (closure) => {
-      const after = await libraryStorageBasis(dir, true);
+      const after = await libraryStorageBasis(dir, true, false);
       if (!after.stable || after.basis !== generation.basis)
         throw createError({
           statusCode: 503,

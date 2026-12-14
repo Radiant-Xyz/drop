@@ -30,14 +30,21 @@ export function libraryDiskUsageResult(
 /** Legacy stores have no marker. Unknown/active markers disable cache reuse. */
 export function libraryStorageGenerationStable(raw: string | null): boolean {
   if (raw === null) return true;
+  return parseLibraryStorageGeneration(raw)?.active === false;
+}
+
+export function parseLibraryStorageGeneration(
+  raw: string,
+): { version: 1; generation: string; active: boolean } | undefined {
   try {
     const value = JSON.parse(raw);
-    return (
+    if (
       value?.version === 1 &&
       typeof value.generation === "string" &&
-      value.active === false
-    );
+      typeof value.active === "boolean"
+    )
+      return { version: 1, generation: value.generation, active: value.active };
   } catch {
-    return false;
+    /* Unknown or malformed protocol data is not current cache authority. */
   }
 }
