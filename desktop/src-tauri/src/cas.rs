@@ -834,7 +834,10 @@ pub async fn check_cas_game_update(
     let Some(rec) = installs.get(game_id) else {
         return Ok(());
     };
-    if rec.ref_kind != "track" || !Path::new(&rec.install_dir).exists() {
+    let enabled = borrow_db_checked().applications.game_versions
+        .get(&cas_version_id(game_id))
+        .is_some_and(|version| version.user_configuration.enable_updates);
+    if !should_check_cas_updates(&rec.ref_kind, Path::new(&rec.install_dir).exists(), enabled) {
         return Ok(());
     }
 
@@ -856,6 +859,10 @@ pub async fn check_cas_game_update(
     sync_cas_game_status(app_handle, game_id, status, Some(gv));
     emit_cas_game_state(app_handle, game_id);
     Ok(())
+}
+
+fn should_check_cas_updates(ref_kind: &str, installed: bool, enabled: bool) -> bool {
+    ref_kind == "track" && installed && enabled
 }
 
 /// Check all CAS-installed track-following games for updates (used by the
@@ -1842,6 +1849,15 @@ async fn cas_patch_game_inner(
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn automatic_requests_respect_update_preferences_and_pinning() {
+        assert!(should_check_cas_updates("track", true, true));
+        assert!(!should_check_cas_updates("track", true, false));
+        assert!(!should_check_cas_updates("track", false, true));
+        assert!(!should_check_cas_updates("snapshot", true, true));
+        assert!(!should_check_cas_updates("tag", true, true));
+    }
 
     #[tokio::test]
     async fn uninstall_waits_for_confirmed_cleanup_and_observes_prior_completion() {

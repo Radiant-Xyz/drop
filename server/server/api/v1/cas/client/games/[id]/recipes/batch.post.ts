@@ -1,4 +1,8 @@
 import {
+  authorizeCasGame,
+  authorizeCasResources,
+} from "~/server/internal/cas/client-access";
+import {
   readCasRecipeJson,
   validateCasHash,
   validateGameId,
@@ -8,8 +12,10 @@ import { defineClientEventHandler } from "~/server/internal/clients/event-handle
 const MAX_BATCH = 512;
 
 export default defineClientEventHandler(async (h3, { fetchUser }) => {
-  await fetchUser();
+  const user = await fetchUser();
   const gameId = validateGameId(getRouterParam(h3, "id") ?? "");
+  await authorizeCasGame(user, gameId);
+  setResponseHeader(h3, "Cache-Control", "private, no-store");
   const body = (await readBody<{ hashes?: string[] }>(h3)) ?? {};
   const hashes = Array.isArray(body.hashes) ? body.hashes : [];
 
@@ -24,6 +30,7 @@ export default defineClientEventHandler(async (h3, { fetchUser }) => {
   }
 
   const unique = Array.from(new Set(hashes.map((h) => validateCasHash(h))));
+  await authorizeCasResources(gameId, "recipes", unique);
   const chunks: Buffer[] = [Buffer.from('{"recipes":{')];
   const results = await Promise.all(
     unique.map(async (hash) => ({

@@ -238,10 +238,10 @@ where
         let mut paths = std::collections::HashSet::new();
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i)?;
-            if entry.is_dir() {
+            if entry.is_dir() || entry.unix_mode().is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000)) {
                 continue;
             }
-            let norm = normalize_rel_path(entry.name())?;
+            let norm = normalize_rel_path(entry.name()?.as_ref())?;
             if !paths.insert(norm.clone()) { bail!("Duplicate archive path: {norm}"); }
             let executable = entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
             zip_entries.push((norm, i, entry.size(), executable));
@@ -299,7 +299,7 @@ where
                     store,
                     &mut index,
                     &entry.path,
-                    false,
+                    entry.executable,
                     &data,
                     config,
                     &mut stats,
@@ -310,7 +310,7 @@ where
                     &mut index,
                     &entry.path,
                     entry.size,
-                    false,
+                    entry.executable,
                     reader,
                     config,
                     &mut stats,
