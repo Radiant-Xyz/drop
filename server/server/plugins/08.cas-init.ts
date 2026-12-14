@@ -27,6 +27,7 @@ export default defineNitroPlugin(async (nitro) => {
     }
     logger.info("[CAS] isolated drop_cas schema initialized");
   } catch (err) {
-    logger.error(`[CAS] initialization warning: ${err}`);
+    logger.error(`[CAS] initialization failed: ${err}`);
+    throw err;
   }
 });
