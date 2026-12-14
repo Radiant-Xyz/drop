@@ -56,6 +56,7 @@ pub(super) fn format(path: &Path) -> Option<Format> {
 pub(super) struct Entry {
     pub path: String,
     pub size: u64,
+    pub executable: bool,
 }
 pub(super) struct EntryStream {
     pub entry: Entry,
@@ -89,6 +90,20 @@ fn regular_rar(directory: bool, redirection: bool, attr: u64, source: rars::Attr
         && !redirection
         && (!matches!(source, rars::AttrSource::Unix) || matches!(attr & 0o170000, 0 | 0o100000))
 }
+fn sevenzip_entry(entry: &sevenz_rust2::ArchiveEntry) -> Result<Option<Entry>> {
+    let unix = entry.has_windows_attributes && entry.windows_attributes & 0x8000 != 0;
+    let mode = entry.windows_attributes >> 16;
+    if entry.is_directory || entry.is_anti_item
+        || (unix && !matches!(mode & 0o170000, 0 | 0o100000))
+    {
+        return Ok(None);
+    }
+    Ok(Some(Entry {
+        path: normalize_rel_path(&entry.name)?,
+        size: entry.size,
+        executable: unix && mode & 0o111 != 0,
+    }))
+}
 fn tar_reader(paths: &[PathBuf], compression: Compression) -> Result<Box<dyn Read + Send>> {
     let file = ArchiveVolumes::open(paths)?;
     Ok(match compression {
@@ -111,6 +126,7 @@ fn tar_entry(entry: &tar::Entry<'_, Box<dyn Read + Send>>) -> Result<Entry> {
     Ok(Entry {
         path: normalize_rel_path(&path.to_string_lossy())?,
         size: entry.size(),
+        executable: entry.header().mode()? & 0o111 != 0,
     })
 }
 impl Prepared {
@@ -126,11 +142,8 @@ impl Prepared {
                     (DECODER_MEMORY_BYTES / 1024) as usize,
                 )?;
                 for entry in &reader.archive().files {
-                    if !entry.is_directory && !entry.is_anti_item {
-                        entries.push(Entry {
-                            path: normalize_rel_path(&entry.name)?,
-                            size: entry.size,
-                        });
+                    if let Some(entry) = sevenzip_entry(entry)? {
+                        entries.push(entry);
                     }
                 }
                 Decoder::SevenZip(reader)
@@ -171,6 +184,8 @@ impl Prepared {
                                 .context("RAR filename is not valid UTF-8")?,
                         )?,
                         size: meta.unpacked_size,
+                        executable: matches!(meta.attr_source(), rars::AttrSource::Unix)
+                            && meta.file_attr & 0o111 != 0,
                     };
                     ensure!(
                         by_name.insert(meta.name.clone(), entry.clone()).is_none(),
@@ -247,14 +262,10 @@ impl Prepared {
         match self.decoder {
             Decoder::SevenZip(mut archive) => {
                 archive.for_each_entries(|entry, reader| {
-                    if entry.is_directory || entry.is_anti_item {
+                    let Some(entry) = sevenzip_entry(entry).map_err(|e| {
+                        sevenz_rust2::Error::from(io::Error::other(e.to_string()))
+                    })? else {
                         return Ok(true);
-                    }
-                    let entry = Entry {
-                        path: normalize_rel_path(&entry.name).map_err(|e| {
-                            sevenz_rust2::Error::from(io::Error::other(e.to_string()))
-                        })?,
-                        size: entry.size,
                     };
                     let mut writer = open_entry(&send, entry).map_err(sevenz_rust2::Error::from)?;
                     io::copy(reader, &mut writer).map_err(sevenz_rust2::Error::from)?;
@@ -321,6 +332,81 @@ fn open_entry(send: &SyncSender<EntryStream>, entry: Entry) -> io::Result<PipeWr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archive_modes_preserve_executables_without_importing_links() {
+        for (mode, executable, regular) in [
+            (0o100755, true, true),
+            (0o100644, false, true),
+            (0o120777, false, false),
+            (0o010644, false, false),
+        ] {
+            let entry = sevenz_rust2::ArchiveEntry {
+                name: "file".into(),
+                has_windows_attributes: true,
+                windows_attributes: 0x8000 | (mode << 16),
+                ..Default::default()
+            };
+            let parsed = sevenzip_entry(&entry).unwrap();
+            assert_eq!(parsed.is_some(), regular);
+            if let Some(parsed) = parsed {
+                assert_eq!(parsed.executable, executable);
+            }
+            assert_eq!(regular_rar(false, false, mode as u64, rars::AttrSource::Unix), regular);
+        }
+        let entry = sevenz_rust2::ArchiveEntry {
+            name: "windows.exe".into(),
+            has_windows_attributes: true,
+            windows_attributes: 0x20,
+            ..Default::default()
+        };
+        assert!(!sevenzip_entry(&entry).unwrap().unwrap().executable);
+    }
+
+    #[test]
+    fn tar_ingestion_retains_executable_bits_and_excludes_symlinks() {
+        use crate::cas::{LocalCasStore, IngestConfig, ingest_snapshot};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.tar");
+        let mut archive = tar::Builder::new(std::fs::File::create(&path).unwrap());
+        for (name, mode) in [("launch.sh", 0o755), ("data.bin", 0o644)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(mode);
+            header.set_size(7);
+            header.set_cksum();
+            archive.append_data(&mut header, name, b"fixture".as_slice()).unwrap();
+        }
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_size(0);
+        link.set_mode(0o777);
+        archive.append_link(&mut link, "symlink", "launch.sh").unwrap();
+        archive.finish().unwrap();
+        drop(archive);
+        let store = LocalCasStore::open(temp.path().join("store")).unwrap();
+        let (tree, _) = ingest_snapshot(&store, &path, &IngestConfig::default(), None, &[], |_, _, _| {}).unwrap();
+        assert_eq!(tree.files.len(), 2);
+        assert!(tree.files.iter().find(|f| f.path == "launch.sh").unwrap().executable);
+        assert!(!tree.files.iter().find(|f| f.path == "data.bin").unwrap().executable);
+    }
+
+    #[test]
+    fn zip_ingestion_excludes_symlinks_and_preserves_executable_files() {
+        use crate::cas::{LocalCasStore, IngestConfig, ingest_snapshot};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("game.zip");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+        archive.start_file("launch.sh", options).unwrap();
+        archive.write_all(b"fixture").unwrap();
+        archive.add_symlink("symlink", "launch.sh", options).unwrap();
+        archive.finish().unwrap();
+        let store = LocalCasStore::open(temp.path().join("store")).unwrap();
+        let (tree, _) = ingest_snapshot(&store, &path, &IngestConfig::default(), None, &[], |_, _, _| {}).unwrap();
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.files[0].path, "launch.sh");
+        assert!(tree.files[0].executable);
+    }
+
     #[test]
     fn consumer_errors_release_a_blocked_decoder() {
         let temp = tempfile::tempdir().unwrap();
