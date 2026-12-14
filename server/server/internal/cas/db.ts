@@ -18,6 +18,15 @@ export interface CasSnapshotRow {
   created_at: Date;
 }
 
+export async function listCasSnapshotHashes(gameId: string): Promise<string[]> {
+  await ensureCasSchema();
+  const rows = await prisma.$queryRawUnsafe<Array<{ tree_hash: string }>>(
+    `SELECT tree_hash FROM drop_cas.snapshots WHERE game_id = $1 ORDER BY tree_hash`,
+    gameId,
+  );
+  return rows.map((row) => row.tree_hash);
+}
+
 export interface CasTrackRow {
   game_id: string;
   name: string;

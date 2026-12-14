@@ -1,3 +1,7 @@
+import {
+  authorizeCasGame,
+  authorizeCasResources,
+} from "~/server/internal/cas/client-access";
 import fsp from "node:fs/promises";
 import {
   resolveCasObjectPath,
@@ -15,8 +19,10 @@ const MAX_BATCH = 512;
  *   [u32 little-endian byte_len][framed DCAS object bytes]
  */
 export default defineClientEventHandler(async (h3, { fetchUser }) => {
-  await fetchUser();
+  const user = await fetchUser();
   const gameId = validateGameId(getRouterParam(h3, "id") ?? "");
+  await authorizeCasGame(user, gameId);
+  setResponseHeader(h3, "Cache-Control", "private, no-store");
   const body = (await readBody<{ hashes?: string[] }>(h3)) ?? {};
   const hashes = Array.isArray(body.hashes) ? body.hashes : [];
 
@@ -31,6 +37,7 @@ export default defineClientEventHandler(async (h3, { fetchUser }) => {
   }
 
   const validated = hashes.map((h) => validateCasHash(h));
+  await authorizeCasResources(gameId, "objects", validated);
   const paths = await Promise.all(
     validated.map((h) => resolveCasObjectPath(gameId, h)),
   );
