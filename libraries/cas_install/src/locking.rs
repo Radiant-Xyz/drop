@@ -20,6 +20,20 @@ mod tests {
     use crate::Root;
 
     #[test]
+    fn pool_ownership_follows_the_directory_when_its_path_changes() {
+        let parent = tempfile::tempdir().unwrap();
+        let original = parent.path().join("pool");
+        let moved = parent.path().join("renamed-pool");
+        std::fs::create_dir(&original).unwrap();
+        let first = Root::open(&original).unwrap().lock_store(false).unwrap();
+        std::fs::rename(&original, &moved).unwrap();
+        let alias = Root::open(&moved).unwrap();
+        assert!(alias.lock_store(false).is_err());
+        drop(first);
+        assert!(alias.lock_store(false).is_ok());
+    }
+
+    #[test]
     fn ending_a_lease_releases_it_even_if_an_inherited_handle_remains_open() {
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("game");

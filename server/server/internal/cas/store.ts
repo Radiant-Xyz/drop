@@ -1,4 +1,7 @@
 import { libraryStorageBasis } from "./library-storage-cache";
+import { physicalStoreIdentity } from "./store-identity";
+import { bindCasStoreMutation } from "./store-mutation";
+export { physicalStoreIdentity } from "./store-identity";
 import { withUploadLock } from "~/utils/upload-lock";
 import { openCasWriterSession } from "./writer-session";
 import {
@@ -394,6 +397,7 @@ function reserveWriter(storePath: string) {
 }
 type WriterSession = Awaited<ReturnType<typeof openCasWriterSession>>;
 const writerSessions = new WeakMap<() => void, WriterSession>();
+const writerIdentities = new WeakMap<() => void, string>();
 const writerOperations = new Set<{
   session?: WriterSession;
   finished: Promise<void>;
@@ -419,6 +423,10 @@ export async function withCasStoreMutation<T>(
   try {
     const session = await openCasWriterSession(resolveDownpourBin(), dir, wait);
     operation.session = session;
+    const identity = await physicalStoreIdentity(dir);
+    if (!bindCasStoreMutation(identity, release))
+      throw createError({ statusCode: 409, message: "CAS store is busy" });
+    writerIdentities.set(release, identity);
     writerSessions.set(release, session);
     if (writersClosing) throw new Error("CAS writers are shutting down");
     await casStoreRevision(storePath, true);
@@ -426,9 +434,10 @@ export async function withCasStoreMutation<T>(
   } finally {
     try {
       await operation.session?.close();
-      await casStoreRevision(storePath, true);
+      if (operation.session) await casStoreRevision(storePath, true);
     } finally {
       writerSessions.delete(release);
+      writerIdentities.delete(release);
       release();
       writerOperations.delete(operation);
       finish();
@@ -489,7 +498,12 @@ export async function runDownpourCas(
   if (inherited) {
     const storePath = store ? await canonicalStorePath(store) : undefined;
     const session = writerSessions.get(inherited);
-    if (!session || !storePath || !ownsCasStoreMutation(storePath, inherited))
+    if (
+      !session ||
+      !storePath ||
+      !ownsCasStoreMutation(storePath, inherited) ||
+      writerIdentities.get(inherited) !== (await physicalStoreIdentity(store!))
+    )
       throw new Error("Invalid CAS writer reservation");
     const activeRun: ActiveCasRun = {
       gameId: context?.gameId,
@@ -775,11 +789,11 @@ export async function deleteCasGameData(
         tree_hash,
         gameId,
       );
-      const pool = await canonicalStorePath(loc.storeDir);
+      const pool = await physicalStoreIdentity(loc.storeDir);
       let sharedOwner = false;
       for (const owner of owners) {
         const other = await resolveGameCasLocation(owner.game_id);
-        if ((await canonicalStorePath(other.storeDir)) === pool)
+        if ((await physicalStoreIdentity(other.storeDir)) === pool)
           sharedOwner = true;
       }
       if (!sharedOwner)

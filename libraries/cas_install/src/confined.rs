@@ -35,6 +35,17 @@ impl Root {
     pub fn lock_install(&self) -> anyhow::Result<super::FileLock> {
         self.lock_exclusive(false)
     }
+    /// Pool ownership follows the directory across bind mounts and container
+    /// namespaces. Unlike an installation, a pool is retained during removal.
+    pub fn lock_store(&self, wait: bool) -> anyhow::Result<super::FileLock> {
+        let lock = self.open_lock(&self.path.join(".drop-cas-writer.lock"))?;
+        if !lock.metadata()?.is_file() {
+            anyhow::bail!("CAS writer lock is not a regular file");
+        }
+        lock.sync_all()?;
+        self.sync_directory(&self.path)?;
+        Self::acquire_lock(lock, wait)
+    }
     pub fn lock_exclusive(&self, wait: bool) -> anyhow::Result<super::FileLock> {
         // Keep the lock outside the game directory so Windows can remove the
         // installation while its operation still owns the lease. Persistent lock
@@ -46,6 +57,9 @@ impl Root {
         let parent_root = Root::open(parent)?;
         let identity = blake3::hash(canonical.as_os_str().as_encoded_bytes());
         let lock = parent_root.open_lock(&parent.join(format!(".drop-cas-lock-{identity}")))?;
+        Self::acquire_lock(lock, wait)
+    }
+    fn acquire_lock(lock: fs::File, wait: bool) -> anyhow::Result<super::FileLock> {
         if wait {
             lock.lock()?;
         } else {

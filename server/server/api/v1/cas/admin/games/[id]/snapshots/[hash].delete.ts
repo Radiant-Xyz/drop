@@ -4,7 +4,7 @@ import {
   refreshGameCasStats,
   resolveGameCasLocation,
   runDownpourCas,
-  canonicalStorePath,
+  physicalStoreIdentity,
   validateCasHash,
   validateGameId,
   withCasStoreMutation,
@@ -34,11 +34,11 @@ export default defineEventHandler(async (h3) => {
       treeHash,
       gameId,
     );
-    const pool = await canonicalStorePath(loc.storeDir);
+    const pool = await physicalStoreIdentity(loc.storeDir);
     let sharedOwner = false;
     for (const owner of owners) {
       const other = await resolveGameCasLocation(owner.game_id);
-      if ((await canonicalStorePath(other.storeDir)) === pool)
+      if ((await physicalStoreIdentity(other.storeDir)) === pool)
         sharedOwner = true;
     }
     // Do filesystem work first. On CLI failure the DB membership remains intact;
