@@ -218,6 +218,39 @@ fn make_progress_reporter(verb: &'static str) -> Box<dyn FnMut(usize, usize, &st
 }
 
 pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
+    let mutation = match &cmd {
+        CasCommands::Ingest { store, .. }
+        | CasCommands::Tag { store, .. }
+        | CasCommands::Track { store, .. }
+        | CasCommands::DeleteSnapshot { store, .. }
+        | CasCommands::Gc { store, .. }
+        | CasCommands::Repack { store, .. }
+        | CasCommands::Verify {
+            store,
+            rebuild_refs: true,
+            ..
+        } => Some(LocalCasStore::open(store)?),
+        _ => None,
+    };
+    if let Some(store) = &mutation {
+        if let Err(error) = store.mark_storage_generation(true) {
+            eprintln!(
+                "Warning: size-cache tracking is unavailable: {error}. Force a library size measurement after this command."
+            );
+        }
+    }
+    let result = run_cas_command_inner(cmd);
+    if let Some(store) = &mutation {
+        if let Err(error) = store.mark_storage_generation(false) {
+            eprintln!(
+                "Warning: size-cache tracking is unavailable: {error}. Force a library size measurement after this command."
+            );
+        }
+    }
+    result
+}
+
+fn run_cas_command_inner(cmd: CasCommands) -> Result<()> {
     match cmd {
         CasCommands::Ingest {
             source,
@@ -617,5 +650,59 @@ mod password_tests {
             read_archive_password(serde_json::to_string(&"x".repeat(4097)).unwrap().as_bytes())
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod storage_generation_tests {
+    use super::*;
+
+    #[test]
+    fn optional_cache_tracking_does_not_prevent_cleanup() {
+        let root = std::env::temp_dir().join(format!(
+            "drop-cli-cache-failure-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _store = LocalCasStore::open(&root).unwrap();
+        // A directory at the sidecar path makes atomic marker replacement fail.
+        std::fs::create_dir(root.join(".storage-generation.json")).unwrap();
+        run_cas_command(CasCommands::Gc {
+            store: root.clone(),
+            progress_json: false,
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn readonly_commands_preserve_generation_and_failed_writes_finish_it() {
+        let root = std::env::temp_dir().join(format!(
+            "drop-cli-generation-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let store = LocalCasStore::open(&root).unwrap();
+        store.mark_storage_generation(false).unwrap();
+        let marker = root.join(".storage-generation.json");
+        let before = std::fs::read(&marker).unwrap();
+        run_cas_command(CasCommands::List {
+            store: root.clone(),
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&marker).unwrap(), before);
+        std::fs::write(root.join("refs.json"), b"invalid").unwrap();
+        assert!(
+            run_cas_command(CasCommands::Gc {
+                store: root.clone(),
+                progress_json: false
+            })
+            .is_err()
+        );
+        let after = std::fs::read(&marker).unwrap();
+        assert_ne!(before, after);
+        let value: serde_json::Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(value["active"], false);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

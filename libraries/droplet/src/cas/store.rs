@@ -85,6 +85,24 @@ impl LocalCasStore {
         Ok(Self { root })
     }
 
+    /// Durable generation for physical-size caches, shared with the web server.
+    /// A mutation marks active before touching data and writes a new idle generation
+    /// afterward, including failure paths. Readers never cache an active generation.
+    pub fn mark_storage_generation(&self, active: bool) -> Result<()> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let value = serde_json::json!({"version":1,"generation":format!("{}-{nonce}", std::process::id()),"active":active});
+        let mut tmp = NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(&mut tmp, &value)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(self.root.join(".storage-generation.json"))
+            .map_err(|error| error.error)?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        Ok(())
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
