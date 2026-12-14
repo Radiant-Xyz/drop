@@ -299,6 +299,10 @@ const scheduledTasks: {
     description:
       "Downloads the LaunchBox metadata archive and rebuilds the local index.",
   },
+  "cas:library-storage": {
+    name: t("casStorage.taskName"),
+    description: t("casStorage.taskDescription"),
+  },
   "cas:ingest": {
     name: "",
     description: "",

@@ -29,6 +29,13 @@
               {{ $t("options") }}
             </th>
             <th
+              v-if="hasCasSources"
+              scope="col"
+              class="px-3 py-3.5 text-left text-sm font-semibold text-zinc-100"
+            >
+              {{ $t("casStorage.sizeOnDisk") }}
+            </th>
+            <th
               scope="col"
               class="px-3 py-3.5 text-left text-sm font-semibold text-zinc-100"
             >
@@ -77,6 +84,16 @@
             </td>
             <td class="whitespace-nowrap px-3 py-4 text-sm text-zinc-400">
               {{ source.options }}
+            </td>
+            <td
+              v-if="hasCasSources"
+              class="whitespace-nowrap px-3 py-4 text-sm text-zinc-400"
+            >
+              <CasLibraryStorageSize
+                v-if="measureCasStorage && isCasSource(source)"
+                :library="source"
+              />
+              <span v-else>{{ $t("casStorage.noMeasurement") }}</span>
             </td>
             <td class="whitespace-nowrap px-3 py-4 text-sm text-zinc-400">
               {{ source.fsStats && formatBytes(source.fsStats.totalSpace) }}
@@ -157,6 +174,9 @@
           </tr>
         </tbody>
       </table>
+      <p v-if="hasCasSources" class="mt-2 text-xs text-zinc-500">
+        {{ $t("casStorage.help") }}
+      </p>
     </div>
   </div>
 </template>
@@ -178,16 +198,26 @@ import { getPercentage } from "~/utils/utils";
 
 const {
   sources,
+  measureCasStorage = true,
   deleteSource = undefined,
   editSource = undefined,
   manageSource = undefined,
 } = defineProps<{
   sources: WorkingLibrarySource[];
   summaryMode?: boolean;
+  measureCasStorage?: boolean;
   deleteSource?: (id: number) => void;
   editSource?: (id: number) => void;
   manageSource?: (id: number) => void;
 }>();
+
+function isCasSource(source: WorkingLibrarySource) {
+  return (
+    source.backend === "ContentAddressableStorage" ||
+    source.backend === "SharedContentAddressableStorage"
+  );
+}
+const hasCasSources = computed(() => sources.some(isCasSource));
 
 const { t } = useI18n();
 

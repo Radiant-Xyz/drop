@@ -235,6 +235,16 @@
     "viewCleanupTask": "View cleanup task",
     "viewMaintenanceTask": "View maintenance task"
   },
+  "casStorage": {
+    "failed": "Measurement unavailable",
+    "help": "Filesystem-reported allocated space in CAS stores, including metadata and unused objects. Shared filesystem extents may be counted more than once.",
+    "measuring": "Measuring…",
+    "noMeasurement": "—",
+    "retry": "Retry",
+    "sizeOnDisk": "Size on disk",
+    "taskDescription": "Measures allocated storage for a CAS library.",
+    "taskName": "Measure CAS library size"
+  },
   "casUploads": {
     "addQueue": "Add {count} archive(s) to queue",
     "advanceHead": "Set as the track’s active version",

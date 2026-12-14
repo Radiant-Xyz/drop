@@ -275,6 +275,10 @@ export async function ensureCasSchema(): Promise<void> {
     `);
   }
 
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS drop_cas.library_storage_stats (
+    library_id TEXT PRIMARY KEY, store_root TEXT NOT NULL, basis TEXT, measurement JSONB NOT NULL
+  )`);
+
   initialized = true;
 }
 
