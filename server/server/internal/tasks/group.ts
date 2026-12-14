@@ -23,6 +23,9 @@ export const taskGroups = {
   "metadata:launchbox-index": {
     concurrency: false,
   },
+  "cas:library-storage": {
+    concurrency: true,
+  },
   "cas:ingest": {
     concurrency: true,
   },

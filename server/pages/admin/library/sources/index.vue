@@ -21,6 +21,7 @@
     <div class="mt-4 flow-root">
       <SourceTable
         :sources="sources"
+        :measure-cas-storage="!token"
         :edit-source="edit"
         :delete-source="deleteSource"
         :manage-source="token ? undefined : manage"

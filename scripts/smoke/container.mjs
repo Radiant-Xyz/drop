@@ -175,6 +175,7 @@ try {
     "shared-stats.mjs",
     "image-uploads.mjs",
     "launch-config.mjs",
+    "library-storage.mjs",
   ])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   call([
@@ -613,6 +614,67 @@ try {
     assert.ok(schema.includes(value), `missing schema value ${value}`);
   console.log(
     "Container smoke passed: fresh migrations, existing/CAS library types, nginx, Nuxt assets/styles, API authorization, torrential, installed downpour CAS round trip.",
+  );
+  const storageConfig = {
+    isolated: fixture,
+    shared: shared.config,
+    nonCasLibrary: undefined,
+  };
+  // The image fixture is a normal Filesystem library, not a CAS backend.
+  storageConfig.nonCasLibrary = call([
+    "exec",
+    db,
+    "psql",
+    "-U",
+    "drop",
+    "-d",
+    "drop",
+    "-Atc",
+    `SELECT "libraryId" FROM "Game" WHERE id='${imageFixture.game}'`,
+  ]).stdout.trim();
+  const storageRun = (mode, extra = {}) =>
+    JSON.parse(
+      call(
+        ["exec", "-i", app, "node", "/tmp/drop-library-storage.mjs"],
+        true,
+        JSON.stringify({ ...storageConfig, mode, ...extra }),
+      ).stdout,
+    );
+  const storageDone = async (ids) => {
+    for (const taskId of ids) {
+      assert.match(taskId, /^[a-f0-9-]{36}$/);
+      await ready("library allocated storage measurement", () => {
+        const raw = call([
+          "exec",
+          db,
+          "psql",
+          "-U",
+          "drop",
+          "-d",
+          "drop",
+          "-Atc",
+          `SELECT row_to_json(t) FROM (SELECT success,progress,actions,log FROM "Task" WHERE id='${taskId}') t`,
+        ]).stdout.trim();
+        if (!raw) return false;
+        const task = JSON.parse(raw);
+        assert.equal(task.success, true);
+        assert.equal(task.progress, 100);
+        assert.deepEqual(task.actions, ["Open Library:/admin/library/sources"]);
+        assert.ok(task.log.some((line) => JSON.parse(line).libraryDiskUsage));
+        return true;
+      });
+    }
+  };
+  await storageDone(storageRun("start").tasks);
+  const storageCache = storageRun("cached");
+  await storageDone(
+    storageRun("invalidate", { previous: storageCache.usages }).tasks,
+  );
+  storageRun("cached");
+  await storageDone(storageRun("force").tasks);
+  storageRun("cached");
+  console.log(
+    "Library storage smoke passed: both CAS backends match du allocated bytes, metadata included, read ACLs enforced, durable cache reused, standalone CLI changes invalidate, forced requests stay asynchronous, tasks link only to library sources.",
   );
   // Reproduce running from a checkout with a sibling source directory, but no Cargo.
   const override = `${id}-executable-override`;

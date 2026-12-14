@@ -77,3 +77,37 @@ invalidation finishes, including failure and cancellation paths. Snapshot deleti
 reserves before changing database membership and passes that reservation to its
 child operation. This excludes overlapping managed mutations within the server
 process; separate CLI processes still require operator coordination.
+
+## Library size on disk
+
+Library Sources measures filesystem-reported allocation in `baseDir/shared` for
+shared CAS, or the complete `baseDir/games` directory for isolated CAS. This
+includes recipes, manifests, unused objects and directory metadata. It excludes
+archives staged outside those store roots. Hard links count once per measurement;
+internal symlinks are not followed. Allocated bytes are `stat.blocks * 512`, not
+apparent file lengths. Filesystem compression, snapshots and shared extents can
+make this differ from exclusive device usage; shared extents may count repeatedly.
+Unsupported allocation reporting is an error, never a fallback to raw file size.
+
+The initial source-list request does not scan stores. A separate authenticated
+request returns a current cached measurement immediately, or the previous value
+plus a library-scoped background task. Scans are serialized to bound storage IO.
+Each table row monitors its own task, retaining an old value with a spinner until
+completion. Completed measurements persist in `drop_cas.library_storage_stats`.
+
+Cache validity includes the canonical root, root metadata, managed store revisions
+and CLI generation markers. The marker `.storage-generation.json` contains
+`version: 1`, a `generation` string and an `active` boolean. Mutating CLI commands
+atomically advance it before and after execution, including ordinary error paths.
+Read-only commands leave it unchanged. An active, unreadable, malformed or unsupported marker
+prevents cache reuse. A measurement is cached as current only when its basis is
+stable across the scan and cache persistence completes before task success.
+Older CLI versions and out-of-band filesystem edits do not participate in this
+protocol. After such changes, an authorized administrator can POST
+`{"force":true}` to `/api/v1/cas/admin/libraries/<library-id>/storage` to remeasure.
+The endpoint requires `library:sources:read` and resolves only configured roots.
+Generation tracking is advisory: if its metadata cannot be written (for example on
+a full filesystem), the CLI warns but still permits the underlying operation,
+particularly cleanup. Managed server operations also advance database revisions;
+after a standalone tracking failure, force a measurement before trusting a cached
+size. An unreadable marker always disables cache reuse.
