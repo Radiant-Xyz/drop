@@ -438,7 +438,7 @@
           {{ formatBytes(casState.stats.logicalBytes) }}
         </div>
         <div class="text-xs text-zinc-500 mt-1">
-          Across this game’s snapshots
+          {{ $t("casMaintenance.logicalRawHelp") }}
         </div>
       </div>
       <div class="rounded-lg bg-zinc-950 border border-zinc-800 p-4">
