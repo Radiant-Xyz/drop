@@ -165,6 +165,7 @@ try {
     "shared-stats.mjs",
     "launch-config.mjs",
     "library-storage.mjs",
+    "snapshot-deletion.mjs",
   ])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   call([
@@ -658,6 +659,14 @@ try {
   console.log(
     "Library storage smoke passed: both CAS backends match du allocated bytes, metadata included, read ACLs enforced, durable cache reused, standalone CLI changes invalidate, forced requests stay asynchronous, tasks link only to library sources.",
   );
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-snapshot-deletion.mjs"],
+      true,
+      JSON.stringify(fixture),
+    ).stdout,
+  );
+
   // Reproduce running from a checkout with a sibling source directory, but no Cargo.
   const override = `${id}-executable-override`;
   containers.push(override);

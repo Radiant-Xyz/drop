@@ -363,7 +363,7 @@ export function cancelCasTask(gameId: string, taskId: string): boolean {
   return false;
 }
 
-async function canonicalStorePath(dir: string) {
+export async function canonicalStorePath(dir: string) {
   return fsp.realpath(dir).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return path.resolve(dir);

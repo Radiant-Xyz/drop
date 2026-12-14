@@ -4,7 +4,7 @@ import {
   refreshGameCasStats,
   resolveGameCasLocation,
   runDownpourCas,
-  syncGameRefsToDb,
+  canonicalStorePath,
   validateCasHash,
   validateGameId,
   withCasStoreMutation,
@@ -19,45 +19,64 @@ export default defineEventHandler(async (h3) => {
 
   const loc = await resolveGameCasLocation(gameId);
   await withCasStoreMutation(loc.storeDir, async (storeReservation) => {
-    await prisma.$executeRawUnsafe(
-      `DELETE FROM drop_cas.track_snapshots WHERE game_id = $1 AND tree_hash = $2`,
+    const snapshot = await prisma.$queryRawUnsafe<Array<{ tree_hash: string }>>(
+      `SELECT tree_hash FROM drop_cas.snapshots WHERE game_id = $1 AND tree_hash = $2`,
       gameId,
       treeHash,
     );
-    await prisma.$executeRawUnsafe(
-      `DELETE FROM drop_cas.tracks WHERE game_id = $1 AND head_tree_hash = $2`,
+    if (!snapshot.length)
+      throw createError({
+        statusCode: 404,
+        message: "Snapshot not found in this game",
+      });
+    const owners = await prisma.$queryRawUnsafe<Array<{ game_id: string }>>(
+      `SELECT game_id FROM drop_cas.snapshots WHERE tree_hash = $1 AND game_id <> $2`,
+      treeHash,
       gameId,
-      treeHash,
     );
-    await prisma.$executeRawUnsafe(
-      `DELETE FROM drop_cas.tags WHERE game_id = $1 AND tree_hash = $2`,
-      gameId,
-      treeHash,
-    );
-    await prisma.$executeRawUnsafe(
-      `DELETE FROM drop_cas.snapshots WHERE game_id = $1 AND tree_hash = $2`,
-      gameId,
-      treeHash,
-    );
-    await prisma.$executeRawUnsafe(
-      `DELETE FROM drop_cas.launch_profile_assignments WHERE game_id = $1 AND ref_kind = 'snapshot' AND ref_key = $2`,
-      gameId,
-      treeHash,
-    );
-
-    // Only delete the tree from disk if no other game in a shared pool still references it
-    const remaining = await prisma.$queryRawUnsafe<Array<{ cnt: string }>>(
-      `SELECT COUNT(*)::text AS cnt FROM drop_cas.snapshots WHERE tree_hash = $1`,
-      treeHash,
-    );
-    if (Number(remaining[0]?.cnt ?? "0") === 0) {
+    const pool = await canonicalStorePath(loc.storeDir);
+    let sharedOwner = false;
+    for (const owner of owners) {
+      const other = await resolveGameCasLocation(owner.game_id);
+      if ((await canonicalStorePath(other.storeDir)) === pool)
+        sharedOwner = true;
+    }
+    // Do filesystem work first. On CLI failure the DB membership remains intact;
+    // on a later DB failure retrying this idempotent deletion completes publication.
+    if (!sharedOwner) {
       await runDownpourCas(
         ["delete-snapshot", treeHash, "--store", loc.storeDir],
         () => {},
         { gameId, taskRef: {}, storeReservation },
       );
     }
-    await syncGameRefsToDb(gameId);
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(
+        `DELETE FROM drop_cas.track_snapshots WHERE game_id = $1 AND tree_hash = $2`,
+        gameId,
+        treeHash,
+      );
+      await tx.$executeRawUnsafe(
+        `DELETE FROM drop_cas.tracks WHERE game_id = $1 AND head_tree_hash = $2`,
+        gameId,
+        treeHash,
+      );
+      await tx.$executeRawUnsafe(
+        `DELETE FROM drop_cas.tags WHERE game_id = $1 AND tree_hash = $2`,
+        gameId,
+        treeHash,
+      );
+      await tx.$executeRawUnsafe(
+        `DELETE FROM drop_cas.snapshots WHERE game_id = $1 AND tree_hash = $2`,
+        gameId,
+        treeHash,
+      );
+      await tx.$executeRawUnsafe(
+        `DELETE FROM drop_cas.launch_profile_assignments WHERE game_id = $1 AND ref_kind = 'snapshot' AND ref_key = $2`,
+        gameId,
+        treeHash,
+      );
+    });
   });
   await refreshGameCasStats(gameId);
 
