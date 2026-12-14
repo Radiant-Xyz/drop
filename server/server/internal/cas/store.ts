@@ -1,3 +1,11 @@
+import { libraryStorageBasis } from "./library-storage-cache";
+import { casStoreRefName } from "~/utils/cas-store-ref";
+export { casStoreRefName } from "~/utils/cas-store-ref";
+import { physicalStoreIdentity } from "./store-identity";
+import { bindCasStoreMutation } from "./store-mutation";
+export { physicalStoreIdentity } from "./store-identity";
+import { withUploadLock } from "~/utils/upload-lock";
+import { openCasWriterSession } from "./writer-session";
 import {
   reserveCasStoreMutation,
   ownsCasStoreMutation,
@@ -34,6 +42,7 @@ import {
   upsertCasTag,
   upsertCasTrack,
   addSnapshotToCasTrack,
+  withCasGameTransaction,
 } from "./db";
 
 export type { CasDiskStats } from "./disk-stats";
@@ -41,8 +50,8 @@ export type { CasDiskStats } from "./disk-stats";
 const HASH_RE = /^[0-9a-f]{64}$/;
 const GAME_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
-export function validateCasHash(hash: string): string {
-  if (!HASH_RE.test(hash)) {
+export function validateCasHash(hash: unknown): string {
+  if (typeof hash !== "string" || !HASH_RE.test(hash)) {
     throw createError({
       statusCode: 400,
       message: "Invalid BLAKE3 hash parameter",
@@ -51,8 +60,8 @@ export function validateCasHash(hash: string): string {
   return hash;
 }
 
-export function validateGameId(gameId: string): string {
-  if (!GAME_ID_RE.test(gameId)) {
+export function validateGameId(gameId: unknown): string {
+  if (typeof gameId !== "string" || !GAME_ID_RE.test(gameId)) {
     throw createError({
       statusCode: 400,
       message: "Invalid game ID parameter",
@@ -61,8 +70,8 @@ export function validateGameId(gameId: string): string {
   return gameId;
 }
 
-export function validateRefName(name: string): string {
-  if (!isCasRefName(name)) {
+export function validateRefName(name: unknown): string {
+  if (typeof name !== "string" || !isCasRefName(name)) {
     throw createError({
       statusCode: 400,
       message:
@@ -103,6 +112,7 @@ export async function resolveGameCasLocation(
       library: { select: { id: true, backend: true, options: true } },
     },
   });
+  if (!game) throw createError({ statusCode: 404, message: "Game not found" });
 
   if (
     game?.library?.backend === LibraryBackend.ContentAddressableStorage ||
@@ -200,19 +210,28 @@ async function statsContext(gameId: string) {
   const location = await resolveGameCasLocation(gameId);
   const storePath = await canonicalStorePath(location.storeDir);
   const { snapshots } = await listCasGameState(gameId);
+  const generation = await libraryStorageBasis(storePath, true);
   const revision = await casStoreRevision(storePath);
   const basis = createHash("sha256")
     .update(
       JSON.stringify({
-        version: 1,
+        version: 2,
         storePath,
+        generation: generation.basis,
         revision,
         scope: location.scope,
         snapshots: snapshots.map((s) => [s.treeHash, s.totalSize]).sort(),
       }),
     )
     .digest("hex");
-  return { ...location, storePath, snapshots, revision, basis };
+  return {
+    ...location,
+    storePath,
+    snapshots,
+    revision,
+    basis,
+    stable: generation.stable,
+  };
 }
 async function computeGameStats(
   context: Awaited<ReturnType<typeof statsContext>>,
@@ -244,7 +263,8 @@ async function computeAndCacheGameStats(
   const stats = await computeGameStats(context, report);
   report?.({ phase: "stats.save", completed: 0, total: 1 });
   // A concurrent store mutation makes this result unsuitable for caching.
-  if ((await casStoreRevision(context.storePath)) === context.revision)
+  const after = await statsContext(gameId);
+  if (context.stable && after.stable && after.basis === context.basis)
     await upsertCachedCasStats(gameId, stats, context.basis);
   report?.({ phase: "stats.save", completed: 1, total: 1 });
   return stats;
@@ -261,7 +281,7 @@ export async function getOrComputeGameCasStats(
 ): Promise<GameCasStats> {
   const context = await statsContext(gameId);
   const cached = await getCachedCasStats(gameId, context.basis);
-  if (cached)
+  if (cached && context.stable)
     return {
       ...cached,
       storageScope: context.scope === "shared" ? "referenced" : "store",
@@ -363,7 +383,7 @@ export function cancelCasTask(gameId: string, taskId: string): boolean {
   return false;
 }
 
-async function canonicalStorePath(dir: string) {
+export async function canonicalStorePath(dir: string) {
   return fsp.realpath(dir).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return path.resolve(dir);
@@ -379,17 +399,64 @@ function reserveWriter(storePath: string) {
     });
   return release;
 }
-/** Reserve before database changes as well as filesystem mutation. */
+type WriterSession = Awaited<ReturnType<typeof openCasWriterSession>>;
+const writerSessions = new WeakMap<() => void, WriterSession>();
+const writerIdentities = new WeakMap<() => void, string>();
+const writerOperations = new Set<{
+  session?: WriterSession;
+  finished: Promise<void>;
+}>();
+let writersClosing = false;
+
+/** Reserve before database changes, and hold the OS lease through publication. */
 export async function withCasStoreMutation<T>(
   dir: string,
   run: (reservation: () => void) => Promise<T>,
+  wait = false,
 ): Promise<T> {
-  const release = reserveWriter(await canonicalStorePath(dir));
+  if (writersClosing) throw new Error("CAS writers are shutting down");
+  const storePath = await canonicalStorePath(dir);
+  const release = reserveWriter(storePath);
+  let finish!: () => void;
+  const operation: { session?: WriterSession; finished: Promise<void> } = {
+    finished: new Promise<void>((resolve) => {
+      finish = resolve;
+    }),
+  };
+  writerOperations.add(operation);
   try {
+    const session = await openCasWriterSession(resolveDownpourBin(), dir, wait);
+    operation.session = session;
+    const identity = await physicalStoreIdentity(dir);
+    if (!bindCasStoreMutation(identity, release))
+      throw createError({ statusCode: 409, message: "CAS store is busy" });
+    writerIdentities.set(release, identity);
+    writerSessions.set(release, session);
+    if (writersClosing) throw new Error("CAS writers are shutting down");
+    await casStoreRevision(storePath, true);
     return await run(release);
   } finally {
-    release();
+    try {
+      await operation.session?.close();
+      if (operation.session) await casStoreRevision(storePath, true);
+    } finally {
+      writerSessions.delete(release);
+      writerIdentities.delete(release);
+      release();
+      writerOperations.delete(operation);
+      finish();
+    }
   }
+}
+
+/** Kill only commands, then await each complete operation. An idle helper still
+ * protects DB publication; do not drop its lease in the middle of that phase. */
+export async function shutdownCasWriters() {
+  writersClosing = true;
+  const operations = [...writerOperations];
+  for (const { session } of operations)
+    if (session?.running) session.child.kill("SIGTERM");
+  await Promise.all(operations.map((operation) => operation.finished));
 }
 
 /** Spawn `downpour cas ...` safely with argument arrays (never a shell). */
@@ -405,162 +472,261 @@ export async function runDownpourCas(
   input?: string,
 ): Promise<string[]> {
   const mutates =
-    ["ingest", "gc", "repack", "delete-snapshot"].includes(args[0]!) ||
-    args.includes("--rebuild-refs");
+    [
+      "ingest",
+      "gc",
+      "repack",
+      "delete-snapshot",
+      "delete-ref",
+      "tag",
+      "track",
+    ].includes(args[0]!) || args.includes("--rebuild-refs");
   const storeIndex = args.indexOf("--store");
-  const store = mutates && storeIndex >= 0 ? args[storeIndex + 1] : undefined;
-  const storePath = store ? await canonicalStorePath(store) : undefined;
+  const store = storeIndex >= 0 ? args[storeIndex + 1] : undefined;
   const inherited = context?.storeReservation;
-  if (inherited && (!storePath || !ownsCasStoreMutation(storePath, inherited)))
-    throw new Error("Invalid CAS writer reservation");
-  const release =
-    storePath && !inherited ? reserveWriter(storePath) : undefined;
-  try {
-    if (storePath) await casStoreRevision(storePath, true);
-    return await new Promise<string[]>((resolve, reject) => {
-      const bin = resolveDownpourBin();
-      const child = spawn(bin, ["cas", ...args], {
-        shell: false,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
+  if (mutates && !inherited) {
+    if (!store) throw new Error("CAS mutation requires a store");
+    return withCasStoreMutation(store, (storeReservation) =>
+      runDownpourCas(
+        args,
+        onOutput,
+        {
+          ...context,
+          taskRef: context?.taskRef ?? {},
+          storeReservation,
+        },
+        input,
+      ),
+    );
+  }
+  if (inherited) {
+    const storePath = store ? await canonicalStorePath(store) : undefined;
+    const session = writerSessions.get(inherited);
+    if (
+      !session ||
+      !storePath ||
+      !ownsCasStoreMutation(storePath, inherited) ||
+      writerIdentities.get(inherited) !== (await physicalStoreIdentity(store!))
+    )
+      throw new Error("Invalid CAS writer reservation");
+    const activeRun: ActiveCasRun = {
+      gameId: context?.gameId,
+      libraryId: context?.libraryId,
+      taskRef: context!.taskRef,
+      child: session.child,
+      cancelled: false,
+    };
+    activeCasRuns.add(activeRun);
+    try {
+      return await session.run(args, input, onOutput);
+    } catch (error) {
+      if (activeRun.cancelled) throw new Error("Task cancelled by user");
+      throw error;
+    } finally {
+      activeCasRuns.delete(activeRun);
+    }
+  }
+  // Read-only standalone commands do not acquire a writer lease.
+  return await new Promise<string[]>((resolve, reject) => {
+    const bin = resolveDownpourBin();
+    const child = spawn(bin, ["cas", ...args], {
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
 
-      // Keep the reservation until the child exits, including stream failure paths.
-      let streamError: Error | undefined;
-      const stopOnStreamError = (error: Error) => {
-        streamError = error;
-        child.kill("SIGTERM");
-      };
-      // Password input never enters process arguments, environment, task data or logs.
-      child.stdin.on("error", stopOnStreamError);
-      child.stdin.end(input);
+    // Keep the reservation until the child exits, including stream failure paths.
+    let streamError: Error | undefined;
+    const stopOnStreamError = (error: Error) => {
+      streamError = error;
+      child.kill("SIGTERM");
+    };
+    // Password input never enters process arguments, environment, task data or logs.
+    child.stdin.on("error", stopOnStreamError);
+    child.stdin.end(input);
 
-      const activeRun: ActiveCasRun | null = context
-        ? {
-            gameId: context.gameId,
-            libraryId: context.libraryId,
-            taskRef: context.taskRef,
-            child,
-            cancelled: false,
-          }
-        : null;
-      if (activeRun) activeCasRuns.add(activeRun);
+    const activeRun: ActiveCasRun | null = context
+      ? {
+          gameId: context.gameId,
+          libraryId: context.libraryId,
+          taskRef: context.taskRef,
+          child,
+          cancelled: false,
+        }
+      : null;
+    if (activeRun) activeCasRuns.add(activeRun);
 
-      const lines: string[] = [];
-      const handleLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        lines.push(trimmed);
-        onOutput(trimmed);
-      };
-      readCasProcessLines(child.stdout, handleLine).on(
-        "error",
-        stopOnStreamError,
+    const lines: string[] = [];
+    const handleLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      lines.push(trimmed);
+      onOutput(trimmed);
+    };
+    readCasProcessLines(child.stdout, handleLine).on(
+      "error",
+      stopOnStreamError,
+    );
+    readCasProcessLines(child.stderr, handleLine).on(
+      "error",
+      stopOnStreamError,
+    );
+
+    child.on("error", (err) => {
+      if (activeRun) activeCasRuns.delete(activeRun);
+      reject(
+        new Error(`Failed to launch downpour binary '${bin}': ${err.message}`),
       );
-      readCasProcessLines(child.stderr, handleLine).on(
-        "error",
-        stopOnStreamError,
-      );
+    });
 
-      child.on("error", (err) => {
-        if (activeRun) activeCasRuns.delete(activeRun);
+    child.on("close", (code) => {
+      if (activeRun) activeCasRuns.delete(activeRun);
+      if (activeRun?.cancelled) {
+        reject(new Error("Task cancelled by user"));
+      } else if (streamError) {
+        reject(streamError);
+      } else if (code === 0) {
+        resolve(lines);
+      } else {
         reject(
           new Error(
-            `Failed to launch downpour binary '${bin}': ${err.message}`,
+            `downpour cas exited with code ${code}: ${lines.slice(-5).join(" | ")}`,
           ),
         );
-      });
-
-      child.on("close", (code) => {
-        if (activeRun) activeCasRuns.delete(activeRun);
-        if (activeRun?.cancelled) {
-          reject(new Error("Task cancelled by user"));
-        } else if (streamError) {
-          reject(streamError);
-        } else if (code === 0) {
-          resolve(lines);
-        } else {
-          reject(
-            new Error(
-              `downpour cas exited with code ${code}: ${lines.slice(-5).join(" | ")}`,
-            ),
-          );
-        }
-      });
+      }
     });
-  } finally {
-    try {
-      if (storePath) await casStoreRevision(storePath, true);
-    } finally {
-      release?.();
-    }
+  });
+}
+
+const importedRefs = new Map<string, string>();
+async function refsFingerprint(file: string) {
+  try {
+    const st = await fsp.stat(file, { bigint: true });
+    return JSON.stringify([
+      file,
+      String(st.dev),
+      String(st.ino),
+      String(st.size),
+      String(st.mtimeNs),
+      String(st.ctimeNs),
+    ]);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
 }
 
-/** Sync `refs.json` from a per-game CAS directory into `drop_cas.*` tables. */
+/** Import only while owning both the physical pool and game publication. */
 export async function syncGameRefsToDb(
   gameId: string,
   onlyTreeHash?: string,
   extraRefs?: { track?: string; tags?: string[]; advanceTrackHead?: boolean },
+  inherited?: () => void,
 ): Promise<void> {
   const loc = await resolveGameCasLocation(gameId);
+  if (loc.scope === "shared" && !onlyTreeHash) return;
   const refsPath = path.join(loc.storeDir, "refs.json");
-  if (!fs.existsSync(refsPath)) return;
-
-  const refs = JSON.parse(await fsp.readFile(refsPath, "utf8")) as {
-    snapshots?: Record<
-      string,
-      {
-        tree_hash: string;
-        source_name?: string | null;
-        total_size: number;
-        file_count: number;
-      }
-    >;
-    tracks?: Record<string, string>;
-    tags?: Record<string, string>;
-  };
-
-  if (loc.scope === "shared") {
-    // In a shared CAS pool, only sync the newly ingested snapshot + explicit refs for this game
-    if (onlyTreeHash) {
-      const snap = refs.snapshots?.[onlyTreeHash];
-      if (snap) {
-        await upsertCasSnapshot({
-          treeHash: snap.tree_hash,
-          gameId,
-          sourceName: snap.source_name ?? null,
-          totalSize: Number(snap.total_size) || 0,
-          fileCount: Number(snap.file_count) || 0,
-        });
-      }
-      if (extraRefs?.track) {
-        if (extraRefs.advanceTrackHead)
-          await upsertCasTrack(gameId, extraRefs.track, onlyTreeHash);
-        else await addSnapshotToCasTrack(gameId, extraRefs.track, onlyTreeHash);
-      }
-      for (const tag of extraRefs?.tags ?? []) {
-        await upsertCasTag(gameId, tag, onlyTreeHash);
-      }
-    }
+  const fingerprint = await refsFingerprint(refsPath);
+  if (
+    !onlyTreeHash &&
+    (!fingerprint || importedRefs.get(gameId) === fingerprint)
+  )
     return;
-  }
+  let publishing = false;
+  const publish = async (reservation: () => void) => {
+    publishing = true;
+    const current = await resolveGameCasLocation(gameId);
+    if (
+      (await physicalStoreIdentity(current.storeDir)) !==
+      writerIdentities.get(reservation)
+    )
+      throw new Error("CAS source changed before reference publication");
+    await withCasGameTransaction(gameId, async (tx) => {
+      const refs = JSON.parse(await fsp.readFile(refsPath, "utf8")) as {
+        snapshots?: Record<
+          string,
+          {
+            tree_hash: string;
+            source_name?: string | null;
+            total_size: number;
+            file_count: number;
+          }
+        >;
+        tracks?: Record<string, string>;
+        tags?: Record<string, string>;
+      };
 
-  for (const snap of Object.values(refs.snapshots ?? {})) {
-    await upsertCasSnapshot({
-      treeHash: snap.tree_hash,
-      gameId,
-      sourceName: snap.source_name ?? null,
-      totalSize: Number(snap.total_size) || 0,
-      fileCount: Number(snap.file_count) || 0,
+      if (loc.scope === "shared") {
+        // In a shared CAS pool, only sync the newly ingested snapshot + explicit refs for this game
+        if (onlyTreeHash) {
+          const snap = refs.snapshots?.[onlyTreeHash];
+          if (!snap)
+            throw new Error("Ingested snapshot is missing from CAS refs");
+          if (snap) {
+            await upsertCasSnapshot(
+              {
+                treeHash: snap.tree_hash,
+                gameId,
+                sourceName: snap.source_name ?? null,
+                totalSize: Number(snap.total_size) || 0,
+                fileCount: Number(snap.file_count) || 0,
+              },
+              tx,
+            );
+          }
+          if (extraRefs?.track) {
+            if (extraRefs.advanceTrackHead)
+              await upsertCasTrack(gameId, extraRefs.track, onlyTreeHash, tx);
+            else
+              await addSnapshotToCasTrack(
+                gameId,
+                extraRefs.track,
+                onlyTreeHash,
+                tx,
+              );
+          }
+          for (const tag of extraRefs?.tags ?? []) {
+            await upsertCasTag(gameId, tag, onlyTreeHash, tx);
+          }
+        }
+        return;
+      }
+
+      for (const snap of Object.values(refs.snapshots ?? {})) {
+        await upsertCasSnapshot(
+          {
+            treeHash: snap.tree_hash,
+            gameId,
+            sourceName: snap.source_name ?? null,
+            totalSize: Number(snap.total_size) || 0,
+            fileCount: Number(snap.file_count) || 0,
+          },
+          tx,
+        );
+      }
+      for (const [name, headHash] of Object.entries(refs.tracks ?? {})) {
+        await upsertCasTrack(gameId, name, headHash, tx);
+      }
+      if (onlyTreeHash && extraRefs?.track && !extraRefs.advanceTrackHead)
+        await addSnapshotToCasTrack(gameId, extraRefs.track, onlyTreeHash, tx);
+      for (const [name, treeHash] of Object.entries(refs.tags ?? {})) {
+        await upsertCasTag(gameId, name, treeHash, tx);
+      }
     });
-  }
-  for (const [name, headHash] of Object.entries(refs.tracks ?? {})) {
-    await upsertCasTrack(gameId, name, headHash);
-  }
-  if (onlyTreeHash && extraRefs?.track && !extraRefs.advanceTrackHead)
-    await addSnapshotToCasTrack(gameId, extraRefs.track, onlyTreeHash);
-  for (const [name, treeHash] of Object.entries(refs.tags ?? {})) {
-    await upsertCasTag(gameId, name, treeHash);
+    const currentFingerprint = await refsFingerprint(refsPath);
+    if (currentFingerprint) {
+      importedRefs.delete(gameId);
+      importedRefs.set(gameId, currentFingerprint);
+      if (importedRefs.size > 256)
+        importedRefs.delete(importedRefs.keys().next().value!);
+    }
+  };
+  if (inherited) return publish(inherited);
+  try {
+    await withCasStoreMutation(loc.storeDir, publish);
+  } catch (error) {
+    if (publishing) throw error;
+    // GET serves committed DB state if a local or external writer owns the pool.
+    logger.warn(`[CAS] deferred refs import for ${gameId}: ${error}`);
   }
 }
 
@@ -634,135 +800,96 @@ export async function sweepExpiredStagedUploads(ttlHours = 48): Promise<void> {
  *   and any snapshots not referenced by another game, then runs `gc` to reclaim
  *   unreferenced objects.
  */
-export async function deleteCasGameData(gameId: string): Promise<void> {
-  try {
-    validateGameId(gameId);
-  } catch {
+export async function deleteCasGameData(
+  gameId: string,
+  removeGame?: () => Promise<void>,
+): Promise<void> {
+  validateGameId(gameId);
+  const loc = await resolveGameCasLocation(gameId);
+  const snapshots = await prisma.$queryRawUnsafe<Array<{ tree_hash: string }>>(
+    `SELECT tree_hash FROM drop_cas.snapshots WHERE game_id = $1`,
+    gameId,
+  );
+  // Ordinary Drop libraries with no CAS data need no pool or helper process.
+  if (
+    !loc.libraryId &&
+    !fs.existsSync(loc.storeDir) &&
+    snapshots.length === 0
+  ) {
+    await deleteAllCasDbRowsForGame(gameId);
+    await removeGame?.();
     return;
   }
-
-  let loc: ResolvedCasLocation;
-  try {
-    loc = await resolveGameCasLocation(gameId);
-  } catch {
-    return;
-  }
-
-  // 1. Remove any staged upload directories belonging to this game.
-  try {
+  await withCasStoreMutation(loc.storeDir, async (storeReservation) => {
+    const snapshots = await prisma.$queryRawUnsafe<
+      Array<{ tree_hash: string }>
+    >(`SELECT tree_hash FROM drop_cas.snapshots WHERE game_id = $1`, gameId);
     const staged = await prisma.$queryRawUnsafe<
       Array<{ upload_id: string; staged_path: string }>
     >(
       `SELECT upload_id, staged_path FROM drop_cas.staged_uploads WHERE game_id = $1`,
       gameId,
     );
-    for (const row of staged) {
-      try {
-        await fsp.rm(path.dirname(row.staged_path), {
-          recursive: true,
-          force: true,
-        });
-      } catch (err) {
-        logger.warn(
-          `[CAS] failed to remove staged upload ${row.upload_id} during game delete: ${err}`,
-        );
-      }
-    }
-  } catch (err) {
-    logger.warn(
-      `[CAS] staged upload cleanup during game delete failed: ${err}`,
-    );
-  }
-
-  // 2. Capture this game's snapshots before wiping DB rows (needed for shared pool cleanup).
-  const gameSnaps = await prisma
-    .$queryRawUnsafe<
-      Array<{ tree_hash: string }>
-    >(`SELECT tree_hash FROM drop_cas.snapshots WHERE game_id = $1`, gameId)
-    .catch(() => [] as Array<{ tree_hash: string }>);
-
-  // 3. Delete all `drop_cas.*` rows for this game.
-  await deleteAllCasDbRowsForGame(gameId).catch((err) => {
-    logger.warn(`[CAS] failed to delete DB rows for game ${gameId}: ${err}`);
-  });
-
-  // 4. Clean up on-disk CAS store.
-  if (!fs.existsSync(loc.storeDir)) return;
-
-  if (loc.scope === "per-game") {
-    // Safety check: only ever remove a leaf directory named exactly `gameId` inside `games/`.
-    if (
-      path.basename(loc.storeDir) === gameId &&
-      path.basename(path.dirname(loc.storeDir)) === "games"
-    ) {
-      await fsp
-        .rm(loc.storeDir, { recursive: true, force: true })
-        .catch((err) => {
-          logger.warn(
-            `[CAS] failed to remove per-game store ${loc.storeDir}: ${err}`,
+    const context = { gameId, taskRef: {}, storeReservation };
+    if (loc.scope === "shared") {
+      const state = await listCasGameState(gameId);
+      for (const [kind, refs] of [
+        ["track", state.tracks],
+        ["tag", state.tags],
+      ] as const) {
+        for (const ref of refs) {
+          await runDownpourCas(
+            [
+              "delete-ref",
+              kind,
+              casStoreRefName(gameId, ref.name, true),
+              "--store",
+              loc.storeDir,
+            ],
+            () => {},
+            context,
           );
-        });
+        }
+      }
     }
-    return;
-  }
-
-  // Shared CAS: remove this game's namespaced refs from refs.json and delete trees
-  // that are no longer referenced by any other game, then run GC.
-  const refsPath = path.join(loc.storeDir, "refs.json");
-  if (fs.existsSync(refsPath)) {
-    try {
-      const raw = await fsp.readFile(refsPath, "utf8");
-      const refs = JSON.parse(raw) as {
-        tracks?: Record<string, string>;
-        tags?: Record<string, string>;
-        snapshots?: Record<string, unknown>;
-      };
-      const prefix = `${gameId}__`;
-      if (refs.tracks) {
-        for (const k of Object.keys(refs.tracks)) {
-          if (k.startsWith(prefix)) delete refs.tracks[k];
-        }
-      }
-      if (refs.tags) {
-        for (const k of Object.keys(refs.tags)) {
-          if (k.startsWith(prefix)) delete refs.tags[k];
-        }
-      }
-      await fsp.writeFile(refsPath, JSON.stringify(refs, null, 2), "utf8");
-    } catch (err) {
-      logger.warn(
-        `[CAS] failed to prune shared refs.json for deleted game ${gameId}: ${err}`,
+    for (const { tree_hash } of snapshots) {
+      const owners = await prisma.$queryRawUnsafe<Array<{ game_id: string }>>(
+        `SELECT game_id FROM drop_cas.snapshots WHERE tree_hash = $1 AND game_id <> $2`,
+        tree_hash,
+        gameId,
       );
-    }
-  }
-
-  let deletedAnyTree = false;
-  for (const { tree_hash } of gameSnaps) {
-    const remaining = await prisma
-      .$queryRawUnsafe<
-        Array<{ cnt: string }>
-      >(`SELECT COUNT(*)::text AS cnt FROM drop_cas.snapshots WHERE tree_hash = $1`, tree_hash)
-      .catch(() => [{ cnt: "1" }]);
-    if (Number(remaining[0]?.cnt ?? "0") === 0) {
-      await runDownpourCas(
-        ["delete-snapshot", tree_hash, "--store", loc.storeDir],
-        () => {},
-      ).catch((err) => {
-        logger.warn(
-          `[CAS] failed to delete shared snapshot ${tree_hash} for game ${gameId}: ${err}`,
+      const pool = await physicalStoreIdentity(loc.storeDir);
+      let sharedOwner = false;
+      for (const owner of owners) {
+        const other = await resolveGameCasLocation(owner.game_id);
+        if ((await physicalStoreIdentity(other.storeDir)) === pool)
+          sharedOwner = true;
+      }
+      if (!sharedOwner)
+        await runDownpourCas(
+          ["delete-snapshot", tree_hash, "--store", loc.storeDir],
+          () => {},
+          context,
         );
+    }
+    for (const row of staged) {
+      const directory = path.resolve(getStagingRootDir(), row.upload_id);
+      if (
+        !/^[0-9a-f-]{36}$/i.test(row.upload_id) ||
+        path.resolve(path.dirname(row.staged_path)) !== directory
+      )
+        throw new Error(
+          "Staged upload location does not match its ownership; no files were removed",
+        );
+      await withUploadLock(row.upload_id, async () => {
+        await fsp.rm(directory, { recursive: true, force: true });
       });
-      deletedAnyTree = true;
     }
-  }
-
-  if (deletedAnyTree) {
-    await runDownpourCas(["gc", "--store", loc.storeDir], () => {}).catch(
-      (err) => {
-        logger.warn(
-          `[CAS] shared store GC after deleting game ${gameId} failed: ${err}`,
-        );
-      },
-    );
-  }
+    await deleteAllCasDbRowsForGame(gameId);
+    if (loc.scope === "per-game")
+      await runDownpourCas(["gc", "--store", loc.storeDir], () => {}, context);
+    // Shared payload reclamation remains an explicit library maintenance action.
+    // Keep the reservation until the public game row is gone as well.
+    await removeGame?.();
+  });
 }

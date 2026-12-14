@@ -1,9 +1,9 @@
-use std::io::{IsTerminal, Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use clap::Subcommand;
+use clap::{Parser, Subcommand};
 use droplet_rs::cas::{
     IngestConfig, LocalCasStore, RepackConfig, cas_stats, checkout_or_patch,
     fsck_snapshots_with_progress, fsck_with_progress, gc_with_progress,
@@ -14,6 +14,22 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 #[derive(Subcommand)]
 pub enum CasCommands {
+    /// Hold a pool writer lease while serving machine-readable commands on stdin
+    #[command(hide = true)]
+    Session {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Remove one track or tag without rewriting unrelated references
+    DeleteRef {
+        #[arg(value_parser = ["tag", "track"])]
+        kind: String,
+        name: String,
+        #[arg(long)]
+        store: PathBuf,
+    },
     /// Ingest a game directory or ZIP, 7z, RAR, or tar archive into the CAS
     Ingest {
         /// Path to a game folder or ZIP, 7z, RAR, or tar archive
@@ -218,10 +234,14 @@ fn make_progress_reporter(verb: &'static str) -> Box<dyn FnMut(usize, usize, &st
 }
 
 pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
+    if let CasCommands::Session { store, wait } = cmd {
+        return run_cas_session(store, wait);
+    }
     let mutation = match &cmd {
         CasCommands::Ingest { store, .. }
         | CasCommands::Tag { store, .. }
         | CasCommands::Track { store, .. }
+        | CasCommands::DeleteRef { store, .. }
         | CasCommands::DeleteSnapshot { store, .. }
         | CasCommands::Gc { store, .. }
         | CasCommands::Repack { store, .. }
@@ -232,26 +252,77 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
         } => Some(LocalCasStore::open(store)?),
         _ => None,
     };
-    if let Some(store) = &mutation {
-        if let Err(error) = store.mark_storage_generation(true) {
-            eprintln!(
-                "Warning: size-cache tracking is unavailable: {error}. Force a library size measurement after this command."
-            );
-        }
-    }
-    let result = run_cas_command_inner(cmd);
-    if let Some(store) = &mutation {
-        if let Err(error) = store.mark_storage_generation(false) {
-            eprintln!(
-                "Warning: size-cache tracking is unavailable: {error}. Force a library size measurement after this command."
-            );
-        }
-    }
+    let _lease = mutation.as_ref().map(|store| store.lock_writer(false)).transpose()?;
+    if let Some(store) = &mutation { store.mark_storage_generation(true)?; }
+    let result = run_cas_command_inner(cmd, None);
+    if let Some(store) = &mutation { store.mark_storage_generation(false)?; }
     result
 }
 
-fn run_cas_command_inner(cmd: CasCommands) -> Result<()> {
+fn command_store(cmd: &CasCommands) -> &std::path::Path {
     match cmd {
+        CasCommands::Session { store, .. } | CasCommands::DeleteRef { store, .. }
+        | CasCommands::Ingest { store, .. } | CasCommands::Patch { store, .. }
+        | CasCommands::List { store } | CasCommands::Tag { store, .. }
+        | CasCommands::Track { store, .. } | CasCommands::Verify { store, .. }
+        | CasCommands::DeleteSnapshot { store, .. } | CasCommands::Gc { store, .. }
+        | CasCommands::Repack { store, .. } | CasCommands::Stats { store } => store,
+    }
+}
+
+fn run_cas_session(path: PathBuf, wait: bool) -> Result<()> {
+    let store = LocalCasStore::open(&path)?;
+    let _lease = store.lock_writer(wait)?;
+    let canonical = std::fs::canonicalize(store.root())?;
+    store.mark_storage_generation(true)?;
+    println!("CAS_SESSION_READY");
+    std::io::stdout().flush()?;
+    let result = (|| -> Result<()> {
+        let mut reader = std::io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            let limit = 1024 * 1024;
+            let count = Read::by_ref(&mut reader).take(limit + 1).read_line(&mut line)?;
+            if count == 0 { return Ok(()); }
+            if count as u64 > limit { bail!("CAS session request exceeds 1 MiB"); }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Request { args: Vec<String>, input: Option<String> }
+            let request: Request = serde_json::from_str(&line)?;
+            let result = (|| -> Result<()> {
+                let cli = crate::cli::Cli::try_parse_from(
+                    ["downpour".to_owned(), "cas".to_owned()].into_iter().chain(request.args)
+                )?;
+                let crate::cli::Commands::Cas { command } = cli.command else { bail!("Expected CAS command"); };
+                if matches!(command, CasCommands::Session { .. }) { bail!("Nested CAS sessions are not supported"); }
+                if std::fs::canonicalize(command_store(&command))? != canonical {
+                    bail!("CAS command does not belong to the reserved store");
+                }
+                store.mark_storage_generation(true)?;
+                run_cas_command_inner(command, request.input.as_deref())
+            })();
+            // Generation changes cover all command results, while the lease remains
+            // active until the parent finishes DB publication and closes stdin.
+            store.mark_storage_generation(true)?;
+            println!("CAS_SESSION_RESULT {}", serde_json::json!({
+                "ok": result.is_ok(), "error": result.err().map(|error| format!("{error:#}"))
+            }));
+            std::io::stdout().flush()?;
+        }
+    })();
+    store.mark_storage_generation(false)?;
+    result
+}
+
+fn run_cas_command_inner(cmd: CasCommands, input: Option<&str>) -> Result<()> {
+    match cmd {
+        CasCommands::Session { .. } => bail!("Nested CAS sessions are not supported"),
+        CasCommands::DeleteRef { kind, name, store } => {
+            let store = LocalCasStore::open(store)?;
+            let mut refs = store.load_refs()?;
+            if kind == "tag" { refs.tags.remove(&name); } else { refs.tracks.remove(&name); }
+            store.save_refs(&refs)?;
+        }
         CasCommands::Ingest {
             source,
             volumes,
@@ -268,7 +339,10 @@ fn run_cas_command_inner(cmd: CasCommands) -> Result<()> {
                 ..Default::default()
             };
             let password = if password_stdin {
-                Some(read_archive_password(std::io::stdin().lock())?)
+                Some(match input {
+                    Some(input) => read_archive_password(input.as_bytes())?,
+                    None => read_archive_password(std::io::stdin().lock())?,
+                })
             } else {
                 None
             };
@@ -428,7 +502,7 @@ fn run_cas_command_inner(cmd: CasCommands) -> Result<()> {
                 );
             }
             let snapshots: Option<Vec<String>> = if snapshots_stdin {
-                Some(serde_json::from_reader(std::io::stdin().lock())?)
+                Some(match input { Some(input) => serde_json::from_str(input)?, None => serde_json::from_reader(std::io::stdin().lock())? })
             } else {
                 None
             };
@@ -509,7 +583,7 @@ fn run_cas_command_inner(cmd: CasCommands) -> Result<()> {
         } => {
             let start = Instant::now();
             let snapshots: Option<Vec<String>> = if snapshots_stdin {
-                Some(serde_json::from_reader(std::io::stdin().lock())?)
+                Some(match input { Some(input) => serde_json::from_str(input)?, None => serde_json::from_reader(std::io::stdin().lock())? })
             } else {
                 None
             };
@@ -659,30 +733,25 @@ mod storage_generation_tests {
     use super::*;
 
     #[test]
-    fn optional_cache_tracking_does_not_prevent_cleanup() {
-        let root = std::env::temp_dir().join(format!(
-            "drop-cli-cache-failure-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let _store = LocalCasStore::open(&root).unwrap();
+    fn unavailable_generation_tracking_prevents_an_untracked_mutation() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
+        let store = LocalCasStore::open(&root).unwrap();
+        let object = store.put_object(b"keep until tracked cleanup is possible", None).unwrap();
         // A directory at the sidecar path makes atomic marker replacement fail.
         std::fs::create_dir(root.join(".storage-generation.json")).unwrap();
-        run_cas_command(CasCommands::Gc {
+        assert!(run_cas_command(CasCommands::Gc {
             store: root.clone(),
             progress_json: false,
         })
-        .unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
+        .is_err());
+        assert!(store.object_path(&object.hash).unwrap().exists());
     }
 
     #[test]
     fn readonly_commands_preserve_generation_and_failed_writes_finish_it() {
-        let root = std::env::temp_dir().join(format!(
-            "drop-cli-generation-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("store");
         let store = LocalCasStore::open(&root).unwrap();
         store.mark_storage_generation(false).unwrap();
         let marker = root.join(".storage-generation.json");

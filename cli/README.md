@@ -31,6 +31,39 @@ download to confirm cleanup before removing files. Small sibling
 `.drop-cas-lock-*` files intentionally remain after uninstall: removing a lock file
 could allow another process to bypass a waiting writer.
 
+## Store writer ownership
+
+Mutating CLI commands acquire the same OS-backed pool lease used by the server.
+A competing writer fails without modifying references. The server keeps a private
+CLI session alive until filesystem changes and database publication finish, then
+closes it and waits for exit. Restart recovery waits for an old writer's lease
+before making an interrupted upload resumable. Cancelling a task or shutting down
+the server terminates active commands and waits for their exit.
+
+The lease uses the same canonical-directory lock protocol as installations,
+including persistent sibling lock files. Do not remove those files while writers
+may exist. All cooperating processes must use this protocol; before upgrading
+from an older CLI/server, stop its uploads and maintenance and wait for its child
+processes to finish. A standalone Rust API caller must hold
+`LocalCasStore::lock_writer` for its complete mutation.
+
+Generation-marker failures stop mutations before they start. Repair a damaged or
+unwritable `.storage-generation.json` rather than running untracked changes that
+could leave cached statistics current-looking but incorrect.
+
+## Ingest durability
+
+New objects, recipes, trees and references are flushed before atomic publication;
+the containing directory entries are synchronized before success. Windows uses
+write-through moves. An object must be durable before its permanent hash becomes
+reusable, including after a failed ingest. This costs synchronous I/O but keeps
+retry safety independent of an earlier writer's buffered data.
+
+Synchronization failures fail the operation, so the server keeps its staged
+archive for retry. Archive cleanup follows successful CLI and database publication.
+These guarantees require the filesystem and storage server to honor synchronization
+requests. Flushing metadata alone does not commit its referenced payloads.
+
 ## Multipart CAS archives
 
 In the game editor, select every part of one archive together. Drop orders the

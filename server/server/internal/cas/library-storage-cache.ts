@@ -1,63 +1,61 @@
-import { constants, type Dirent } from "node:fs";
+import { readStorageGeneration } from "./storage-generation";
+import { hasCasStoreMutation } from "./store-mutation";
+import { type Dirent } from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import prisma from "../db/database";
 import { ensureCasSchema } from "./db";
 import {
-  libraryStorageGenerationStable,
   libraryDiskUsageResult,
   type LibraryDiskUsageResult,
 } from "../../../utils/library-disk-usage.ts";
 
 /** Validate with O(stores) metadata reads, never O(objects) rescanning. */
-export async function libraryStorageBasis(root: string, shared: boolean) {
+export async function libraryStorageBasis(
+  root: string,
+  shared: boolean,
+  recoverStale = true,
+) {
   await ensureCasSchema();
-  const metadata: unknown[] = ["allocated-v1", root, shared];
+  const metadata: unknown[] = ["allocated-v2", root, shared];
   let stable = true;
   async function stamp(dir: string) {
     try {
       const st = await fsp.lstat(dir, { bigint: true });
+      if (!st.isDirectory()) {
+        metadata.push([
+          dir,
+          String(st.dev),
+          String(st.ino),
+          String(st.mtimeNs),
+          String(st.ctimeNs),
+        ]);
+        return;
+      }
+      const generation = await readStorageGeneration(
+        dir,
+        recoverStale
+          ? async () => {
+              const canonical = await fsp.realpath(dir);
+              if (hasCasStoreMutation(canonical)) return;
+              const { withCasStoreMutation } = await import("./store");
+              await withCasStoreMutation(dir, async () => {});
+            }
+          : undefined,
+      );
+      const current = generation.recovered
+        ? await fsp.lstat(dir, { bigint: true })
+        : st;
       metadata.push([
         dir,
-        String(st.dev),
-        String(st.ino),
-        String(st.mtimeNs),
-        String(st.ctimeNs),
+        String(current.dev),
+        String(current.ino),
+        String(current.mtimeNs),
+        String(current.ctimeNs),
+        generation.raw,
       ]);
-      if (!st.isDirectory()) return;
-      try {
-        // The marker is tiny protocol metadata. Bound reads and refuse links or
-        // special files instead of loading arbitrary content from the store.
-        const file = await fsp.open(
-          path.join(dir, ".storage-generation.json"),
-          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-        );
-        try {
-          const info = await file.stat();
-          const maxBytes = 4096;
-          if (!info.isFile() || info.size > maxBytes) {
-            stable = false;
-            metadata.push("unsupported-generation-file");
-          } else {
-            const buffer = Buffer.alloc(maxBytes + 1);
-            const { bytesRead } = await file.read({ buffer, position: 0 });
-            const raw = buffer.subarray(0, bytesRead).toString("utf8");
-            metadata.push(raw);
-            if (bytesRead !== info.size || !libraryStorageGenerationStable(raw))
-              stable = false;
-          }
-        } finally {
-          await file.close();
-        }
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT") metadata.push(null);
-        else {
-          stable = false;
-          metadata.push(["unreadable-generation", code]);
-        }
-      }
+      if (!generation.stable) stable = false;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       metadata.push([dir, null]);

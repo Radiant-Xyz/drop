@@ -9,6 +9,8 @@ use std::{
 
 mod confined;
 pub use confined::Root;
+mod locking;
+pub use locking::FileLock;
 mod state;
 pub use state::{read_state, update_state};
 mod ownership;

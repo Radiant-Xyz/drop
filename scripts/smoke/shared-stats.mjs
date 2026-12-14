@@ -45,6 +45,24 @@ function read(kind, hash) {
       .toString(),
   );
 }
+async function waitForTask(taskId) {
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    const response = await fetch("http://127.0.0.1:3000/api/v1/admin/task", {
+      headers: { Authorization: `Bearer ${config.token}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(response.status, 200);
+    const tasks = await response.json();
+    const task = tasks.historicalTasks.find((task) => task.id === taskId);
+    if (task && !tasks.runningTasks.includes(taskId)) {
+      assert.equal(task.success, true, JSON.stringify(task.error));
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("Shared fixture task did not finish");
+}
 async function ingest(game, extra) {
   const sourcePath = `/data/shared-stats-source-${game}`;
   mkdirSync(sourcePath, { recursive: true });
@@ -53,7 +71,8 @@ async function ingest(game, extra) {
     path.join(sourcePath, "unique.bin"),
     Buffer.alloc(extra, extra),
   );
-  await request(game, "/ingest", { sourcePath });
+  const { taskId } = await request(game, "/ingest", { sourcePath });
+  await waitForTask(taskId);
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     const state = await request(game);
@@ -108,7 +127,8 @@ if (config.verifyScope) {
   // Exercise last-owner snapshot deletion under the same reservation used by the CLI.
   const sourcePath = `/data/shared-stats-source-${config.game}`;
   writeFileSync(path.join(sourcePath, "unique.bin"), Buffer.alloc(19, 19));
-  await request(config.game, "/ingest", { sourcePath });
+  const { taskId } = await request(config.game, "/ingest", { sourcePath });
+  await waitForTask(taskId);
   let added;
   const deleteDeadline = Date.now() + 30000;
   while (Date.now() < deleteDeadline) {

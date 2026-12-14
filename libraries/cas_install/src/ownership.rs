@@ -32,7 +32,7 @@ pub fn install_directory_name(name: &str, game_id: &str) -> String {
 
 pub struct InstallationLease {
     pub root: Root,
-    _lock: fs::File,
+    _lock: super::FileLock,
 }
 
 impl InstallationLease {
@@ -99,7 +99,7 @@ impl InstallationLease {
         Ok(Self { root, _lock: lock })
     }
 
-    pub fn remove(self) -> Result<fs::File> {
+    pub fn remove(self) -> Result<super::FileLock> {
         let Self { root, _lock } = self;
         let path = root.path().to_path_buf();
         let parent = path.parent().context("Cannot remove a filesystem root")?;

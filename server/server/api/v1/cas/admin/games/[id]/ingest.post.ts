@@ -25,6 +25,7 @@ import {
   resolveGameCasLocation,
   runDownpourCas,
   syncGameRefsToDb,
+  withCasStoreMutation,
   validateGameId,
   validateRefName,
 } from "~/server/internal/cas/store";
@@ -229,37 +230,54 @@ export default defineEventHandler(async (h3) => {
 
           let ingestedTreeHash: string | undefined;
           try {
-            await runDownpourCas(
-              args,
-              (line) => {
-                logger.info(line);
-                const treeMatch = line.match(
-                  /Ingested snapshot \(tree\):\s+([0-9a-f]{64})/,
-                );
-                if (treeMatch) {
-                  ingestedTreeHash = treeMatch[1];
-                }
-                const match = line.match(/^Ingesting \[(\d+)\/(\d+)\]/);
-                if (match) {
-                  const done = Number(match[1]);
-                  const total = Number(match[2]);
-                  if (total > 0) {
-                    report({ phase: "ingest.files", completed: done, total });
+            await withCasStoreMutation(casDir, async (storeReservation) => {
+              if (
+                !(await prisma.game.findUnique({
+                  where: { id: gameId },
+                  select: { id: true },
+                }))
+              )
+                throw createError({
+                  statusCode: 404,
+                  message: "Game was removed before ingestion started",
+                });
+              await runDownpourCas(
+                args,
+                (line) => {
+                  logger.info(line);
+                  const treeMatch = line.match(
+                    /Ingested snapshot \(tree\):\s+([0-9a-f]{64})/,
+                  );
+                  if (treeMatch) {
+                    ingestedTreeHash = treeMatch[1];
                   }
-                }
-              },
-              { gameId, taskRef },
-              passwordInput,
-            );
+                  const match = line.match(/^Ingesting \[(\d+)\/(\d+)\]/);
+                  if (match) {
+                    const done = Number(match[1]);
+                    const total = Number(match[2]);
+                    if (total > 0) {
+                      report({ phase: "ingest.files", completed: done, total });
+                    }
+                  }
+                },
+                { gameId, taskRef, storeReservation },
+                passwordInput,
+              );
 
-            passwordInput = undefined;
-            report({ phase: "ingest.references", completed: 0, total: 1 });
-            await syncGameRefsToDb(gameId, ingestedTreeHash, {
-              track,
-              tags,
-              advanceTrackHead,
+              passwordInput = undefined;
+              report({ phase: "ingest.references", completed: 0, total: 1 });
+              await syncGameRefsToDb(
+                gameId,
+                ingestedTreeHash,
+                {
+                  track,
+                  tags,
+                  advanceTrackHead,
+                },
+                storeReservation,
+              );
+              report({ phase: "ingest.references", completed: 1, total: 1 });
             });
-            report({ phase: "ingest.references", completed: 1, total: 1 });
             await refreshGameCasStats(gameId, report);
             report({ phase: "ingest.cleanup", completed: 0, total: 1 });
             if (advanceTrackHead)
@@ -271,7 +289,10 @@ export default defineEventHandler(async (h3) => {
 
             // Delete staged upload archive ONLY after CAS ingest and DB sync succeeded.
             if (cleanupUploadDir && cleanupUploadId) {
-              await fsp.rm(cleanupUploadDir, { recursive: true, force: true });
+              await fsp.rm(cleanupUploadDir, {
+                recursive: true,
+                force: true,
+              });
               await deleteStagedUploadRow(cleanupUploadId);
               logger.info("Cleaned up staged upload archive.");
             }

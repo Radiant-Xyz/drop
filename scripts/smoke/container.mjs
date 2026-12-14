@@ -165,6 +165,9 @@ try {
     "shared-stats.mjs",
     "launch-config.mjs",
     "library-storage.mjs",
+    "snapshot-deletion.mjs",
+    "writer-session.mjs",
+    "generation-recovery.mjs",
   ])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   call([
@@ -205,6 +208,23 @@ try {
       "/tmp/drop-cas-fixtures",
     ]).stdout,
   );
+  for (const name of ["writer-session.ts", "process-lines.ts"])
+    call([
+      "cp",
+      script("../../server/server/internal/cas/" + name),
+      `${app}:/tmp/${name}`,
+    ]);
+  process.stdout.write(
+    call([
+      "exec",
+      app,
+      "node",
+      "/tmp/drop-writer-session.mjs",
+      "/usr/local/bin/downpour",
+      "/tmp/writer-session.ts",
+    ]).stdout,
+  );
+
   // Authentication fixtures exist only in this throwaway database. No real user
   // account, password, cookie, or configured app data is read or changed.
 
@@ -523,6 +543,45 @@ try {
       JSON.stringify({ ...shared.config, checkOnly: true, expectedStored }),
     ).stdout,
   );
+  // Standalone maintenance must invalidate game caches without a web-side revision bump.
+  call([
+    "exec",
+    db,
+    "psql",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-U",
+    "drop",
+    "-d",
+    "drop",
+    "-c",
+    `UPDATE drop_cas.game_stats SET stored_bytes=999999 WHERE game_id='${shared.config.game}'`,
+  ]);
+  call([
+    "exec",
+    app,
+    "/usr/local/bin/downpour",
+    "cas",
+    "repack",
+    "--store",
+    "/data/shared-stats-library/shared",
+    "--no-gc",
+  ]);
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-shared-stats.mjs"],
+      true,
+      JSON.stringify({ ...shared.config, checkOnly: true, expectedStored }),
+    ).stdout,
+  );
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-generation-recovery.mjs"],
+      true,
+      JSON.stringify({ ...shared.config, expectedStored }),
+    ).stdout,
+  );
+
   for (let verifyCase = 0; verifyCase < 3; verifyCase++) {
     const scopedResult = call(
       ["exec", "-i", app, "node", "/tmp/drop-shared-stats.mjs"],
@@ -658,6 +717,14 @@ try {
   console.log(
     "Library storage smoke passed: both CAS backends match du allocated bytes, metadata included, read ACLs enforced, durable cache reused, standalone CLI changes invalidate, forced requests stay asynchronous, tasks link only to library sources.",
   );
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-snapshot-deletion.mjs"],
+      true,
+      JSON.stringify(fixture),
+    ).stdout,
+  );
+
   // Reproduce running from a checkout with a sibling source directory, but no Cargo.
   const override = `${id}-executable-override`;
   containers.push(override);
