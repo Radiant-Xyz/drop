@@ -959,11 +959,21 @@ export async function setStagedUploadStatus(
  * Called ONCE on server startup (never inside `ensureCasSchema`) to recover
  * any staged uploads that were mid-ingest when the server stopped.
  */
-export async function recoverInterruptedCasIngests(): Promise<void> {
+export async function recoverInterruptedCasIngests(
+  withLease: (gameId: string, recover: () => Promise<void>) => Promise<void>,
+): Promise<void> {
   await ensureCasSchema();
-  await prisma.$executeRawUnsafe(
-    `UPDATE drop_cas.staged_uploads SET status = 'ready' WHERE status = 'ingesting'`,
+  const games = await prisma.$queryRawUnsafe<Array<{ game_id: string }>>(
+    `SELECT DISTINCT game_id FROM drop_cas.staged_uploads WHERE status = 'ingesting'`,
   );
+  for (const { game_id } of games) {
+    await withLease(game_id, async () => {
+      await prisma.$executeRawUnsafe(
+        `UPDATE drop_cas.staged_uploads SET status = 'ready' WHERE game_id = $1 AND status = 'ingesting'`,
+        game_id,
+      );
+    });
+  }
 }
 
 /** Delete all `drop_cas.*` rows belonging to a game (used when a game is deleted). */

@@ -166,6 +166,7 @@ try {
     "launch-config.mjs",
     "library-storage.mjs",
     "snapshot-deletion.mjs",
+    "writer-session.mjs",
   ])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   call([
@@ -206,6 +207,23 @@ try {
       "/tmp/drop-cas-fixtures",
     ]).stdout,
   );
+  for (const name of ["writer-session.ts", "process-lines.ts"])
+    call([
+      "cp",
+      script("../../server/server/internal/cas/" + name),
+      `${app}:/tmp/${name}`,
+    ]);
+  process.stdout.write(
+    call([
+      "exec",
+      app,
+      "node",
+      "/tmp/drop-writer-session.mjs",
+      "/usr/local/bin/downpour",
+      "/tmp/writer-session.ts",
+    ]).stdout,
+  );
+
   // Authentication fixtures exist only in this throwaway database. No real user
   // account, password, cookie, or configured app data is read or changed.
 

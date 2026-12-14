@@ -2,13 +2,22 @@ import {
   ensureCasSchema,
   recoverInterruptedCasIngests,
 } from "../internal/cas/db";
-import { sweepExpiredStagedUploads } from "../internal/cas/store";
+import {
+  resolveGameCasLocation,
+  withCasStoreMutation,
+  shutdownCasWriters,
+  sweepExpiredStagedUploads,
+} from "../internal/cas/store";
 import { logger } from "../internal/logging";
 
-export default defineNitroPlugin(async () => {
+export default defineNitroPlugin(async (nitro) => {
+  nitro.hooks.hook("close", shutdownCasWriters);
   try {
     await ensureCasSchema();
-    await recoverInterruptedCasIngests();
+    await recoverInterruptedCasIngests(async (gameId, recover) => {
+      const { storeDir } = await resolveGameCasLocation(gameId);
+      await withCasStoreMutation(storeDir, recover, true);
+    });
     // Staged archives are never auto-deleted unless explicitly opted in via DROP_CAS_STAGING_TTL_HOURS > 0.
     const rawTtl = process.env.DROP_CAS_STAGING_TTL_HOURS;
     const ttlHours = rawTtl ? Number(rawTtl) : 0;

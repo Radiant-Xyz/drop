@@ -661,12 +661,8 @@ class LibraryManager {
     // Clean up CAS database rows, staged uploads, and stored CAS files BEFORE
     // deleting the Game row so `resolveGameCasLocation` can still read its library.
     const { deleteCasGameData } = await import("../cas/store");
-    await deleteCasGameData(gameId);
-
-    await prisma.game.deleteMany({
-      where: {
-        id: gameId,
-      },
+    await deleteCasGameData(gameId, async () => {
+      await prisma.game.deleteMany({ where: { id: gameId } });
     });
     // Delete all game versions that depended on this game
     await prisma.gameVersion.deleteMany({
