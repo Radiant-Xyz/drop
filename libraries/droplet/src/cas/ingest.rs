@@ -241,7 +241,7 @@ where
             if entry.is_dir() {
                 continue;
             }
-            let norm = normalize_rel_path(entry.name())?;
+            let norm = normalize_rel_path(entry.name()?.as_ref())?;
             if !paths.insert(norm.clone()) { bail!("Duplicate archive path: {norm}"); }
             let executable = entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
             zip_entries.push((norm, i, entry.size(), executable));

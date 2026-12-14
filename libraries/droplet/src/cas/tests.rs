@@ -966,7 +966,7 @@ fn encrypted_zip_ingestion_verifies_password_and_integrity_including_split_strea
         writer.write_all(b"unencrypted entry").unwrap();
         let encrypted = match aes {
             Some(aes) => plain.with_aes_encryption(aes, key),
-            None => plain.with_deprecated_encryption(key.as_bytes()),
+            None => plain.with_deprecated_encryption(key.as_bytes()).unwrap(),
         };
         writer.start_file("secret.bin", encrypted).unwrap();
         writer.write_all(&payload).unwrap();
@@ -1011,7 +1011,7 @@ fn encrypted_zip_ingestion_verifies_password_and_integrity_including_split_strea
         }
         let mut archive = zip::ZipArchive::new(fs::File::open(&source).unwrap()).unwrap();
         let entry = archive.by_index_raw(1).unwrap();
-        let bad_offset = (entry.data_start() + entry.compressed_size() - 1) as usize;
+        let bad_offset = (entry.data_start().unwrap() + entry.compressed_size() - 1) as usize;
         let mut data = fs::read(&source).unwrap();
         data[bad_offset] ^= 1;
         let corrupt = tmp.path().join(format!("corrupt-{mode}.zip"));
@@ -1814,4 +1814,64 @@ fn storage_generation_is_durable_and_changes_on_each_transition() {
     assert_eq!(second["active"], false);
     assert_ne!(first["generation"], second["generation"]);
     assert_eq!(second["version"], 1);
+}
+
+#[test]
+fn aes_zip_authenticates_empty_entries_and_rejects_truncated_payloads() {
+    use crate::cas::ingest_snapshot_with_password;
+    for payload in [b"".as_slice(), b"encrypted fixture data".as_slice()] {
+        let tmp = TempDir::new().unwrap();
+        let archive = tmp.path().join("encrypted.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .with_aes_encryption(zip::AesMode::Aes256, "fixture password");
+        writer.start_file("file.bin", options).unwrap();
+        writer.write_all(payload).unwrap();
+        writer.finish().unwrap();
+        let mut parsed = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+        let entry = parsed.by_index_raw(0).unwrap();
+        let end = (entry.data_start().unwrap() + entry.compressed_size()) as usize;
+        let original = fs::read(&archive).unwrap();
+        for corruption in ["authentication", "truncated"] {
+            let mut bytes = original.clone();
+            if corruption == "authentication" {
+                bytes[end - 1] ^= 1;
+            } else {
+                bytes.drain(end - 11..end - 10);
+            }
+            let source = tmp.path().join(format!("{corruption}.zip"));
+            fs::write(&source, bytes).unwrap();
+            let store = LocalCasStore::open(tmp.path().join(corruption)).unwrap();
+            assert!(
+                ingest_snapshot_with_password(
+                    &store,
+                    &source,
+                    &[],
+                    Some(b"fixture password"),
+                    &IngestConfig::default(),
+                    Some("main"),
+                    &["test".into()],
+                    |_, _, _| {}
+                )
+                .is_err(),
+                "accepted {corruption} for {} bytes",
+                payload.len()
+            );
+            assert!(store.load_refs().unwrap().snapshots.is_empty());
+            assert!(store.resolve_ref("main").is_err());
+        }
+        let good = LocalCasStore::open(tmp.path().join("valid")).unwrap();
+        ingest_snapshot_with_password(
+            &good,
+            &archive,
+            &[],
+            Some(b"fixture password"),
+            &IngestConfig::default(),
+            None,
+            &[],
+            |_, _, _| {},
+        )
+        .unwrap();
+    }
 }
