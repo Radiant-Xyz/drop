@@ -170,7 +170,9 @@
               :key="entry.launchId"
               class="grid grid-cols-1 md:grid-cols-12 gap-3 items-end rounded-md bg-zinc-900/70 border border-zinc-800 p-3"
             >
-              <div class="md:col-span-1 flex md:flex-col items-center justify-center gap-1">
+              <div
+                class="md:col-span-1 flex md:flex-col items-center justify-center gap-1"
+              >
                 <button
                   type="button"
                   title="Move up (higher priority)"
@@ -191,7 +193,9 @@
                 </button>
               </div>
               <div class="md:col-span-2">
-                <label class="block text-sm font-medium leading-6 text-zinc-100">
+                <label
+                  class="block text-sm font-medium leading-6 text-zinc-100"
+                >
                   Label
                 </label>
                 <input
@@ -218,7 +222,9 @@
                 </SelectorPlatform>
               </div>
               <div class="md:col-span-4">
-                <label class="block text-sm font-medium leading-6 text-zinc-100">
+                <label
+                  class="block text-sm font-medium leading-6 text-zinc-100"
+                >
                   Executable Path (relative to install folder)
                 </label>
                 <input
@@ -230,7 +236,9 @@
                 />
               </div>
               <div class="md:col-span-2">
-                <label class="block text-sm font-medium leading-6 text-zinc-100">
+                <label
+                  class="block text-sm font-medium leading-6 text-zinc-100"
+                >
                   UMU ID (optional)
                 </label>
                 <input
@@ -291,7 +299,9 @@
 
         <!-- Track Assignments -->
         <div v-if="state.tracks.length > 0" class="space-y-2">
-          <div class="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+          <div
+            class="text-xs font-semibold uppercase tracking-wide text-zinc-400"
+          >
             Release Tracks
           </div>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -314,7 +324,9 @@
         <!-- Snapshot Assignments (with bulk assign) -->
         <div v-if="state.snapshots.length > 0" class="space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+            <div
+              class="text-xs font-semibold uppercase tracking-wide text-zinc-400"
+            >
               Snapshots ({{ state.snapshots.length }})
             </div>
             <div
@@ -640,9 +652,8 @@ function moveLaunch(idx: number, delta: -1 | 1) {
 
 function getAssignment(refKind: "track" | "snapshot", refKey: string): string {
   return (
-    assignments.value.find(
-      (a) => a.refKind === refKind && a.refKey === refKey,
-    )?.profileId ?? ""
+    assignments.value.find((a) => a.refKind === refKind && a.refKey === refKey)
+      ?.profileId ?? ""
   );
 }
 

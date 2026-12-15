@@ -42,7 +42,8 @@ export default defineEventHandler<{ body: typeof PutCasLaunchesBody.infer }>(
 
     const cleanedProfiles = body.profiles.map((p, idx) => {
       const profileId = p.profileId?.trim() || crypto.randomUUID();
-      const name = p.name.trim() || (idx === 0 ? "Default" : `Profile ${idx + 1}`);
+      const name =
+        p.name.trim() || (idx === 0 ? "Default" : `Profile ${idx + 1}`);
       const launches = p.launches.map((l) => {
         const label = l.name.trim() || "Play";
         const command = l.command.trim().replaceAll("\\", "/");

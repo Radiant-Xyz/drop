@@ -17,7 +17,8 @@ test("compact indices preserve exact keys and insertion order across collisions 
   assert.equal(order[0], hash(0));
   assert.equal(order.at(-1), hash(2048));
   let seen = 0;
-  for (const _hash of hashes) {
+  for (const current of hashes) {
+    assert.equal(current, hash(seen));
     if (++seen === 2049) hashes.add(hash(2049));
   }
   assert.equal(seen, 2050);

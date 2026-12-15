@@ -30,6 +30,9 @@ test("changed objects fail streaming and cancellation closes the active reader",
   await fs.writeFile(file, "short");
   await assert.rejects(Array.fromAsync(changed.stream), /changed/);
   const cancelled = await prepareCasObjectBatch([file]);
-  for await (const _chunk of cancelled.stream) break;
+  for await (const chunk of cancelled.stream) {
+    assert.ok(chunk.length > 0);
+    break;
+  }
   await fs.rename(file, file + "-closed");
 });

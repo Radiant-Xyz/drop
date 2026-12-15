@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { orderArchiveFiles } from "../utils/archive-parts.ts";
 import { withUploadLock } from "../utils/upload-lock.ts";
 import { casUploadErrorMessage } from "../utils/cas-upload-error.ts";
 import { CasTaskRefresh } from "../utils/cas-task-refresh.ts";
 import {
+  orderArchiveFiles,
   archiveTrackKind,
   ingestOptionsForTracks,
 } from "../utils/archive-parts.ts";

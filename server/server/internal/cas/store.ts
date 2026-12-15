@@ -1,12 +1,10 @@
 import { libraryStorageBasis } from "./library-storage-cache";
 import { casStoreRefName } from "~/utils/cas-store-ref";
-export { casStoreRefName } from "~/utils/cas-store-ref";
 import { physicalStoreIdentity } from "./store-identity";
-import { bindCasStoreMutation } from "./store-mutation";
-export { physicalStoreIdentity } from "./store-identity";
 import { withUploadLock } from "~/utils/upload-lock";
 import { openCasWriterSession } from "./writer-session";
 import {
+  bindCasStoreMutation,
   reserveCasStoreMutation,
   ownsCasStoreMutation,
 } from "./store-mutation";
@@ -46,6 +44,7 @@ import {
   withCasGameTransaction,
 } from "./db";
 
+export { casStoreRefName, physicalStoreIdentity };
 export type { CasDiskStats } from "./disk-stats";
 
 const HASH_RE = /^[0-9a-f]{64}$/;

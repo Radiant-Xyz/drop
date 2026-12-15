@@ -29,7 +29,8 @@
           class="relative"
           v-if="
             effectiveStatus.type === 'Installed' &&
-            effectiveStatus.install_type.type != InstalledType.PartiallyInstalled
+            effectiveStatus.install_type.type !=
+              InstalledType.PartiallyInstalled
           "
         >
           <div
@@ -271,7 +272,8 @@
                 class="relative w-full cursor-default rounded-md bg-zinc-800 py-1.5 pl-3 pr-10 text-left text-zinc-100 shadow-sm ring-1 ring-inset ring-zinc-700 focus:outline-none focus:ring-2 focus:ring-blue-600 sm:text-sm/6"
               >
                 <span class="block truncate">{{
-                  casVersionOptions[selectedCasOptionIdx]?.label ?? "Select version"
+                  casVersionOptions[selectedCasOptionIdx]?.label ??
+                  "Select version"
                 }}</span>
                 <span
                   class="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-2"
@@ -382,7 +384,9 @@
         </div>
 
         <!-- Legacy v2 Version Selector -->
-        <div v-else-if="!isCasGame && versionOptions && versionOptions.length > 0">
+        <div
+          v-else-if="!isCasGame && versionOptions && versionOptions.length > 0"
+        >
           <Listbox as="div" v-model="installVersionIndex">
             <ListboxLabel class="block text-sm/6 font-medium text-zinc-100"
               >Version</ListboxLabel
@@ -977,8 +981,7 @@ const casVersionOptions = computed<CasSelectableVersion[]>(() => {
   for (const tag of casInfo.value.tags) {
     if (!tagByHash.has(tag.treeHash)) tagByHash.set(tag.treeHash, tag.name);
   }
-  const fmtSize = (bytes: number) =>
-    `${formatKilobytes(bytes / 1000)}B`;
+  const fmtSize = (bytes: number) => `${formatKilobytes(bytes / 1000)}B`;
 
   const installed = casState.value?.installed;
 

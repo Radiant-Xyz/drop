@@ -1,6 +1,6 @@
 import { readStorageGeneration } from "./storage-generation";
 import { hasCasStoreMutation } from "./store-mutation";
-import { type Dirent } from "node:fs";
+import type { Dirent } from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";

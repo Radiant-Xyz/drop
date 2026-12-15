@@ -5,141 +5,151 @@
     <GameEditorCasVersions v-if="game.versions.length === 0" v-model="game" />
 
     <div v-else class="px-4 sm:px-6 lg:px-8 py-8">
-          <div class="sm:flex sm:items-center">
-            <div class="sm:flex-auto">
-              <h1 class="text-base font-semibold text-white">
-                {{ $t("library.admin.version.title") }}
-              </h1>
-              <p class="mt-2 text-sm text-gray-300">
-                {{ $t("library.admin.version.description") }}
-              </p>
-            </div>
-            <div class="mt-4 sm:mt-0 sm:ml-16 sm:flex-none">
-              <NuxtLink
-                :href="canImport ? `/admin/library/${game.id}/import` : ''"
-                type="button"
-                :class="[
-                  canImport
-                    ? 'bg-blue-600 hover:bg-blue-700'
-                    : 'bg-blue-800/50',
-                  'inline-flex w-fit items-center gap-x-2 rounded-md  px-3 py-1 text-sm font-semibold font-display text-white shadow-sm  focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600',
-                ]"
-              >
-                {{
-                  canImport
-                    ? $t("library.admin.import.version.import")
-                    : $t("library.admin.import.version.noVersions")
-                }}
-              </NuxtLink>
-            </div>
-          </div>
-          <div class="mt-6 flow-root">
-            <div class="-mx-4 -my-2 overflow-x-auto sm:-mx-6 lg:-mx-8">
-              <div
-                class="inline-block min-w-full py-2 align-middle sm:px-6 lg:px-8"
-              >
-          <table class="relative min-w-full divide-y divide-white/15">
-            <thead>
-              <tr>
-                <th></th>
-                <th
-                  scope="col"
-                  class="py-3 pr-3 pl-4 text-left text-xs font-medium tracking-wide text-gray-400 uppercase sm:pl-0"
-                >
-                  {{ $t("library.admin.version.table.name") }}
-                </th>
-                <th
-                  scope="col"
-                  class="px-3 py-3 text-left text-xs font-medium tracking-wide text-gray-400 uppercase"
-                >
-                  {{ $t("library.admin.version.table.path") }}
-                </th>
-                <th
-                  scope="col"
-                  class="px-3 py-3 text-left text-xs font-medium tracking-wide text-gray-400 uppercase"
-                >
-                  {{ $t("library.admin.version.table.delta") }}
-                </th>
-                <th
-                  scope="col"
-                  class="px-3 py-3 text-left text-xs font-medium tracking-wide text-gray-400 uppercase"
-                >
-                  {{ $t("library.admin.version.table.setup") }}
-                </th>
-                <th
-                  scope="col"
-                  class="px-3 py-3 text-left text-xs font-medium tracking-wide text-gray-400 uppercase"
-                >
-                  {{ $t("library.admin.version.table.launch") }}
-                </th>
-                <th scope="col" class="py-3 pr-4 pl-3 sm:pr-0">
-                  <span class="sr-only">{{ $t("common.edit") }}</span>
-                </th>
-              </tr>
-            </thead>
-            <draggable
-              :list="game.versions"
-              handle=".handle"
-              class="divide-y divide-white/10"
-              tag="tbody"
-              @update="() => updateVersionOrder()"
-            >
-              <template #item="{ element: version }: { element: VersionType }">
-                <tr :key="version.versionId">
-                  <td>
-                    <Bars3Icon
-                      class="cursor-move w-6 h-6 text-zinc-400 handle"
-                    />
-                  </td>
-                  <td class="py-4 pr-3 pl-4 sm:pl-0">
-                    <div class="flex flex-col">
-                      <span
-                        class="text-sm font-medium whitespace-nowrap text-white"
-                        >{{ version.displayName ?? version.versionPath }}</span
-                      >
-                      <span class="text-xs text-zinc-500 mono">{{
-                        version.versionId
-                      }}</span>
-                    </div>
-                  </td>
-                  <td class="px-3 py-4 text-sm whitespace-nowrap text-gray-400">
-                    {{ version.versionPath }}
-                  </td>
-                  <td class="px-3 py-4 text-sm whitespace-nowrap text-gray-400">
-                    {{ version.delta }}
-                  </td>
-
-                  <td class="px-3 py-4 text-sm whitespace-nowrap text-gray-400">
-                    <ul class="space-y-2">
-                      <GameEditorVersionConfig
-                        v-for="config in version.setups"
-                        :key="config.setupId"
-                        :config="config"
-                      />
-                      <li
-                        v-if="version.setups.length == 0"
-                        class="text-xs uppercase font-display text-zinc-700 font-semibold"
-                      >
-                        {{ $t("library.admin.version.noSetups") }}
-                      </li>
-                    </ul>
-                  </td>
-                  <td class="px-3 py-4 text-sm whitespace-nowrap text-gray-400">
-                    <div v-if="version.onlySetup">
-                      {{ $t("library.admin.version.setupOnly") }}
-                    </div>
-                    <ul v-else class="space-y-2">
-                      <GameEditorVersionConfig
-                        v-for="config in version.launches"
-                        :key="config.launchId"
-                        :config="config"
-                      />
-                    </ul>
-                  </td>
-                  <td
-                    class="py-4 pr-4 pl-3 text-right text-sm font-medium whitespace-nowrap sm:pr-0 space-x-2"
+      <div class="sm:flex sm:items-center">
+        <div class="sm:flex-auto">
+          <h1 class="text-base font-semibold text-white">
+            {{ $t("library.admin.version.title") }}
+          </h1>
+          <p class="mt-2 text-sm text-gray-300">
+            {{ $t("library.admin.version.description") }}
+          </p>
+        </div>
+        <div class="mt-4 sm:mt-0 sm:ml-16 sm:flex-none">
+          <NuxtLink
+            :href="canImport ? `/admin/library/${game.id}/import` : ''"
+            type="button"
+            :class="[
+              canImport ? 'bg-blue-600 hover:bg-blue-700' : 'bg-blue-800/50',
+              'inline-flex w-fit items-center gap-x-2 rounded-md  px-3 py-1 text-sm font-semibold font-display text-white shadow-sm  focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600',
+            ]"
+          >
+            {{
+              canImport
+                ? $t("library.admin.import.version.import")
+                : $t("library.admin.import.version.noVersions")
+            }}
+          </NuxtLink>
+        </div>
+      </div>
+      <div class="mt-6 flow-root">
+        <div class="-mx-4 -my-2 overflow-x-auto sm:-mx-6 lg:-mx-8">
+          <div
+            class="inline-block min-w-full py-2 align-middle sm:px-6 lg:px-8"
+          >
+            <table class="relative min-w-full divide-y divide-white/15">
+              <thead>
+                <tr>
+                  <th></th>
+                  <th
+                    scope="col"
+                    class="py-3 pr-3 pl-4 text-left text-xs font-medium tracking-wide text-gray-400 uppercase sm:pl-0"
                   >
-                    <!--
+                    {{ $t("library.admin.version.table.name") }}
+                  </th>
+                  <th
+                    scope="col"
+                    class="px-3 py-3 text-left text-xs font-medium tracking-wide text-gray-400 uppercase"
+                  >
+                    {{ $t("library.admin.version.table.path") }}
+                  </th>
+                  <th
+                    scope="col"
+                    class="px-3 py-3 text-left text-xs font-medium tracking-wide text-gray-400 uppercase"
+                  >
+                    {{ $t("library.admin.version.table.delta") }}
+                  </th>
+                  <th
+                    scope="col"
+                    class="px-3 py-3 text-left text-xs font-medium tracking-wide text-gray-400 uppercase"
+                  >
+                    {{ $t("library.admin.version.table.setup") }}
+                  </th>
+                  <th
+                    scope="col"
+                    class="px-3 py-3 text-left text-xs font-medium tracking-wide text-gray-400 uppercase"
+                  >
+                    {{ $t("library.admin.version.table.launch") }}
+                  </th>
+                  <th scope="col" class="py-3 pr-4 pl-3 sm:pr-0">
+                    <span class="sr-only">{{ $t("common.edit") }}</span>
+                  </th>
+                </tr>
+              </thead>
+              <draggable
+                :list="game.versions"
+                handle=".handle"
+                class="divide-y divide-white/10"
+                tag="tbody"
+                @update="() => updateVersionOrder()"
+              >
+                <template
+                  #item="{ element: version }: { element: VersionType }"
+                >
+                  <tr :key="version.versionId">
+                    <td>
+                      <Bars3Icon
+                        class="cursor-move w-6 h-6 text-zinc-400 handle"
+                      />
+                    </td>
+                    <td class="py-4 pr-3 pl-4 sm:pl-0">
+                      <div class="flex flex-col">
+                        <span
+                          class="text-sm font-medium whitespace-nowrap text-white"
+                          >{{
+                            version.displayName ?? version.versionPath
+                          }}</span
+                        >
+                        <span class="text-xs text-zinc-500 mono">{{
+                          version.versionId
+                        }}</span>
+                      </div>
+                    </td>
+                    <td
+                      class="px-3 py-4 text-sm whitespace-nowrap text-gray-400"
+                    >
+                      {{ version.versionPath }}
+                    </td>
+                    <td
+                      class="px-3 py-4 text-sm whitespace-nowrap text-gray-400"
+                    >
+                      {{ version.delta }}
+                    </td>
+
+                    <td
+                      class="px-3 py-4 text-sm whitespace-nowrap text-gray-400"
+                    >
+                      <ul class="space-y-2">
+                        <GameEditorVersionConfig
+                          v-for="config in version.setups"
+                          :key="config.setupId"
+                          :config="config"
+                        />
+                        <li
+                          v-if="version.setups.length == 0"
+                          class="text-xs uppercase font-display text-zinc-700 font-semibold"
+                        >
+                          {{ $t("library.admin.version.noSetups") }}
+                        </li>
+                      </ul>
+                    </td>
+                    <td
+                      class="px-3 py-4 text-sm whitespace-nowrap text-gray-400"
+                    >
+                      <div v-if="version.onlySetup">
+                        {{ $t("library.admin.version.setupOnly") }}
+                      </div>
+                      <ul v-else class="space-y-2">
+                        <GameEditorVersionConfig
+                          v-for="config in version.launches"
+                          :key="config.launchId"
+                          :config="config"
+                        />
+                      </ul>
+                    </td>
+                    <td
+                      class="py-4 pr-4 pl-3 text-right text-sm font-medium whitespace-nowrap sm:pr-0 space-x-2"
+                    >
+                      <!--
                     <button class="text-blue-400 hover:text-blue-300">
                       Edit<span class="sr-only"
                         >,
@@ -147,20 +157,20 @@
                       >
                     </button>
                     -->
-                    <button
-                      class="text-red-400 hover:text-red-300"
-                      @click="() => deleteVersion(version.versionId)"
-                    >
-                      {{ $t("common.delete") }}
-                    </button>
-                  </td>
-                </tr></template
-              >
-            </draggable>
-                </table>
-              </div>
-            </div>
+                      <button
+                        class="text-red-400 hover:text-red-300"
+                        @click="() => deleteVersion(version.versionId)"
+                      >
+                        {{ $t("common.delete") }}
+                      </button>
+                    </td>
+                  </tr></template
+                >
+              </draggable>
+            </table>
           </div>
+        </div>
+      </div>
     </div>
   </div>
   <div v-else class="grow w-full flex items-center justify-center">
