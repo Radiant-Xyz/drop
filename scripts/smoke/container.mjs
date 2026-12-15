@@ -115,9 +115,30 @@ try {
       ).status === 0,
   );
   await ready("client certificate authority", () => clientAuthorityReady(app));
-  for (const name of ["web.mjs"])
+  for (const name of ["web.mjs", "cas.mjs"])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   process.stdout.write(call(["exec", app, "node", "/tmp/drop-web.mjs"]).stdout);
+  call([
+    "exec",
+    app,
+    "node",
+    "-e",
+    "const assert=require('node:assert/strict'); (async()=>{const body=Buffer.alloc(64*1024*1024+1);for(const [path,size,status] of [['/api/v1/cas/admin/games/smoke/upload',body.length-1,403],['/api/v1/cas/admin/games/smoke/upload',body.length,413],['/api/v1/cas/admin/games/smoke/tracks',2*1024*1024,413]]){const r=await fetch('http://127.0.0.1:3000'+path,{method:'POST',body:body.subarray(0,size),signal:AbortSignal.timeout(10000)});assert.equal(r.status,status,path);await r.arrayBuffer();}})().catch(e=>{console.error(e.message);process.exitCode=1;})",
+  ]);
+  console.log(
+    "Upload proxy smoke passed: 64 MiB chunks reach authorization, oversized chunks and large requests to other routes remain blocked.",
+  );
+  call([
+    "exec",
+    app,
+    "node",
+    "-e",
+    "const fs=require('node:fs'); if(process.env.DROP_DOWNPOUR_BIN!=='/usr/local/bin/downpour'||!fs.existsSync(process.env.DROP_DOWNPOUR_BIN)||fs.existsSync('/app/torrential'))process.exit(1)",
+  ]);
+  process.stdout.write(
+    call(["exec", app, "node", "/tmp/drop-cas.mjs", "/usr/local/bin/downpour"])
+      .stdout,
+  );
   call([
     "exec",
     app,
@@ -126,7 +147,7 @@ try {
     "fetch('http://127.0.0.1:5000/healthcheck',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
   ]);
   const sql =
-    "SELECT enumlabel::text FROM pg_enum JOIN pg_type ON enumtypid=pg_type.oid WHERE typname='LibraryBackend';";
+    "SELECT enumlabel::text FROM pg_enum JOIN pg_type ON enumtypid=pg_type.oid WHERE typname='LibraryBackend' UNION ALL SELECT to_regclass('drop_cas.track_snapshots')::text;";
   const schema = call([
     "exec",
     db,
@@ -141,10 +162,13 @@ try {
   for (const value of [
     "Filesystem",
     "FlatFilesystem",
+    "ContentAddressableStorage",
+    "SharedContentAddressableStorage",
+    "drop_cas.track_snapshots",
   ])
     assert.ok(schema.includes(value), `missing schema value ${value}`);
   console.log(
-    "Container smoke passed: fresh migrations, existing library types, nginx, Nuxt assets/styles, API authorization, and torrential.",
+    "Container smoke passed: fresh migrations, existing/CAS library types, nginx, Nuxt assets/styles, API authorization, torrential, installed downpour CAS round trip.",
   );
   // Reproduce running from a checkout with a sibling source directory, but no Cargo.
   const override = `${id}-executable-override`;

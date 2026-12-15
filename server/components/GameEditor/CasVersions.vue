@@ -7,8 +7,8 @@
           Versions &amp; Deduplication
         </h2>
         <p class="text-sm text-zinc-400">
-          Throw any full game folder or .zip snapshot in, assign tracks and tags,
-          and let Drop deduplicate and cross-patch automatically.
+          Throw any full game folder or .zip snapshot in, assign tracks and
+          tags, and let Drop deduplicate and cross-patch automatically.
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
@@ -118,7 +118,9 @@
         </h3>
         <p class="text-xs text-zinc-300 leading-relaxed">
           This scans the game&rsquo;s CAS store and reclaims
-          <strong>orphaned chunks, recipes, and leftover temporary files</strong>
+          <strong
+            >orphaned chunks, recipes, and leftover temporary files</strong
+          >
           from previously deleted snapshots or interrupted ingests.
         </p>
         <p class="text-xs text-zinc-400">
@@ -181,7 +183,9 @@
             aria-hidden="true"
           />
           <span
-            v-else
+            v-else-if="
+              taskViewState === 'running' || taskViewState === 'loading'
+            "
             class="inline-flex h-2.5 w-2.5 shrink-0 rounded-full bg-blue-400 animate-pulse"
             aria-hidden="true"
           />
@@ -189,9 +193,7 @@
             {{ activeTask?.name || lastTaskLabel }}
           </span>
           <span class="text-xs text-zinc-400 shrink-0">
-            <template v-if="activeTask?.success">Completed</template>
-            <template v-else-if="activeTask?.error">Failed</template>
-            <template v-else>Running&hellip;</template>
+            {{ taskLabels[taskViewState] }}
           </span>
         </div>
         <div class="flex items-center gap-2 shrink-0">
@@ -230,7 +232,8 @@
         </div>
       </div>
 
-      <ProgressBar :percentage="activeTask?.progress ?? 0" />
+      <TaskConnectionNotice :state="taskSyncState" :message="taskSyncMessage" />
+      <ProgressBar v-if="activeTask" :percentage="activeTask.progress" />
 
       <div
         v-if="activeTask && activeTask.log.length > 0"
@@ -483,7 +486,9 @@
         <button
           type="button"
           class="rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-          :disabled="busy || (ingestMode === 'path' ? !sourcePath.trim() : !selectedFile)"
+          :disabled="
+            busy || (ingestMode === 'path' ? !sourcePath.trim() : !selectedFile)
+          "
           @click="startIngest"
         >
           {{
@@ -632,9 +637,7 @@
                     type="button"
                     class="rounded px-2 py-1 text-[11px] text-red-400 hover:bg-red-950/60 hover:text-red-300 disabled:opacity-50"
                     :disabled="busy"
-                    @click="
-                      removeSnapshotFromTrack(track.name, entry.treeHash)
-                    "
+                    @click="removeSnapshotFromTrack(track.name, entry.treeHash)"
                   >
                     Remove
                   </button>
@@ -669,7 +672,9 @@
       </div>
 
       <!-- Create New Track -->
-      <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800">
+      <div
+        class="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800"
+      >
         <input
           v-model="newTrackName"
           type="text"
@@ -935,10 +940,7 @@
               </tr>
 
               <!-- Expandable Inline Tag Editor Sub-Row -->
-              <tr
-                v-if="activeTagHash === snap.treeHash"
-                class="bg-zinc-900/80"
-              >
+              <tr v-if="activeTagHash === snap.treeHash" class="bg-zinc-900/80">
                 <td colspan="6" class="px-4 py-3">
                   <div class="flex flex-wrap items-center gap-2 text-xs">
                     <span class="font-semibold text-emerald-300">
@@ -984,6 +986,10 @@
 import type { SerializeObject } from "nitropack";
 import type { AdminFetchGameType } from "~/server/api/v1/admin/game/[id]/index.get";
 import type { TaskMessage } from "~/server/internal/tasks";
+import {
+  taskDisplayState,
+  type TaskSyncState,
+} from "~/utils/task-subscriptions";
 
 interface CasGameResponse {
   snapshots: Array<{
@@ -1026,20 +1032,29 @@ const game = defineModel<SerializeObject<AdminFetchGameType>>({
 });
 
 const casState = ref<CasGameResponse | null>(null);
+const { labels: taskLabels } = useTaskStatusText();
 const loading = ref(true);
 const busy = ref(false);
 const errorMessage = ref<string | null>(null);
 const lastTaskId = ref<string | null>(null);
 const lastTaskLabel = ref<string>("");
+let taskPanelMounted = false;
 const activeTaskHolder = shallowRef<{
   task: Ref<TaskMessage | undefined>;
+  state: Ref<TaskSyncState>;
+  message: Ref<string | undefined>;
+  stop: () => void;
 } | null>(null);
 const activeTask = computed(() => activeTaskHolder.value?.task.value);
+const taskSyncState = computed(
+  () => activeTaskHolder.value?.state.value ?? "loading",
+);
+const taskSyncMessage = computed(() => activeTaskHolder.value?.message.value);
+const taskViewState = computed(() =>
+  taskDisplayState(activeTask.value, taskSyncState.value),
+);
 const isTaskRunning = computed(
-  () =>
-    !!lastTaskId.value &&
-    !activeTask.value?.success &&
-    !activeTask.value?.error,
+  () => !!lastTaskId.value && taskViewState.value === "running",
 );
 const cancellingTask = ref(false);
 const showCleanupConfirm = ref(false);
@@ -1049,15 +1064,24 @@ const recentTaskLogs = computed(() => {
   return logs.slice(-50);
 });
 const refreshedTaskIds = new Set<string>();
+let recoveringTaskStatus = false;
+watch(taskSyncState, (state) => {
+  if (state === "disconnected") recoveringTaskStatus = true;
+  if (recoveringTaskStatus && (state === "ready" || state === "unavailable")) {
+    recoveringTaskStatus = false;
+    void refreshState();
+  }
+});
 
 function taskStorageKey(): string {
   return `drop_cas_active_task_${game.value.id}`;
 }
 
 function attachTask(taskId: string, label: string) {
+  activeTaskHolder.value?.stop();
   lastTaskId.value = taskId;
   lastTaskLabel.value = label;
-  activeTaskHolder.value = { task: useTask(taskId) };
+  activeTaskHolder.value = taskPanelMounted ? useTaskMonitor(taskId) : null;
   if (import.meta.client) {
     try {
       sessionStorage.setItem(
@@ -1071,6 +1095,7 @@ function attachTask(taskId: string, label: string) {
 }
 
 function dismissTask() {
+  activeTaskHolder.value?.stop();
   lastTaskId.value = null;
   lastTaskLabel.value = "";
   activeTaskHolder.value = null;
@@ -1086,7 +1111,11 @@ function dismissTask() {
 watch(
   () => activeTask.value?.success,
   (succeeded) => {
-    if (succeeded && lastTaskId.value && !refreshedTaskIds.has(lastTaskId.value)) {
+    if (
+      succeeded &&
+      lastTaskId.value &&
+      !refreshedTaskIds.has(lastTaskId.value)
+    ) {
       refreshedTaskIds.add(lastTaskId.value);
       void refreshState();
     }
@@ -1111,7 +1140,8 @@ const visibleStagedUploads = computed(() => {
             (j.status === "ingesting" &&
               (!j.taskId ||
                 (j.taskId === lastTaskId.value &&
-                  !activeTask.value?.error)))),
+                  (taskViewState.value === "running" ||
+                    taskViewState.value === "loading"))))),
       )
       .map((j) => j.serverUploadId),
   );
@@ -1393,8 +1423,8 @@ function sortIndicator(key: SortKey): string {
 const snapshotOptions = computed(() => {
   if (!casState.value) return [];
   return casState.value.snapshots.map((s) => {
-    const tags = casState.value!.tags
-      .filter((t) => t.treeHash === s.treeHash)
+    const tags = casState
+      .value!.tags.filter((t) => t.treeHash === s.treeHash)
       .map((t) => t.name)
       .sort();
     const prefix = tags.length > 0 ? `[${tags.join(", ")}] ` : "";
@@ -1787,6 +1817,7 @@ async function discardStagedUpload(uploadId: string, filename: string) {
 }
 
 onMounted(() => {
+  taskPanelMounted = true;
   void refreshState();
   try {
     const raw = sessionStorage.getItem(taskStorageKey());
@@ -1799,5 +1830,9 @@ onMounted(() => {
   } catch {
     // ignore invalid sessionStorage entry
   }
+});
+onUnmounted(() => {
+  taskPanelMounted = false;
+  activeTaskHolder.value?.stop();
 });
 </script>

@@ -41,6 +41,7 @@ assert.match(
 );
 assert.match(css, /\.bg-zinc-900/, "application theme CSS missing");
 for (const route of [
+  "/api/v1/cas/admin/games/smoke",
   "/api/v1/client/user/library",
 ]) {
   const denied = await fetch(new URL(route, base), {

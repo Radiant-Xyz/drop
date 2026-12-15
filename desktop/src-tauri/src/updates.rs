@@ -47,8 +47,12 @@ pub async fn check_game_update(
     };
 
     let Some(version) = installed_version else {
-        return Ok(());
+        return crate::cas::check_cas_game_update(app_handle, game_id).await;
     };
+
+    if version.version_id.starts_with("cas:") {
+        return crate::cas::check_cas_game_update(app_handle, game_id).await;
+    }
 
     let state = app_handle.state::<Mutex<AppState>>();
     let version_options = fetch_game_version_options(version.game_id.clone(), state).await?;
@@ -173,6 +177,8 @@ impl ScheduleTask for GameUpdater {
                 );
             }
         }
+
+        crate::cas::check_all_cas_game_updates(app_handle).await;
 
         Ok(())
     }

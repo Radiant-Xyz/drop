@@ -6,6 +6,7 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - "server/**"
+      - "cli/**"
       - "torrential/**"
       - "libraries/**"
       - "scripts/smoke/**"
@@ -28,3 +29,4 @@ jobs:
         run: docker build --build-arg BUILD_GIT_REF="$(git rev-parse --short HEAD)" --tag drop:smoke .
       - name: Exercise packaged runtime
         run: node scripts/smoke/container.mjs drop:smoke
+

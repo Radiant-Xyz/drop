@@ -1,5 +1,6 @@
 import aclManager from "~/server/internal/acls";
 import { upsertCasTrack } from "~/server/internal/cas/db";
+import { broadcastClientEvent } from "~/server/internal/clients/events";
 import {
   resolveGameCasLocation,
   runDownpourCas,
@@ -25,6 +26,11 @@ export default defineEventHandler(async (h3) => {
     () => {},
   );
   await upsertCasTrack(gameId, name, treeHash);
+  broadcastClientEvent({
+    type: "version_available",
+    gameId,
+    versionId: treeHash,
+  });
 
   return { ok: true, name, headTreeHash: treeHash };
 });
