@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 use std::io::Write;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use droplet_types::{DeltaAlgo, FileRecipe, FileRecipeRecord};
 
-use crate::cas::store::{CasFileIndex, LocalCasStore, blake3_hex};
+use crate::cas::store::{blake3_hex, CasFileIndex, LocalCasStore};
 
 /// Maximum delta chain depth allowed during reconstruction to guard against
 /// malformed recipes or runaway chains.

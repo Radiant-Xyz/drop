@@ -107,7 +107,11 @@ pub fn compute_sketch(data: &[u8]) -> Option<[u64; SKETCH_LEN]> {
         }
     }
 
-    if found_any { Some(mins) } else { None }
+    if found_any {
+        Some(mins)
+    } else {
+        None
+    }
 }
 
 /// Inverted index mapping `(bucket, feature_hash)` -> list of candidate `file_hash`es.

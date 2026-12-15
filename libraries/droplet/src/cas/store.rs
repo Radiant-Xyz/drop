@@ -3,9 +3,9 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use droplet_types::{
-    CAS_TREE_FORMAT, CasRefs, FileRecipe, FileRecipeRecord, SnapshotMeta, TreeManifest,
+    CasRefs, FileRecipe, FileRecipeRecord, SnapshotMeta, TreeManifest, CAS_TREE_FORMAT,
 };
 use tempfile::NamedTempFile;
 
@@ -278,7 +278,9 @@ impl LocalCasStore {
             ENCODING_RAW => cas_install::read_bounded(f, maximum)?,
             ENCODING_ZSTD => {
                 let mut decoder = zstd::stream::read::Decoder::new(f)?;
-                decoder.window_log_max((64 - maximum.saturating_sub(1).leading_zeros()).clamp(10, 27))?;
+                decoder.window_log_max(
+                    (64 - maximum.saturating_sub(1).leading_zeros()).clamp(10, 27),
+                )?;
                 cas_install::read_bounded(decoder, maximum)
                     .with_context(|| format!("zstd decompression failed for CAS object {hash}"))?
             }
@@ -302,7 +304,9 @@ impl LocalCasStore {
         }
         let mut hasher = blake3::Hasher::new();
         match header[5] {
-            ENCODING_RAW => { std::io::copy(&mut file, &mut hasher)?; }
+            ENCODING_RAW => {
+                std::io::copy(&mut file, &mut hasher)?;
+            }
             ENCODING_ZSTD => {
                 let mut decoder = zstd::stream::read::Decoder::new(file)?;
                 decoder.window_log_max(27)?;
@@ -344,8 +348,11 @@ impl LocalCasStore {
         let path = self.recipe_path(file_hash)?;
         let compressed = File::open(&path)
             .with_context(|| format!("missing recipe for {file_hash} at {}", path.display()))?;
-        let json = cas_install::read_bounded(zstd::stream::read::Decoder::new(compressed)?, cas_install::TRANSFER_LIMITS.recipe_json_bytes)
-            .with_context(|| format!("failed to decompress recipe for {file_hash}"))?;
+        let json = cas_install::read_bounded(
+            zstd::stream::read::Decoder::new(compressed)?,
+            cas_install::TRANSFER_LIMITS.recipe_json_bytes,
+        )
+        .with_context(|| format!("failed to decompress recipe for {file_hash}"))?;
         let record: FileRecipeRecord = serde_json::from_slice(&json)
             .with_context(|| format!("failed to deserialize recipe for {file_hash}"))?;
         if record.file_hash != file_hash {
@@ -410,8 +417,11 @@ impl LocalCasStore {
         let path = self.tree_path(tree_hash)?;
         let compressed = File::open(&path)
             .with_context(|| format!("missing tree {tree_hash} at {}", path.display()))?;
-        let json = cas_install::read_bounded(zstd::stream::read::Decoder::new(compressed)?, cas_install::TRANSFER_LIMITS.tree_json_bytes)
-            .with_context(|| format!("failed to decompress tree {tree_hash}"))?;
+        let json = cas_install::read_bounded(
+            zstd::stream::read::Decoder::new(compressed)?,
+            cas_install::TRANSFER_LIMITS.tree_json_bytes,
+        )
+        .with_context(|| format!("failed to decompress tree {tree_hash}"))?;
         let actual = blake3_hex(&json);
         if actual != tree_hash {
             bail!("tree corruption detected for {tree_hash}: actual BLAKE3 is {actual}");
@@ -594,8 +604,7 @@ impl LocalCasStore {
             },
         );
         if let Some(t) = track {
-            refs.tracks
-                .insert(t.to_string(), tree_hash.to_string());
+            refs.tracks.insert(t.to_string(), tree_hash.to_string());
         }
         for tag in tags {
             refs.tags.insert(tag.clone(), tree_hash.to_string());

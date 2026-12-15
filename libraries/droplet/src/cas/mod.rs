@@ -1,7 +1,7 @@
 mod archive;
 mod archive_scratch;
-mod durability;
 pub mod delta;
+mod durability;
 pub mod ingest;
 pub mod maintenance;
 pub mod patch;
@@ -10,9 +10,9 @@ pub mod store;
 mod volumes;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod resource_limits_tests;
+#[cfg(test)]
+mod tests;
 
 pub use delta::{apply_delta, decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes};
 pub use ingest::{

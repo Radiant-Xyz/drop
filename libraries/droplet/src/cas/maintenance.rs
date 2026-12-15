@@ -318,7 +318,7 @@ where
                             local_errs.push(format!("{prefix} {obj_hash}: {err}"));
                         }
                         let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                        if done % 1024 == 0 || done == obj_total {
+                        if done.is_multiple_of(1024) || done == obj_total {
                             if let Ok(mut cb) = progress_cb.lock() {
                                 cb("objects", done, obj_total);
                             }
@@ -833,7 +833,7 @@ where
                             let updated = FileRecipeRecord {
                                 file_hash: target_rec.file_hash.clone(),
                                 size: target_rec.size,
-                                sketch: target_rec.sketch.clone(),
+                                sketch: target_rec.sketch,
                                 recipe: FileRecipe::Delta {
                                     algo: DeltaAlgo::ZstdPatch,
                                     base_file_hash: root_hash.clone(),
@@ -861,7 +861,7 @@ where
                 let updated = FileRecipeRecord {
                     file_hash: target_rec.file_hash.clone(),
                     size: target_rec.size,
-                    sketch: target_rec.sketch.clone(),
+                    sketch: target_rec.sketch,
                     recipe: FileRecipe::Whole {
                         object: stored.hash,
                         stored_size: stored.stored_size,
@@ -969,7 +969,7 @@ where
                         let updated = FileRecipeRecord {
                             file_hash: target_rec.file_hash.clone(),
                             size: target_rec.size,
-                            sketch: target_rec.sketch.clone(),
+                            sketch: target_rec.sketch,
                             recipe: FileRecipe::Delta {
                                 algo: DeltaAlgo::ZstdPatch,
                                 base_file_hash: base_hash.clone(),

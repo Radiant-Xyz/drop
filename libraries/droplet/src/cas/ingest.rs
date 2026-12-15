@@ -135,6 +135,10 @@ where
 }
 
 /// Passwords are used only while reading archive entries and are never stored in CAS metadata.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the public ingest API compatible with existing CLI and library callers"
+)]
 pub fn ingest_snapshot_with_password<F>(
     store: &LocalCasStore,
     source: &Path,
@@ -211,7 +215,9 @@ where
             let tree_entry = if size <= config.max_delta_file_size {
                 let data = cas_install::read_bounded(File::open(&full_path)?, size)
                     .with_context(|| format!("failed to read {}", full_path.display()))?;
-                if data.len() as u64 != size { bail!("source file changed during ingest"); }
+                if data.len() as u64 != size {
+                    bail!("source file changed during ingest");
+                }
                 ingest_file_bytes(
                     store, &mut index, &rel_path, executable, &data, config, &mut stats,
                 )?
@@ -239,11 +245,17 @@ where
         let mut paths = std::collections::HashSet::new();
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i)?;
-            if entry.is_dir() || entry.unix_mode().is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000)) {
+            if entry.is_dir()
+                || entry
+                    .unix_mode()
+                    .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000))
+            {
                 continue;
             }
             let norm = normalize_rel_path(entry.name()?.as_ref())?;
-            if !paths.insert(norm.clone()) { bail!("Duplicate archive path: {norm}"); }
+            if !paths.insert(norm.clone()) {
+                bail!("Duplicate archive path: {norm}");
+            }
             let executable = entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
             zip_entries.push((norm, i, entry.size(), executable));
         }
@@ -676,11 +688,20 @@ fn ingest_large_stream<R: Read>(
     // Ingest only appends resources. Keep an existing recipe unchanged even
     // when an older ingest used a different large-file threshold.
     if let Some(existing) = index.by_file_hash.get(&file_hash) {
-        if existing.size != actual_size { bail!("existing recipe size mismatch"); }
+        if existing.size != actual_size {
+            bail!("existing recipe size mismatch");
+        }
         stats.exact_reused_files += 1;
         stats.exact_reused_bytes += actual_size;
-        index.by_path.insert(rel_path.to_string(), file_hash.clone());
-        return Ok(TreeFileEntry { path: rel_path.to_string(), size: actual_size, executable, file_hash });
+        index
+            .by_path
+            .insert(rel_path.to_string(), file_hash.clone());
+        return Ok(TreeFileEntry {
+            path: rel_path.to_string(),
+            size: actual_size,
+            executable,
+            file_hash,
+        });
     }
     stats.chunked_files += 1;
     stats.chunked_reused_raw_bytes += reused_raw;
