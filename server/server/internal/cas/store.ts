@@ -374,6 +374,16 @@ interface ActiveCasRun {
 
 const activeCasRuns = new Set<ActiveCasRun>();
 
+export function assertCasSourceIdle(libraryId: string, games: Set<string>) {
+  for (const run of activeCasRuns) {
+    if (run.libraryId === libraryId || (run.gameId && games.has(run.gameId)))
+      throw createError({
+        statusCode: 409,
+        message: "Wait for running CAS tasks before removing this library.",
+      });
+  }
+}
+
 /** Cancel a running CAS child process belonging to `gameId` and `taskId`. */
 export function cancelCasTask(gameId: string, taskId: string): boolean {
   for (const run of activeCasRuns) {

@@ -121,3 +121,33 @@ The endpoint requires `library:sources:read` and resolves only configured roots.
 If the CLI cannot publish the active generation, it stops before mutation.
 After a crash, a statistics request can restore an idle marker only after
 acquiring the pool's writer lock. Unreadable markers disable cache reuse.
+
+## Removing a source and returning to vanilla Drop
+
+Back up PostgreSQL, configuration, client installations and storage together.
+Stop new writes and wait for maintenance and ingestion to finish. Resolve any
+staged archives by completing or explicitly cancelling the uploads. Keep a
+separate copy of any saves, settings and local modifications before uninstalling
+CAS games with the CAS-aware client.
+
+Removing a source in Library Sources detaches the public library and game rows
+and removes their CAS catalog metadata, including track assignments, launch
+settings and cached measurements. It preserves pool files, even when another
+source points to the same directory. Reattaching the directory alone cannot
+recover shared game assignments. Restore the matching database backup to
+recover them. Old orphan rows from before ownership enforcement are retained
+for manual recovery.
+
+Before starting vanilla Drop, remove all CAS sources with the CAS-aware server.
+Check that the following query returns no rows.
+
+```sql
+SELECT id, name FROM "Library"
+WHERE backend::text IN ('ContentAddressableStorage', 'SharedContentAddressableStorage');
+```
+
+Vanilla Prisma cannot decode those backend values. Removing the isolated
+schema alone will not help. Leave unused enum values and dormant CAS tables
+in place. Run the normal vanilla migration and startup procedure, then check
+the remaining libraries and installed games. There is no automatic conversion
+of snapshots to vanilla versions.
