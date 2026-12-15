@@ -35,7 +35,9 @@ export function libraryStorageGenerationStable(raw: string | null): boolean {
 
 export function parseLibraryStorageGeneration(
   raw: string,
-): { version: 1; generation: string; active: boolean } | undefined {
+):
+  | { version: 1; generation: string; active: boolean; operation?: string }
+  | undefined {
   try {
     const value = JSON.parse(raw);
     if (
@@ -43,7 +45,13 @@ export function parseLibraryStorageGeneration(
       typeof value.generation === "string" &&
       typeof value.active === "boolean"
     )
-      return { version: 1, generation: value.generation, active: value.active };
+      return {
+        version: 1,
+        generation: value.generation,
+        active: value.active,
+        operation:
+          typeof value.operation === "string" ? value.operation : undefined,
+      };
   } catch {
     /* Unknown or malformed protocol data is not current cache authority. */
   }

@@ -23,6 +23,7 @@ export async function readStorageGeneration(
             raw: "unsupported-generation-file",
             stable: false,
             active: false,
+            readable: false,
           };
         const buffer = Buffer.alloc(max + 1);
         const { bytesRead } = await file.read({ buffer, position: 0 });
@@ -32,6 +33,9 @@ export async function readStorageGeneration(
           raw,
           stable: bytesRead === info.size && parsed?.active === false,
           active: bytesRead === info.size && parsed?.active === true,
+          readable:
+            bytesRead === info.size &&
+            (parsed?.active === false || parsed?.operation === "ingest"),
         };
       } finally {
         await file.close();
@@ -39,11 +43,12 @@ export async function readStorageGeneration(
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       return code === "ENOENT"
-        ? { raw: null, stable: true, active: false }
+        ? { raw: null, stable: true, active: false, readable: true }
         : {
             raw: `unreadable-generation:${code}`,
             stable: false,
             active: false,
+            readable: false,
           };
     }
   }

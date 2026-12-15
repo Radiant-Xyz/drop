@@ -2,9 +2,10 @@ import {
   authorizeCasGame,
   authorizeCasResources,
 } from "~/server/internal/cas/client-access";
-import fsp from "node:fs/promises";
+import { prepareCasObjectBatch } from "~/server/internal/cas/object-batch";
 import {
-  resolveCasObjectPath,
+  casObjectPath,
+  resolveGameCasDir,
   validateCasHash,
   validateGameId,
 } from "~/server/internal/cas/store";
@@ -24,7 +25,9 @@ export default defineClientEventHandler(async (h3, { fetchUser }) => {
   await authorizeCasGame(user, gameId);
   setResponseHeader(h3, "Cache-Control", "private, no-store");
   const body = (await readBody<{ hashes?: string[] }>(h3)) ?? {};
-  const hashes = Array.isArray(body.hashes) ? body.hashes : [];
+  if (!Array.isArray(body.hashes))
+    throw createError({ statusCode: 400, message: "Expected a hashes array" });
+  const hashes = body.hashes;
 
   if (hashes.length === 0) {
     return send(h3, Buffer.alloc(0), "application/octet-stream");
@@ -38,24 +41,11 @@ export default defineClientEventHandler(async (h3, { fetchUser }) => {
 
   const validated = hashes.map((h) => validateCasHash(h));
   await authorizeCasResources(gameId, "objects", validated);
-  const paths = await Promise.all(
-    validated.map((h) => resolveCasObjectPath(gameId, h)),
-  );
+  const dir = await resolveGameCasDir(gameId);
+  const paths = validated.map((hash) => casObjectPath(dir, hash));
 
-  const buffers = await Promise.all(paths.map((p) => fsp.readFile(p)));
-  let totalLen = 0;
-  for (const b of buffers) {
-    totalLen += 4 + b.length;
-  }
-
-  const out = Buffer.allocUnsafe(totalLen);
-  let offset = 0;
-  for (const b of buffers) {
-    out.writeUInt32LE(b.length, offset);
-    offset += 4;
-    b.copy(out, offset);
-    offset += b.length;
-  }
-
-  return send(h3, out, "application/octet-stream");
+  const { stream, length } = await prepareCasObjectBatch(paths);
+  setResponseHeader(h3, "Content-Type", "application/octet-stream");
+  setResponseHeader(h3, "Content-Length", length);
+  return sendStream(h3, stream);
 });

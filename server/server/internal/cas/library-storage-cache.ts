@@ -20,6 +20,7 @@ export async function libraryStorageBasis(
   await ensureCasSchema();
   const metadata: unknown[] = ["allocated-v2", root, shared];
   let stable = true;
+  let readable = true;
   async function stamp(dir: string) {
     try {
       const st = await fsp.lstat(dir, { bigint: true });
@@ -56,6 +57,7 @@ export async function libraryStorageBasis(
         generation.raw,
       ]);
       if (!generation.stable) stable = false;
+      if (!generation.readable) readable = false;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       metadata.push([dir, null]);
@@ -85,6 +87,7 @@ export async function libraryStorageBasis(
   return {
     basis: createHash("sha256").update(JSON.stringify(metadata)).digest("hex"),
     stable,
+    readable,
   };
 }
 export async function cachedLibraryStorage(id: string) {

@@ -13,6 +13,15 @@ async function fixture(t) {
   const write = (data) => fs.writeFile(file, JSON.stringify(data));
   return { dir, file, write };
 }
+test("only append-only ingest permits reads while a writer is active", async (t) => {
+  const { dir, write } = await fixture(t);
+  for (const operation of ["ingest", "repack", undefined, "unknown"]) {
+    await write({ version: 1, generation: "one", active: true, operation });
+    const result = await readStorageGeneration(dir);
+    assert.equal(result.stable, false);
+    assert.equal(result.readable, operation === "ingest");
+  }
+});
 test("idle and legacy stores reuse generations without acquiring a writer", async (t) => {
   const { dir, write } = await fixture(t);
   let probes = 0;

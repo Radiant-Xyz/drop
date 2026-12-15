@@ -8,6 +8,8 @@ import {
   validateGameId,
 } from "~/server/internal/cas/store";
 import { defineClientEventHandler } from "~/server/internal/clients/event-handler";
+import { Readable } from "node:stream";
+import { casTransferLimits } from "~/utils/cas-transfer-limits";
 
 const MAX_BATCH = 512;
 
@@ -17,7 +19,9 @@ export default defineClientEventHandler(async (h3, { fetchUser }) => {
   await authorizeCasGame(user, gameId);
   setResponseHeader(h3, "Cache-Control", "private, no-store");
   const body = (await readBody<{ hashes?: string[] }>(h3)) ?? {};
-  const hashes = Array.isArray(body.hashes) ? body.hashes : [];
+  if (!Array.isArray(body.hashes))
+    throw createError({ statusCode: 400, message: "Expected a hashes array" });
+  const hashes = body.hashes;
 
   if (hashes.length === 0) {
     return send(h3, Buffer.from('{"recipes":{}}'), "application/json");
@@ -31,20 +35,21 @@ export default defineClientEventHandler(async (h3, { fetchUser }) => {
 
   const unique = Array.from(new Set(hashes.map((h) => validateCasHash(h))));
   await authorizeCasResources(gameId, "recipes", unique);
-  const chunks: Buffer[] = [Buffer.from('{"recipes":{')];
-  const results = await Promise.all(
-    unique.map(async (hash) => ({
-      hash,
-      buf: await readCasRecipeJson(gameId, hash),
-    })),
-  );
-  for (let i = 0; i < results.length; i++) {
-    const { hash, buf } = results[i]!;
-    if (i > 0) chunks.push(Buffer.from(","));
-    chunks.push(Buffer.from(`"${hash}":`));
-    chunks.push(buf);
+  async function* recipes() {
+    yield Buffer.from('{"recipes":{');
+    let length = 14;
+    for (let i = 0; i < unique.length; i++) {
+      const hash = unique[i]!;
+      const json = await readCasRecipeJson(gameId, hash);
+      const key = Buffer.from(`${i ? "," : ""}"${hash}":`);
+      length += key.length + json.length;
+      if (length > casTransferLimits.recipe_batch_json_bytes)
+        throw new Error("CAS recipe batch exceeds byte limit");
+      yield key;
+      yield json;
+    }
+    yield Buffer.from("}}");
   }
-  chunks.push(Buffer.from("}}"));
-
-  return send(h3, Buffer.concat(chunks), "application/json");
+  setResponseHeader(h3, "Content-Type", "application/json");
+  return sendStream(h3, Readable.from(recipes(), { objectMode: false }));
 });

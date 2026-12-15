@@ -1,3 +1,6 @@
+import { CompactHashes, HashIndexBudget } from "./compact-hashes.ts";
+import { casTransferLimits } from "../../../utils/cas-transfer-limits.ts";
+
 /** Exact reachability, including recipes used only as delta bases. No pool-wide
  * hash is authority to read a resource through an unrelated game. */
 export async function collectCasResourceClosure(
@@ -9,8 +12,11 @@ export async function collectCasResourceClosure(
       throw new Error("Invalid CAS resource reference");
     return value;
   };
-  const files = new Set<string>();
-  const objects = new Set<string>();
+  const budget = new HashIndexBudget(
+    casTransferLimits.server_resource_index_bytes,
+  );
+  const files = new CompactHashes(budget);
+  const objects = new CompactHashes(budget);
   const snapshots = new Set(trees.map(hash));
   for (const tree of snapshots) {
     const manifest = (await read("trees", tree)) as {
