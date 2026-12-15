@@ -68,7 +68,9 @@ export default defineNuxtConfig({
   },
 
   experimental: {
-    buildCache: true,
+    // Restore the client and SSR styles together on every production build.
+    // The experimental cache can restore an empty global-style entry list.
+    buildCache: false,
     viewTransition: false,
     appManifest: false,
     componentIslands: true,
