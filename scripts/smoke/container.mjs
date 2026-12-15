@@ -166,6 +166,7 @@ try {
     "launch-config.mjs",
     "library-storage.mjs",
     "snapshot-deletion.mjs",
+    "source-removal.mjs",
     "writer-session.mjs",
     "generation-recovery.mjs",
   ])
@@ -722,6 +723,14 @@ try {
       ["exec", "-i", app, "node", "/tmp/drop-snapshot-deletion.mjs"],
       true,
       JSON.stringify(fixture),
+    ).stdout,
+  );
+
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-source-removal.mjs"],
+      true,
+      JSON.stringify(shared.config),
     ).stdout,
   );
 
