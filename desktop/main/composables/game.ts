@@ -74,7 +74,10 @@ export const useGame = async (gameId: string) => {
         status: RawGameStatus;
         version?: GameVersion;
       } = event.payload as any;
-      gameStatusRegistry[gameId].value = parseStatus(payload.status);
+      const status = gameStatusRegistry[gameId];
+      const entry = gameRegistry[gameId];
+      if (!entry || !status) return;
+      status.value = parseStatus(payload.status);
 
       /**
        * I am not super happy about this.
@@ -84,7 +87,7 @@ export const useGame = async (gameId: string) => {
        * on transient state updates.
        */
       if (payload.version) {
-        gameRegistry[gameId].version.value = payload.version;
+        entry.version.value = payload.version;
       }
     });
   } else if (Date.now() - gameRegistry[gameId].fetchedAt >= GAME_STALE_MS) {
@@ -95,6 +98,7 @@ export const useGame = async (gameId: string) => {
 
   const entry = gameRegistry[gameId];
   const status = gameStatusRegistry[gameId];
+  if (!entry || !status) throw new Error(`Game ${gameId} is unavailable`);
   return { game: entry.game, version: entry.version, status };
 };
 

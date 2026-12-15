@@ -36,7 +36,7 @@
         as="div"
         v-for="(nav, navIndex) in filteredNavigation"
         :key="nav.id"
-        :class="['first:pt-0 last:pb-0', nav.tools && !filteredNavigation[navIndex - 1].tools ? 'mt-auto' : '']"
+        :class="['first:pt-0 last:pb-0', nav.tools && !filteredNavigation[navIndex - 1]?.tools ? 'mt-auto' : '']"
         v-slot="{ open }"
         :default-open="nav.deft"
       >
@@ -90,10 +90,10 @@
                 <p
                   class="truncate text-[10px] font-bold uppercase font-display"
                   :class="[
-                    getGameStatusStyleText(games[item.id].status.value)[0],
+                    getGameStatusStyleText(item.status.value)[0],
                   ]"
                 >
-                  {{ getGameStatusStyleText(games[item.id].status.value)[1] }}
+                  {{ getGameStatusStyleText(item.status.value)[1] }}
                 </p>
               </div>
             </div>
@@ -263,9 +263,10 @@ async function calculateGamesLogic(clearAll = false, forceRefresh = false) {
   ].filter((v, i, a) => a.indexOf(v) === i);
 
   for (const game of allGames) {
-    if (games[game.id]) {
+    const existing = games[game.id];
+    if (existing) {
       if (forceRefresh) {
-        Object.assign(games[game.id].game, game);
+        Object.assign(existing.game, game);
       }
       continue;
     }
@@ -318,8 +319,9 @@ await new Promise<void>((r) => {
 
 const navigation = computed(() =>
   collections.value.map((collection) => {
-    const items = collection.entries.map(({ game }) => {
-      const status = games[game.id].status;
+    const items = collection.entries.flatMap(({ game }) => {
+      const status = games[game.id]?.status;
+      if (!status) return [];
 
       const isInstalled = computed(() => status.value.type != "Remote");
 
@@ -328,11 +330,12 @@ const navigation = computed(() =>
         route: `/library/${game.id}`,
         prefix: `/library/${game.id}`,
         icon: game.mIconObjectId,
+        status,
         isInstalled,
         id: game.id,
         type: game.type,
       };
-      return item;
+      return [item];
     });
 
     return {
