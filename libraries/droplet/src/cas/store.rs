@@ -89,10 +89,14 @@ impl LocalCasStore {
     /// A mutation marks active before touching data and writes a new idle generation
     /// afterward, including failure paths. Readers never cache an active generation.
     pub fn mark_storage_generation(&self, active: bool) -> Result<()> {
+        self.mark_storage_generation_for(active, None)
+    }
+
+    pub fn mark_storage_generation_for(&self, active: bool, operation: Option<&str>) -> Result<()> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let value = serde_json::json!({"version":1,"generation":format!("{}-{nonce}", std::process::id()),"active":active});
+        let value = serde_json::json!({"version":1,"generation":format!("{}-{nonce}", std::process::id()),"active":active,"operation":operation});
         let mut tmp = NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(&mut tmp, &value)?;
         let path = self.root.join(".storage-generation.json");
@@ -256,6 +260,11 @@ impl LocalCasStore {
 
     /// Read and BLAKE3-verify a CAS object. Never returns corrupted bytes.
     pub fn get_object(&self, hash: &str) -> Result<Vec<u8>> {
+        self.get_object_limited(hash, u64::MAX)
+    }
+
+    /// Decode within the recipe's declared size before verifying its hash.
+    pub fn get_object_limited(&self, hash: &str, maximum: u64) -> Result<Vec<u8>> {
         let path = self.object_path(hash)?;
         let mut f = File::open(&path)
             .with_context(|| format!("missing CAS object {hash} at {}", path.display()))?;
@@ -265,13 +274,14 @@ impl LocalCasStore {
         if &hdr[0..4] != OBJECT_MAGIC || hdr[4] != OBJECT_VERSION {
             bail!("invalid CAS object header for {hash}");
         }
-        let mut payload = Vec::new();
-        f.read_to_end(&mut payload)?;
-
         let raw = match hdr[5] {
-            ENCODING_RAW => payload,
-            ENCODING_ZSTD => zstd::stream::decode_all(payload.as_slice())
-                .with_context(|| format!("zstd decompression failed for CAS object {hash}"))?,
+            ENCODING_RAW => cas_install::read_bounded(f, maximum)?,
+            ENCODING_ZSTD => {
+                let mut decoder = zstd::stream::read::Decoder::new(f)?;
+                decoder.window_log_max((64 - maximum.saturating_sub(1).leading_zeros()).clamp(10, 27))?;
+                cas_install::read_bounded(decoder, maximum)
+                    .with_context(|| format!("zstd decompression failed for CAS object {hash}"))?
+            }
             other => bail!("unknown CAS object encoding {other} for {hash}"),
         };
 
@@ -280,6 +290,30 @@ impl LocalCasStore {
             bail!("CAS object corruption detected for {hash}: actual BLAKE3 is {actual}");
         }
         Ok(raw)
+    }
+
+    /// Verification hashes the decoded stream without retaining its bytes.
+    pub fn verify_object(&self, hash: &str) -> Result<()> {
+        let mut file = File::open(self.object_path(hash)?)?;
+        let mut header = [0; HEADER_LEN];
+        file.read_exact(&mut header)?;
+        if &header[..4] != OBJECT_MAGIC || header[4] != OBJECT_VERSION {
+            bail!("invalid CAS object header for {hash}");
+        }
+        let mut hasher = blake3::Hasher::new();
+        match header[5] {
+            ENCODING_RAW => { std::io::copy(&mut file, &mut hasher)?; }
+            ENCODING_ZSTD => {
+                let mut decoder = zstd::stream::read::Decoder::new(file)?;
+                decoder.window_log_max(27)?;
+                std::io::copy(&mut decoder, &mut hasher)?;
+            }
+            other => bail!("unknown CAS object encoding {other}"),
+        }
+        if hasher.finalize().to_hex().as_str() != hash {
+            bail!("CAS object corruption detected for {hash}");
+        }
+        Ok(())
     }
 
     /// Atomically write or upgrade a [`FileRecipeRecord`] for `record.file_hash`.
@@ -295,6 +329,9 @@ impl LocalCasStore {
         super::durability::create_dir_all(parent)?;
 
         let json = serde_json::to_vec(record)?;
+        if json.len() as u64 > cas_install::TRANSFER_LIMITS.recipe_json_bytes {
+            bail!("CAS recipe exceeds metadata size limit");
+        }
         let compressed = zstd::bulk::compress(&json, 3)?;
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(&compressed)?;
@@ -305,9 +342,9 @@ impl LocalCasStore {
     /// Load a [`FileRecipeRecord`] for `file_hash`.
     pub fn get_recipe(&self, file_hash: &str) -> Result<FileRecipeRecord> {
         let path = self.recipe_path(file_hash)?;
-        let compressed = fs::read(&path)
+        let compressed = File::open(&path)
             .with_context(|| format!("missing recipe for {file_hash} at {}", path.display()))?;
-        let json = zstd::stream::decode_all(compressed.as_slice())
+        let json = cas_install::read_bounded(zstd::stream::read::Decoder::new(compressed)?, cas_install::TRANSFER_LIMITS.recipe_json_bytes)
             .with_context(|| format!("failed to decompress recipe for {file_hash}"))?;
         let record: FileRecipeRecord = serde_json::from_slice(&json)
             .with_context(|| format!("failed to deserialize recipe for {file_hash}"))?;
@@ -344,6 +381,9 @@ impl LocalCasStore {
     /// Store an immutable [`TreeManifest`] and return its permanent BLAKE3 `tree_hash`.
     pub fn put_tree(&self, tree: &TreeManifest) -> Result<String> {
         let json = serde_json::to_vec(tree)?;
+        if json.len() as u64 > cas_install::TRANSFER_LIMITS.tree_json_bytes {
+            bail!("CAS tree exceeds metadata size limit");
+        }
         let hash = blake3_hex(&json);
         let path = self.tree_path(&hash)?;
         if path.is_file() {
@@ -368,9 +408,9 @@ impl LocalCasStore {
     /// Load and BLAKE3-verify a [`TreeManifest`].
     pub fn get_tree(&self, tree_hash: &str) -> Result<TreeManifest> {
         let path = self.tree_path(tree_hash)?;
-        let compressed = fs::read(&path)
+        let compressed = File::open(&path)
             .with_context(|| format!("missing tree {tree_hash} at {}", path.display()))?;
-        let json = zstd::stream::decode_all(compressed.as_slice())
+        let json = cas_install::read_bounded(zstd::stream::read::Decoder::new(compressed)?, cas_install::TRANSFER_LIMITS.tree_json_bytes)
             .with_context(|| format!("failed to decompress tree {tree_hash}"))?;
         let actual = blake3_hex(&json);
         if actual != tree_hash {

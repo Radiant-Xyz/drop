@@ -309,7 +309,7 @@ where
                             break;
                         }
                         let (ref obj_hash, is_required) = all_objects[idx];
-                        if let Err(err) = store.get_object(obj_hash) {
+                        if let Err(err) = store.verify_object(obj_hash) {
                             let prefix = if is_required {
                                 "object"
                             } else {
@@ -822,7 +822,7 @@ where
         {
             if let Ok(delta_bytes) = encode_zstd_patch(&root_bytes, &target_bytes, cfg.zstd_level) {
                 if (delta_bytes.len() as f64) < (target_bytes.len() as f64) * 0.75 {
-                    let verified = decode_zstd_patch(&root_bytes, &delta_bytes)?;
+                    let verified = decode_zstd_patch(&root_bytes, &delta_bytes, target_rec.size)?;
                     if verified.len() as u64 == target_rec.size
                         && blake3_hex(&verified) == target_rec.file_hash
                     {
@@ -957,7 +957,7 @@ where
             if savings >= cfg.min_savings_bytes
                 && (new_size as f64) < (current_stored as f64) * cfg.min_savings_ratio
             {
-                let verified = decode_zstd_patch(&base_bytes, &delta_bytes)?;
+                let verified = decode_zstd_patch(&base_bytes, &delta_bytes, target_rec.size)?;
                 if verified.len() as u64 == target_rec.size
                     && blake3_hex(&verified) == target_rec.file_hash
                 {

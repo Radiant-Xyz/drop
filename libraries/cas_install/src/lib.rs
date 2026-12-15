@@ -8,6 +8,10 @@ use std::{
 };
 
 mod confined;
+mod bounded;
+pub use bounded::{read_bounded, byte_batches, validate_recipe};
+mod limits;
+pub use limits::TRANSFER_LIMITS;
 pub use confined::Root;
 mod locking;
 pub use locking::FileLock;

@@ -11,6 +11,8 @@ mod volumes;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod resource_limits_tests;
 
 pub use delta::{apply_delta, decode_zstd_patch, encode_zstd_patch, reconstruct_file_bytes};
 pub use ingest::{

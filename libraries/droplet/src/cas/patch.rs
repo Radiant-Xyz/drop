@@ -199,13 +199,14 @@ where
                                     )
                                 })?;
 
+                            cas_install::validate_recipe(rec, file.size)?;
                             match &rec.recipe {
                                 FileRecipe::Whole {
                                     object,
                                     stored_size,
                                     ..
                                 } => {
-                                    let bytes = store.get_object(object)?;
+                                    let bytes = store.get_object_limited(object, file.size)?;
                                     write_and_verify(&filesys, &staged_path, &bytes, &file.file_hash, file.size)?;
                                     local_stats.transferred_stored_bytes += *stored_size;
                                 }
@@ -233,7 +234,7 @@ where
                                             }
                                         }
                                         if !reused {
-                                            let data = store.get_object(&chunk.object)?;
+                                            let data = store.get_object_limited(&chunk.object, u64::from(chunk.raw_size))?;
                                             if data.len() != chunk.raw_size as usize {
                                                 bail!(
                                                     "chunk {} size mismatch while patching {}",
@@ -271,9 +272,9 @@ where
                                                 == *base_file_hash
                                         {
                                             let base_bytes = filesys.read(local_base_path)?;
-                                            let delta_bytes = store.get_object(delta_object)?;
+                                            let delta_bytes = store.get_object_limited(delta_object, zstd::zstd_safe::compress_bound(usize::try_from(file.size)?) as u64)?;
                                             let target_bytes =
-                                                apply_delta(*algo, &base_bytes, &delta_bytes)?;
+                                                apply_delta(*algo, &base_bytes, &delta_bytes, file.size)?;
                                             write_and_verify(&filesys,
                                                 &staged_path,
                                                 &target_bytes,

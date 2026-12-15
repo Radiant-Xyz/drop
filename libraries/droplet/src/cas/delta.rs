@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Write;
 
 use anyhow::{Context, Result, anyhow, bail};
 use droplet_types::{DeltaAlgo, FileRecipe, FileRecipeRecord};
@@ -22,29 +22,32 @@ pub fn encode_zstd_patch(base: &[u8], target: &[u8], level: i32) -> Result<Vec<u
     encoder
         .window_log(30)
         .context("failed to set zstd window log")?;
+    encoder.set_pledged_src_size(Some(target.len() as u64))?;
     encoder.write_all(target)?;
     encoder.finish()?;
     Ok(out)
 }
 
 /// Apply a `zstd-patch` binary delta onto `base` to reconstruct the target bytes.
-pub fn decode_zstd_patch(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
-    let mut decoder = zstd::stream::read::Decoder::with_dictionary(delta, base)
-        .context("failed to create zstd patch decoder")?;
-    decoder
-        .window_log_max(31)
-        .context("failed to set zstd max window log")?;
+pub fn decode_zstd_patch(base: &[u8], delta: &[u8], expected: u64) -> Result<Vec<u8>> {
+    let capacity = usize::try_from(expected).context("delta output does not fit address space")?;
     let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .context("failed to decode zstd patch")?;
+    out.try_reserve_exact(capacity)
+        .context("not enough memory for delta output")?;
+    // Bulk decoding uses the destination as history instead of allocating the
+    // potentially enormous history window declared by an untrusted frame.
+    let mut decoder = zstd::bulk::Decompressor::with_dictionary(base)?;
+    decoder.decompress_to_buffer(delta, &mut out)?;
+    if out.len() as u64 != expected {
+        bail!("delta output size mismatch");
+    }
     Ok(out)
 }
 
 /// Apply any supported [`DeltaAlgo`] onto `base`.
-pub fn apply_delta(algo: DeltaAlgo, base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
+pub fn apply_delta(algo: DeltaAlgo, base: &[u8], delta: &[u8], expected: u64) -> Result<Vec<u8>> {
     match algo {
-        DeltaAlgo::ZstdPatch => decode_zstd_patch(base, delta),
+        DeltaAlgo::ZstdPatch => decode_zstd_patch(base, delta, expected),
         DeltaAlgo::Hdiff => bail!("HDiffPatch (hdiff) delta decoding is not yet enabled"),
     }
 }
@@ -73,16 +76,17 @@ fn reconstruct_inner(
             record.file_hash
         );
     }
+    cas_install::validate_recipe(record, record.size)?;
     if !visited.insert(record.file_hash.clone()) {
         bail!("delta cycle detected at file hash {}", record.file_hash);
     }
 
     let bytes = match &record.recipe {
-        FileRecipe::Whole { object, .. } => store.get_object(object)?,
+        FileRecipe::Whole { object, .. } => store.get_object_limited(object, record.size)?,
         FileRecipe::Chunked { chunks } => {
-            let mut buf = Vec::with_capacity(record.size as usize);
+            let mut buf = Vec::new();
             for chunk in chunks {
-                let data = store.get_object(&chunk.object)?;
+                let data = store.get_object_limited(&chunk.object, u64::from(chunk.raw_size))?;
                 if data.len() != chunk.raw_size as usize {
                     bail!(
                         "chunk {} length mismatch: expected {}, got {}",
@@ -91,6 +95,10 @@ fn reconstruct_inner(
                         data.len()
                     );
                 }
+                if (buf.len() as u64).saturating_add(data.len() as u64) > record.size {
+                    bail!("chunk sum exceeds file size");
+                }
+                buf.try_reserve(data.len())?;
                 buf.extend_from_slice(&data);
             }
             buf
@@ -108,8 +116,11 @@ fn reconstruct_inner(
                 )
             })?;
             let base_bytes = reconstruct_inner(store, index, base_record, depth + 1, visited)?;
-            let delta_bytes = store.get_object(delta_object)?;
-            apply_delta(*algo, &base_bytes, &delta_bytes)?
+            let delta_bytes = store.get_object_limited(
+                delta_object,
+                zstd::zstd_safe::compress_bound(usize::try_from(record.size)?) as u64,
+            )?;
+            apply_delta(*algo, &base_bytes, &delta_bytes, record.size)?
         }
     };
 
