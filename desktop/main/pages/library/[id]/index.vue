@@ -160,7 +160,7 @@
                       class="absolute inset-0"
                       @click="
                         fullscreenImage =
-                          game.mImageCarouselObjectIds[currentImageIndex]
+                          game.mImageCarouselObjectIds[currentImageIndex] ?? null
                       "
                     >
                       <TransitionGroup name="slide" tag="div" class="h-full">
@@ -909,7 +909,8 @@ interface CasSelectableVersion {
 
 const route = useRoute();
 const router = useRouter();
-const id = route.params.id.toString();
+const id = route.params.id?.toString();
+if (!id) throw new Error("Missing game ID");
 
 const { game, status, version } = await useGame(id);
 
@@ -1151,6 +1152,7 @@ async function install() {
     if (!versionOptions.value) throw new Error("Versions have not been loaded");
     const versionOption =
       versionOptions.value[Math.max(installVersionIndex.value, 0)];
+    if (!versionOption) throw new Error("Select an available version");
     const isLatest = installVersionIndex.value == -1;
 
     const games = [
@@ -1185,6 +1187,7 @@ const currentVersionOption = computed(
 function formatVersionOptionText(index: number) {
   if (!versionOptions.value) return undefined;
   const versionOption = versionOptions.value[Math.max(index, 0)];
+  if (!versionOption) return undefined;
   const template = `${versionOption.displayName || versionOption.versionPath} on ${versionOption.platform}, ${formatKilobytes(versionOption.size.installSize / 1024)}B`;
   if (index == -1) {
     return `Latest (${template})`;
