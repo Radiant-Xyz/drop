@@ -1,3 +1,5 @@
+import { createError } from "h3";
+import type { Prisma } from "~/prisma/client/client";
 import { withUploadLock } from "~/utils/upload-lock";
 import path from "node:path";
 import type {
@@ -197,12 +199,13 @@ export async function ensureCasSchema(): Promise<void> {
 
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS drop_cas.launch_profiles (
-      profile_id TEXT PRIMARY KEY,
+      profile_id TEXT NOT NULL,
       game_id    TEXT NOT NULL,
       name       TEXT NOT NULL,
       is_default BOOLEAN NOT NULL DEFAULT FALSE,
       sort_order INTEGER NOT NULL DEFAULT 0,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (game_id, profile_id)
     );
   `);
 
@@ -213,7 +216,7 @@ export async function ensureCasSchema(): Promise<void> {
 
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS drop_cas.game_launches (
-      launch_id       TEXT PRIMARY KEY,
+      launch_id       TEXT NOT NULL,
       game_id         TEXT NOT NULL,
       profile_id      TEXT,
       name            TEXT NOT NULL,
@@ -221,7 +224,8 @@ export async function ensureCasSchema(): Promise<void> {
       platform        TEXT NOT NULL,
       umu_id_override TEXT,
       sort_order      INTEGER NOT NULL DEFAULT 0,
-      created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+      created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (game_id, launch_id)
     );
   `);
 
@@ -244,6 +248,32 @@ export async function ensureCasSchema(): Promise<void> {
       PRIMARY KEY (game_id, ref_kind, ref_key)
     );
   `);
+
+  // Profile and launch identifiers belong to a game. In particular, legacy
+  // clients send "default" for every game's initial profile. Preserve all IDs
+  // and rows when upgrading the former globally unique primary keys.
+  for (const [table, column] of [
+    ["launch_profiles", "profile_id"],
+    ["game_launches", "launch_id"],
+  ] as const) {
+    await prisma.$executeRawUnsafe(`
+      DO $$
+      DECLARE pk_name text; pk_cols int;
+      BEGIN
+        LOCK TABLE drop_cas.${table} IN ACCESS EXCLUSIVE MODE;
+        SELECT c.conname, array_length(c.conkey, 1)
+          INTO pk_name, pk_cols
+          FROM pg_constraint c
+          JOIN pg_class t ON t.oid = c.conrelid
+          JOIN pg_namespace n ON n.oid = t.relnamespace
+          WHERE n.nspname = 'drop_cas' AND t.relname = '${table}' AND c.contype = 'p';
+        IF pk_name IS NOT NULL AND pk_cols = 1 THEN
+          EXECUTE format('ALTER TABLE drop_cas.${table} DROP CONSTRAINT %I', pk_name);
+          ALTER TABLE drop_cas.${table} ADD PRIMARY KEY (game_id, ${column});
+        END IF;
+      END $$;
+    `);
+  }
 
   initialized = true;
 }
@@ -502,13 +532,16 @@ export interface CasLaunchAssignmentItem {
   profileId: string;
 }
 
-export async function listCasLaunchConfig(gameId: string): Promise<{
+export async function listCasLaunchConfig(
+  gameId: string,
+  client: Pick<Prisma.TransactionClient, "$queryRawUnsafe"> = prisma,
+): Promise<{
   profiles: CasLaunchProfileItem[];
   assignments: CasLaunchAssignmentItem[];
 }> {
   await ensureCasSchema();
   const [profileRows, launchRows, assignmentRows] = await Promise.all([
-    prisma.$queryRawUnsafe<
+    client.$queryRawUnsafe<
       Array<{
         profile_id: string;
         name: string;
@@ -521,7 +554,7 @@ export async function listCasLaunchConfig(gameId: string): Promise<{
        ORDER BY is_default DESC, sort_order ASC, created_at ASC`,
       gameId,
     ),
-    prisma.$queryRawUnsafe<
+    client.$queryRawUnsafe<
       Array<{
         launch_id: string;
         profile_id: string | null;
@@ -537,7 +570,7 @@ export async function listCasLaunchConfig(gameId: string): Promise<{
        ORDER BY sort_order ASC, created_at ASC`,
       gameId,
     ),
-    prisma.$queryRawUnsafe<
+    client.$queryRawUnsafe<
       Array<{
         ref_kind: string;
         ref_key: string;
@@ -629,74 +662,106 @@ export async function replaceCasLaunchConfig(
   profiles: CasLaunchProfileItem[];
   assignments: CasLaunchAssignmentItem[];
 }> {
+  const profileIds = new Set<string>();
+  const launchIds = new Set<string>();
+  for (const profile of profiles) {
+    if (profileIds.has(profile.profileId))
+      throw createError({
+        statusCode: 400,
+        statusMessage: "Duplicate launch profile ID",
+      });
+    profileIds.add(profile.profileId);
+    for (const launch of profile.launches) {
+      if (launchIds.has(launch.launchId))
+        throw createError({
+          statusCode: 400,
+          statusMessage: "Duplicate launch entry ID",
+        });
+      launchIds.add(launch.launchId);
+    }
+  }
+  if (assignments.some((a) => !profileIds.has(a.profileId)))
+    throw createError({
+      statusCode: 400,
+      statusMessage: "Assignment references an unknown launch profile",
+    });
   await ensureCasSchema();
-  await prisma.$executeRawUnsafe(
-    `DELETE FROM drop_cas.launch_profile_assignments WHERE game_id = $1`,
-    gameId,
-  );
-  await prisma.$executeRawUnsafe(
-    `DELETE FROM drop_cas.game_launches WHERE game_id = $1`,
-    gameId,
-  );
-  await prisma.$executeRawUnsafe(
-    `DELETE FROM drop_cas.launch_profiles WHERE game_id = $1`,
-    gameId,
-  );
+  return prisma.$transaction(async (tx) => {
+    // Serialize replacements for this game, including concurrent browser saves.
+    const games = await tx.$queryRawUnsafe<Array<{ id: string }>>(
+      `SELECT id FROM "Game" WHERE id = $1 FOR UPDATE`,
+      gameId,
+    );
+    if (games.length === 0)
+      throw createError({ statusCode: 404, statusMessage: "Game not found" });
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.launch_profile_assignments WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.game_launches WHERE game_id = $1`,
+      gameId,
+    );
+    await tx.$executeRawUnsafe(
+      `DELETE FROM drop_cas.launch_profiles WHERE game_id = $1`,
+      gameId,
+    );
 
-  const validProfileIds = new Set<string>();
-  for (let i = 0; i < profiles.length; i++) {
-    const p = profiles[i];
-    validProfileIds.add(p.profileId);
-    await prisma.$executeRawUnsafe(
-      `
+    const validProfileIds = new Set<string>();
+    for (let i = 0; i < profiles.length; i++) {
+      const p = profiles[i];
+      validProfileIds.add(p.profileId);
+      await tx.$executeRawUnsafe(
+        `
       INSERT INTO drop_cas.launch_profiles
         (profile_id, game_id, name, is_default, sort_order)
       VALUES ($1, $2, $3, $4, $5)
       `,
-      p.profileId,
-      gameId,
-      p.name,
-      p.isDefault,
-      i,
-    );
-    for (let j = 0; j < p.launches.length; j++) {
-      const l = p.launches[j];
-      await prisma.$executeRawUnsafe(
-        `
+        p.profileId,
+        gameId,
+        p.name,
+        p.isDefault,
+        i,
+      );
+      for (let j = 0; j < p.launches.length; j++) {
+        const l = p.launches[j];
+        await tx.$executeRawUnsafe(
+          `
         INSERT INTO drop_cas.game_launches
           (launch_id, game_id, profile_id, name, command, platform, umu_id_override, sort_order)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         `,
-        l.launchId,
-        gameId,
-        p.profileId,
-        l.name,
-        l.command,
-        l.platform,
-        l.umuIdOverride ?? null,
-        j,
-      );
+          l.launchId,
+          gameId,
+          p.profileId,
+          l.name,
+          l.command,
+          l.platform,
+          l.umuIdOverride ?? null,
+          j,
+        );
+      }
     }
-  }
 
-  for (const a of assignments) {
-    if (!validProfileIds.has(a.profileId)) continue;
-    await prisma.$executeRawUnsafe(
-      `
+    for (const a of assignments) {
+      if (!validProfileIds.has(a.profileId)) continue;
+      await tx.$executeRawUnsafe(
+        `
       INSERT INTO drop_cas.launch_profile_assignments
         (game_id, ref_kind, ref_key, profile_id)
       VALUES ($1, $2, $3, $4)
       ON CONFLICT (game_id, ref_kind, ref_key) DO UPDATE SET
         profile_id = EXCLUDED.profile_id
       `,
-      gameId,
-      a.refKind,
-      a.refKey,
-      a.profileId,
-    );
-  }
+        gameId,
+        a.refKind,
+        a.refKey,
+        a.profileId,
+      );
+    }
 
-  return listCasLaunchConfig(gameId);
+    return listCasLaunchConfig(gameId, tx);
+  });
 }
 
 export async function listCasGameState(gameId: string): Promise<{

@@ -1,3 +1,5 @@
+import { legacyLaunchFixture } from "./launch-fixture.mjs";
+import { imageUploadFixture } from "./image-fixture.mjs";
 import { uploadFixture } from "./upload-fixture.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -87,8 +89,42 @@ try {
   await ready(
     "Postgres",
     () =>
-      call(["exec", db, "pg_isready", "-U", "drop", "-d", "drop"], false)
-        .status === 0,
+      call(
+        [
+          "exec",
+          "--env",
+          `PGPASSWORD=${password}`,
+          db,
+          "psql",
+          "-h",
+          "127.0.0.1",
+          "-U",
+          "drop",
+          "-d",
+          "drop",
+          "-Atc",
+          "SELECT 1",
+        ],
+        false,
+      ).status === 0,
+  );
+  const { config: fixture, sql: seed } = uploadFixture();
+  secrets.push(fixture.token, fixture.readToken, fixture.gameOnlyToken);
+  call(
+    [
+      "exec",
+      "-i",
+      db,
+      "psql",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+      "-v",
+      "ON_ERROR_STOP=1",
+    ],
+    true,
+    legacyLaunchFixture(fixture.game),
   );
   containers.push(app);
   call([
@@ -122,7 +158,13 @@ try {
       ).status === 0,
   );
   await ready("client certificate authority", () => clientAuthorityReady(app));
-  for (const name of ["web.mjs", "cas.mjs", "uploads.mjs", "shared-stats.mjs"])
+  for (const name of [
+    "web.mjs",
+    "cas.mjs",
+    "uploads.mjs",
+    "shared-stats.mjs",
+    "launch-config.mjs",
+  ])
     call(["cp", script(name), `${app}:/tmp/drop-${name}`]);
   call([
     "cp",
@@ -164,8 +206,7 @@ try {
   );
   // Authentication fixtures exist only in this throwaway database. No real user
   // account, password, cookie, or configured app data is read or changed.
-  const { config: fixture, sql: seed } = uploadFixture();
-  secrets.push(fixture.token, fixture.readToken, fixture.gameOnlyToken);
+
   call(
     [
       "exec",
@@ -181,6 +222,35 @@ try {
     ],
     true,
     seed,
+  );
+  const { config: imageFixture, sql: imageSeed } = imageUploadFixture();
+  secrets.push(
+    imageFixture.token,
+    imageFixture.readToken,
+    imageFixture.gameOnlyToken,
+  );
+  call(
+    [
+      "exec",
+      "-i",
+      db,
+      "psql",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+      "-v",
+      "ON_ERROR_STOP=1",
+    ],
+    true,
+    imageSeed,
+  );
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-launch-config.mjs"],
+      true,
+      JSON.stringify(fixture),
+    ).stdout,
   );
   const uploads = call(
     ["exec", "-i", app, "node", "/tmp/drop-uploads.mjs"],
