@@ -15,7 +15,7 @@ export async function prepareCasObjectBatch(
   let total = 0;
   for (const path of paths) {
     const stat = await fs.lstat(path, { bigint: true });
-    if (!stat.isFile() || stat.size > 0xffffffffn)
+    if (!stat.isFile() || stat.size > BigInt(0xffffffff))
       throw new Error("Invalid CAS object frame size");
     total += 4 + Number(stat.size);
     if (total > maxBytes) {
@@ -44,7 +44,7 @@ export async function prepareCasObjectBatch(
         header.writeUInt32LE(Number(stat.size));
         yield header;
         const input = file.createReadStream({ autoClose: false });
-        let length = 0n;
+        let length = BigInt(0);
         try {
           for await (const chunk of input) {
             length += BigInt(chunk.length);
