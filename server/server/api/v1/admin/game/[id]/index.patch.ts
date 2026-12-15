@@ -1,4 +1,5 @@
 import aclManager from "~/server/internal/acls";
+import { broadcastClientEvent } from "~/server/internal/clients/events";
 import prisma from "~/server/internal/db/database";
 
 export default defineEventHandler(async (h3) => {
@@ -24,5 +25,6 @@ export default defineEventHandler(async (h3) => {
   if (!newObj)
     throw createError({ statusCode: 404, message: "Game not found" });
 
+  broadcastClientEvent({ type: "game_updated", gameId: id });
   return newObj;
 });

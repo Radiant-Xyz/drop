@@ -4,16 +4,105 @@ use async_trait::async_trait;
 use client::{app_state::AppState, app_status::AppStatus};
 use database::{
     GameDownloadStatus, GameVersion, borrow_db_checked, borrow_db_mut_checked,
+    models::data::ApplicationTransientStatus,
 };
 use log::warn;
 use process::PROCESS_MANAGER;
 use remote::utils::DROP_APP_HANDLE;
-use tauri::Manager;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     games::{VersionDownloadOption, fetch_game_version_options},
     scheduler::ScheduleTask,
 };
+
+#[derive(Clone, Serialize)]
+struct UpdateStatusEventPayload {
+    status: (
+        Option<GameDownloadStatus>,
+        Option<ApplicationTransientStatus>,
+    ),
+}
+
+/// Immediately check whether a newer version is available for a single
+/// installed game and emit `update_game/<game_id>` if the status changed.
+pub async fn check_game_update(
+    app_handle: &AppHandle,
+    game_id: &str,
+) -> Result<(), anyhow::Error> {
+    let installed_version: Option<GameVersion> = {
+        let db_lock = borrow_db_checked();
+        db_lock
+            .applications
+            .game_statuses
+            .get(game_id)
+            .and_then(|v| match v {
+                GameDownloadStatus::Installed { version_id, .. } => Some(version_id),
+                _ => None,
+            })
+            .and_then(|version_id| db_lock.applications.game_versions.get(version_id))
+            .filter(|v| v.user_configuration.enable_updates)
+            .cloned()
+    };
+
+    let Some(version) = installed_version else {
+        return Ok(());
+    };
+
+    let state = app_handle.state::<Mutex<AppState>>();
+    let version_options = fetch_game_version_options(version.game_id.clone(), state).await?;
+
+    let valid_options: Vec<VersionDownloadOption> = {
+        let process_manager_lock = PROCESS_MANAGER.lock();
+        version_options
+            .into_iter()
+            .filter(|v| process_manager_lock.valid_platform(&v.platform))
+            .collect()
+    };
+
+    let Some(latest) = valid_options.first() else {
+        warn!("found no versions for game id: {}", version.game_id);
+        return Ok(());
+    };
+
+    let updated_status = {
+        let mut db_lock = borrow_db_mut_checked();
+        let game_status = db_lock
+            .applications
+            .game_statuses
+            .get_mut(&version.game_id)
+            .ok_or_else(|| anyhow::anyhow!("missing game status for {}", version.game_id))?;
+
+        let mut changed = false;
+        if let GameDownloadStatus::Installed {
+            update_available, ..
+        } = game_status
+        {
+            let next = latest.version_id != version.version_id;
+            if *update_available != next {
+                *update_available = next;
+                changed = true;
+            }
+        }
+        if changed {
+            Some(game_status.clone())
+        } else {
+            None
+        }
+    };
+
+    if let Some(status) = updated_status {
+        let _ = app_handle.emit(
+            &format!("update_game/{}", version.game_id),
+            UpdateStatusEventPayload {
+                status: (Some(status), None),
+            },
+        );
+    }
+
+    Ok(())
+}
 
 pub struct GameUpdater {
     no_internet: bool,
@@ -77,43 +166,12 @@ impl ScheduleTask for GameUpdater {
         };
 
         for version in to_check {
-            let version_options =
-                match fetch_game_version_options(version.game_id.clone(), state.clone()).await {
-                    Ok(v) => v,
-                    Err(err) => {
-                        warn!(
-                            "failed to check for update for game id {}: {:?}",
-                            version.game_id, err
-                        );
-                        continue;
-                    }
-                };
-
-            let process_manager_lock = PROCESS_MANAGER.lock();
-            let valid_options: Vec<VersionDownloadOption> = version_options
-                .into_iter()
-                .filter(|v| process_manager_lock.valid_platform(&v.platform))
-                .collect();
-
-            let latest = match valid_options.first() {
-                Some(v) => v,
-                None => {
-                    warn!("found no versions for game id: {}", version.game_id);
-                    continue;
-                }
-            };
-            let mut db_lock = borrow_db_mut_checked();
-            let game_status = db_lock
-                .applications
-                .game_statuses
-                .get_mut(&version.game_id)
-                .ok_or(anyhow::anyhow!(""))?;
-
-            if let GameDownloadStatus::Installed {
-                    update_available, ..
-                } = game_status {
-                *update_available = latest.version_id != version.version_id;
-            };
+            if let Err(err) = check_game_update(app_handle, &version.game_id).await {
+                warn!(
+                    "failed to check for update for game id {}: {:?}",
+                    version.game_id, err
+                );
+            }
         }
 
         Ok(())

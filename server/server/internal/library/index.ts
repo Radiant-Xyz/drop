@@ -23,6 +23,7 @@ import { GameType, type Platform } from "~/prisma/client/enums";
 import { castManifest } from "./manifest/utils";
 import { Shescape } from "shescape";
 import type { Prisma } from "~/prisma/client/client";
+import { broadcastClientEvent } from "../clients/events";
 
 export function createGameImportTaskId(libraryId: string, libraryPath: string) {
   return createHash("md5")
@@ -618,6 +619,11 @@ class LibraryManager {
               },
             });
           }
+          broadcastClientEvent({
+            type: "version_available",
+            gameId,
+            versionId: newVersion.versionId,
+          });
           stages.complete("Saving version");
         },
       },
