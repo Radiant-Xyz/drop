@@ -39,8 +39,10 @@ const stack = useModalStack();
 
 async function handleCallback(modalIdx: number, event: string, args: any[]) {
   const modal = stack.value[modalIdx];
+  if (!modal) return;
   const close = () => {
-    stack.value.splice(modalIdx, 1);
+    const index = stack.value.indexOf(modal);
+    if (index >= 0) stack.value.splice(index, 1);
   };
 
   // Gets unwrapped when we call from the DOM
