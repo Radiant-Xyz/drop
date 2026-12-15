@@ -14,7 +14,10 @@ RUN PNPM_VERSION="$(node -p "require('./package.json').packageManager.split('@')
 
 ### INSTALL DEPS ONCE
 FROM base AS deps
-COPY . .
+# Only the server and its Nuxt layer are in the container workspace.
+COPY pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY server/package.json ./server/
+COPY libraries/base/package.json ./libraries/base/
 RUN pnpm install --frozen-lockfile --ignore-scripts
 
 ### BUILD TORRENTIAL
@@ -38,11 +41,12 @@ RUN cargo build --locked --release --manifest-path ./torrential/Cargo.toml \
 
 ### CAS ENGINE REGRESSION TESTS (explicit CI target; not part of runtime)
 FROM rust-build AS cas-tests
-RUN cargo test --locked --manifest-path ./libraries/droplet/Cargo.toml --lib cas:: \
+RUN cargo test --locked --manifest-path ./libraries/cas_install/Cargo.toml \
+    && cargo test --locked --manifest-path ./libraries/droplet/Cargo.toml --lib \
     && cargo test --locked --manifest-path ./cli/Cargo.toml
 
 ### BUILD APP
-FROM base AS build-system
+FROM deps AS build-system
 
 ENV NODE_ENV=production
 ENV NUXT_TELEMETRY_DISABLED=1
@@ -51,9 +55,8 @@ ENV NUXT_TELEMETRY_DISABLED=1
 RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
-## copy deps and rest of project files
+## Keep pnpm's workspace links from the dependency stage.
 COPY . .
-COPY --from=deps /app/node_modules ./node_modules
 
 
 ARG BUILD_DROP_VERSION

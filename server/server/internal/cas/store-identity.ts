@@ -6,7 +6,7 @@ export async function physicalStoreIdentity(dir: string): Promise<string> {
   try {
     const stat = await fs.stat(dir, { bigint: true });
     if (!stat.isDirectory()) throw new Error("CAS store is not a directory");
-    if (stat.ino !== 0n) return `pool:${stat.dev}:${stat.ino}`;
+    if (stat.ino !== BigInt(0)) return `pool:${stat.dev}:${stat.ino}`;
     return `path:${await fs.realpath(dir)}`;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

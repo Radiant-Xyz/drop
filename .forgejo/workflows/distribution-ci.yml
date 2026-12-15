@@ -25,6 +25,10 @@ jobs:
       - uses: https://github.com/actions/setup-node@v7
         with:
           node-version: 24
+      - uses: https://github.com/pnpm/action-setup@v6
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Verify CAS schema and library removal on disposable PostgreSQL
+        run: node scripts/smoke/schema.mjs
       - name: Verify server regression tests
         run: node --test server/tests/*.test.mjs
       - name: Verify CAS engine and multipart decoders
@@ -33,4 +37,3 @@ jobs:
         run: docker build --build-arg BUILD_GIT_REF="$(git rev-parse --short HEAD)" --tag drop:smoke .
       - name: Exercise packaged runtime
         run: node scripts/smoke/container.mjs drop:smoke
-

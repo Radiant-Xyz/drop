@@ -112,6 +112,9 @@ jobs:
           echo "CERT_ID=$CERT_ID" >> $GITHUB_ENV
           echo "Certificate imported. Using identity: $CERT_ID"
 
+      - name: Test native CAS lifecycle before packaging
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib cas::lifecycle_tests
+
       - name: install frontend dependencies
         run: pnpm install # change this to npm, pnpm or bun depending on which one you use.
 

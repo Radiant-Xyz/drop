@@ -320,6 +320,9 @@ importers:
       ofetch:
         specifier: ^1.4.1
         version: 1.5.1
+      pg:
+        specifier: 8.20.0
+        version: 8.20.0
       prettier:
         specifier: ^3.5.3
         version: 3.8.3

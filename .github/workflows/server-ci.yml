@@ -8,6 +8,7 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - "cli/**"
+      - "libraries/cas_install/**"
       - "libraries/droplet/**"
       - "libraries/droplet_types/**"
       - "libraries/libarchive/**"
@@ -25,6 +26,7 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - "cli/**"
+      - "libraries/cas_install/**"
       - "libraries/droplet/**"
       - "libraries/droplet_types/**"
       - "libraries/libarchive/**"
@@ -40,15 +42,15 @@ permissions:
   contents: read
 
 jobs:
-  task-reconnection:
-    name: Task WebSocket recovery regressions
+  server-tests:
+    name: Server regression tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: node --test server/tests/task-reconnection.test.mjs
+      - run: node --test server/tests/*.test.mjs
 
   container-smoke:
     name: Container build and smoke tests
@@ -58,8 +60,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Verify archive upload manifest and locking
-        run: node --test server/tests/archive-parts.test.mjs
       - name: Verify CAS engine and multipart decoders
         run: docker build --target cas-tests --tag drop:cas-tests .
       - name: Build runtime image
@@ -85,6 +85,9 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install
+
+      - name: Check CAS schema and library removal on disposable PostgreSQL
+        run: node scripts/smoke/schema.mjs
 
       - name: Typecheck
         working-directory: server

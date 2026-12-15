@@ -1,3 +1,4 @@
+import { clientFixture } from "./client-fixture.mjs";
 import { legacyLaunchFixture } from "./launch-fixture.mjs";
 import { imageUploadFixture } from "./image-fixture.mjs";
 import { uploadFixture } from "./upload-fixture.mjs";
@@ -166,6 +167,8 @@ try {
     "launch-config.mjs",
     "library-storage.mjs",
     "snapshot-deletion.mjs",
+    "source-removal.mjs",
+    "client-access.mjs",
     "writer-session.mjs",
     "generation-recovery.mjs",
   ])
@@ -582,6 +585,38 @@ try {
     ).stdout,
   );
 
+  const allowed = clientFixture(false);
+  const restricted = clientFixture(true);
+  secrets.push(allowed.authorization, restricted.authorization);
+  call(
+    [
+      "exec",
+      "-i",
+      db,
+      "psql",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      "drop",
+      "-d",
+      "drop",
+    ],
+    true,
+    allowed.sql + restricted.sql,
+  );
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-client-access.mjs"],
+      true,
+      JSON.stringify({
+        game: shared.config.game,
+        otherGame: shared.config.otherGame,
+        allowed: allowed.authorization,
+        restricted: restricted.authorization,
+      }),
+    ).stdout,
+  );
+
   for (let verifyCase = 0; verifyCase < 3; verifyCase++) {
     const scopedResult = call(
       ["exec", "-i", app, "node", "/tmp/drop-shared-stats.mjs"],
@@ -722,6 +757,14 @@ try {
       ["exec", "-i", app, "node", "/tmp/drop-snapshot-deletion.mjs"],
       true,
       JSON.stringify(fixture),
+    ).stdout,
+  );
+
+  process.stdout.write(
+    call(
+      ["exec", "-i", app, "node", "/tmp/drop-source-removal.mjs"],
+      true,
+      JSON.stringify(shared.config),
     ).stdout,
   );
 

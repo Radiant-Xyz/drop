@@ -4,6 +4,7 @@ on:
   push:
     branches: [develop]
     paths:
+      - "libraries/cas_install/**"
       - "libraries/droplet/**"
       - "libraries/droplet_types/**"
       - "libraries/libarchive/**"
@@ -11,6 +12,7 @@ on:
   pull_request:
     branches: [develop]
     paths:
+      - "libraries/cas_install/**"
       - "libraries/droplet/**"
       - "libraries/droplet_types/**"
       - "libraries/libarchive/**"
@@ -21,6 +23,17 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  installer:
+    name: CAS installer on ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo test --locked --manifest-path libraries/cas_install/Cargo.toml
+
   ci:
     name: Build, Test, Lint
     runs-on: ubuntu-latest
