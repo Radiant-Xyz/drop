@@ -24,6 +24,7 @@ import { castManifest } from "./manifest/utils";
 import { Shescape } from "shescape";
 import type { Prisma } from "~/prisma/client/client";
 import { broadcastClientEvent } from "../clients/events";
+import { getCasGameIdsWithSnapshots } from "~/server/internal/cas/db";
 
 export function createGameImportTaskId(libraryId: string, libraryPath: string) {
   return createHash("md5")
@@ -235,6 +236,10 @@ class LibraryManager {
       },
     });
 
+    const casGamesWithSnapshots = await getCasGameIdsWithSnapshots(
+      games.map((g) => g.id),
+    );
+
     return await Promise.all(
       games.map(async (e) => {
         const unimportedVersions = await this.fetchUnimportedGameVersions(
@@ -252,7 +257,8 @@ class LibraryManager {
           game: e,
           status: unimportedVersions
             ? {
-                noVersions: e.versions.length == 0,
+                noVersions:
+                  e.versions.length == 0 && !casGamesWithSnapshots.has(e.id),
                 unimportedVersions: unimportedVersions,
               }
             : ("offline" as const),
@@ -652,6 +658,11 @@ class LibraryManager {
   }
 
   async deleteGame(gameId: string) {
+    // Clean up CAS database rows, staged uploads, and stored CAS files BEFORE
+    // deleting the Game row so `resolveGameCasLocation` can still read its library.
+    const { deleteCasGameData } = await import("../cas/store");
+    await deleteCasGameData(gameId);
+
     await prisma.game.deleteMany({
       where: {
         id: gameId,

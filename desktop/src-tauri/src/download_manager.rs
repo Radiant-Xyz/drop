@@ -18,5 +18,8 @@ pub async fn move_download_in_queue(old_index: usize, new_index: usize) {
 
 #[tauri::command]
 pub async fn cancel_game(meta: DownloadableMetadata) {
+    if crate::cas::cancel_cas_download(&meta.id) {
+        return;
+    }
     DOWNLOAD_MANAGER.cancel(meta).await;
 }

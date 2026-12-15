@@ -47,6 +47,11 @@ export default defineQueryProcessor({
           return VersionResponse_LibrarySource_LibraryBackend.FILESYSTEM;
         case LibraryBackend.FlatFilesystem:
           return VersionResponse_LibrarySource_LibraryBackend.FLAT_FILESYSTEM;
+        case LibraryBackend.ContentAddressableStorage:
+        case LibraryBackend.SharedContentAddressableStorage:
+          throw new Error(
+            "CAS libraries do not serve legacy v2 torrential manifests.",
+          );
       }
     };
 

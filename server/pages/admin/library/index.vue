@@ -9,7 +9,15 @@
           {{ $t("library.admin.subheader") }}
         </p>
       </div>
-      <div class="mt-4 sm:ml-16 sm:mt-0 sm:flex-none">
+      <div class="mt-4 sm:ml-16 sm:mt-0 sm:flex-none flex items-center gap-2">
+        <button
+          v-if="casLibraries.length > 0"
+          type="button"
+          class="block rounded-md bg-zinc-800 px-3 py-2 text-center text-sm font-semibold text-zinc-100 shadow-sm ring-1 ring-inset ring-zinc-700 transition-all duration-200 hover:bg-zinc-700 active:scale-95"
+          @click="addCasGameOpen = true"
+        >
+          + Add Game
+        </button>
         <NuxtLink
           to="/admin/library/sources"
           class="block rounded-md bg-blue-600 px-3 py-2 text-center text-sm font-semibold text-white shadow-sm transition-all duration-200 hover:bg-blue-500 hover:scale-105 hover:shadow-lg hover:shadow-blue-500/25 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
@@ -26,6 +34,81 @@
         </NuxtLink>
       </div>
     </div>
+    <ModalAddCasGame
+      v-model="addCasGameOpen"
+      :cas-libraries="casLibraries"
+      @created="handleCasGameCreated"
+    />
+    <ModalTemplate v-model="deleteCasModalOpen">
+      <template #default>
+        <div v-if="pendingDeleteGame" class="space-y-4">
+          <div class="space-y-1.5">
+            <DialogTitle class="text-base font-semibold leading-6 text-red-400">
+              Permanently Delete &ldquo;{{ pendingDeleteGame.mName }}&rdquo;?
+            </DialogTitle>
+            <p class="text-sm text-zinc-300 leading-relaxed">
+              This game is stored in a <strong>CAS library</strong>. Deleting it
+              will <strong>permanently delete all stored game files</strong>,
+              snapshots, release tracks, tags, staged uploads, and launch
+              profiles for this game from disk.
+            </p>
+            <p class="text-xs text-zinc-400">
+              Unlike folder-backed libraries, CAS game files are managed by Drop
+              and cannot be re-imported after deletion.
+            </p>
+          </div>
+
+          <div class="space-y-1.5">
+            <label
+              for="confirm-delete-game-name"
+              class="block text-sm font-medium leading-6 text-zinc-200"
+            >
+              Type
+              <code
+                class="rounded bg-zinc-800 px-1.5 py-0.5 text-xs font-mono text-zinc-100"
+                >{{ pendingDeleteGame.mName }}</code
+              >
+              to confirm
+            </label>
+            <input
+              id="confirm-delete-game-name"
+              v-model="deleteConfirmInput"
+              type="text"
+              autocomplete="off"
+              :placeholder="pendingDeleteGame.mName"
+              class="block w-full rounded-md border-0 bg-zinc-950 py-1.5 px-3 text-sm leading-6 text-zinc-100 shadow-sm ring-1 ring-inset ring-zinc-800 placeholder:text-zinc-500 focus:ring-2 focus:ring-inset focus:ring-red-500"
+              @keyup.enter="confirmDeleteCasGame"
+            />
+          </div>
+
+          <div class="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              class="inline-flex min-h-9 items-center rounded-md bg-zinc-800 px-3 py-1.5 text-sm font-semibold leading-6 text-zinc-200 ring-1 ring-inset ring-zinc-700 hover:bg-zinc-700 disabled:opacity-50"
+              :disabled="deletingCasGame"
+              @click="closeDeleteCasModal"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="inline-flex min-h-9 items-center rounded-md bg-red-600 px-3 py-1.5 text-sm font-semibold leading-6 text-white hover:bg-red-500 disabled:opacity-50"
+              :disabled="
+                deletingCasGame ||
+                deleteConfirmInput.trim() !== pendingDeleteGame.mName
+              "
+              @click="confirmDeleteCasGame"
+            >
+              {{
+                deletingCasGame
+                  ? "Deleting..."
+                  : "Permanently Delete Game & Data"
+              }}
+            </button>
+          </div>
+        </div>
+      </template>
+    </ModalTemplate>
     <div class="flex flex-row justify-between gap-x-5">
       <div v-if="toImport" class="rounded-md bg-zinc-600/10 p-3">
         <div class="flex">
@@ -553,7 +636,9 @@ import {
 } from "@heroicons/vue/20/solid";
 import { MagnifyingGlassIcon } from "@heroicons/vue/24/outline";
 import type { AdminLibraryGame } from "~/server/api/v1/admin/library/index.get";
+import type { WorkingLibrarySource } from "~/server/api/v1/admin/library/sources/index.get";
 import {
+  DialogTitle,
   Disclosure,
   DisclosureButton,
   DisclosurePanel,
@@ -576,6 +661,33 @@ useHead({
 const { unimportedGames, hasLibraries } = await $dropFetch(
   "/api/v1/admin/library/libraries",
 );
+
+const allSources = await $dropFetch<WorkingLibrarySource[]>(
+  "/api/v1/admin/library/sources",
+).catch(() => [] as WorkingLibrarySource[]);
+const casLibraries = computed(() =>
+  allSources.filter(
+    (s) =>
+      s.working &&
+      (s.backend === "ContentAddressableStorage" ||
+        s.backend === "SharedContentAddressableStorage"),
+  ),
+);
+const addCasGameOpen = ref(false);
+
+async function handleCasGameCreated(payload: {
+  taskId: string;
+  withMetadata: boolean;
+}) {
+  if (payload.withMetadata) {
+    await navigateTo(`/admin/tasks/${payload.taskId}`);
+    return;
+  }
+  // Manual game creation finishes almost immediately; refresh the list so the new card appears.
+  setTimeout(() => {
+    fetchPage();
+  }, 500);
+}
 
 const route = useRoute();
 const router = useRouter();
@@ -666,14 +778,57 @@ const libraryGames = computed(() =>
   }),
 );
 
-async function deleteGame(id: string) {
+const casLibraryIds = computed(
+  () => new Set(casLibraries.value.map((s) => s.id)),
+);
+const deleteCasModalOpen = ref(false);
+const pendingDeleteGame = ref<{ id: string; mName: string } | null>(null);
+const deleteConfirmInput = ref("");
+const deletingCasGame = ref(false);
+
+function closeDeleteCasModal() {
+  deleteCasModalOpen.value = false;
+  pendingDeleteGame.value = null;
+  deleteConfirmInput.value = "";
+}
+
+async function performDeleteGame(id: string) {
   await $dropFetch(`/api/v1/admin/game/${id}`, {
     method: "DELETE",
     failTitle: "Failed to delete game",
   });
-  const index = libraryGames.value.findIndex((e) => e.id === id);
-  libraryGames.value.splice(index, 1);
+  const index = games.value.findIndex((e) => e.game.id === id);
+  if (index !== -1) {
+    games.value.splice(index, 1);
+  }
   toImport.value = true;
+}
+
+async function deleteGame(id: string) {
+  const entry = games.value.find((e) => e.game.id === id);
+  if (entry && casLibraryIds.value.has(entry.game.libraryId)) {
+    pendingDeleteGame.value = { id: entry.game.id, mName: entry.game.mName };
+    deleteConfirmInput.value = "";
+    deleteCasModalOpen.value = true;
+    return;
+  }
+  await performDeleteGame(id);
+}
+
+async function confirmDeleteCasGame() {
+  if (
+    !pendingDeleteGame.value ||
+    deleteConfirmInput.value.trim() !== pendingDeleteGame.value.mName
+  ) {
+    return;
+  }
+  deletingCasGame.value = true;
+  try {
+    await performDeleteGame(pendingDeleteGame.value.id);
+    closeDeleteCasModal();
+  } finally {
+    deletingCasGame.value = false;
+  }
 }
 
 const gameFeatureLoading = ref<{ [key: string]: boolean }>({});

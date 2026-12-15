@@ -2,30 +2,6 @@
 
 Check out our contributing guidelines on our developer docs: [https://developer.droposs.org/contributing](https://developer.droposs.org/contributing).
 
-## Server and helper startup
-
-Failed database migrations stop the container entrypoint before the server starts.
-The server process receives supervisor signals directly.
-
-When launching built output from a source checkout, `TORRENTIAL_PATH` explicitly
-selects the compiled helper and takes precedence over sibling-source detection.
-Let the server manage the helper lifetime. With `EXTERNAL_SERVICE_TORRENTIAL`,
-the external supervisor must maintain RPC connectivity across server restarts;
-an HTTP depot health response alone does not verify RPC or CA initialization.
-
-## Production web checks
-
-Nuxt's experimental build cache is disabled: restoring cached client and SSR
-artifacts can omit the global CSS entry while the client manifest assumes inline
-styles. Run typechecks before the production build and test the actual output:
-
-```sh
-node scripts/smoke/web.mjs http://localhost:3000
-```
-
-This read-only check verifies sign-in styling, local assets, anonymous API denial,
-and rejection of invalid client credentials without server errors.
-
 ## Runtime packaging checks
 
 Build from the repository root and test the resulting image before publishing:
@@ -35,18 +11,69 @@ docker build --tag drop:smoke .
 node scripts/smoke/container.mjs drop:smoke
 ```
 
-Git metadata, local credentials, caches, and logs are excluded from the build
-context. Pass `--build-arg BUILD_GIT_REF="$(git rev-parse --short HEAD)"` to label
-a local image; otherwise its revision is `unknown`. Release CI supplies it.
+Git metadata and local environment files are excluded from the build context.
+Set `--build-arg BUILD_GIT_REF="$(git rev-parse --short HEAD)"` to label a local
+build with its revision; otherwise its revision is `unknown`. Release CI supplies
+the revision explicitly.
 
-The smoke runner requires Node.js 24 and Docker. It creates a private network,
-fresh Postgres database, and application containers without host ports or mounted
-user data. It removes only its own containers, anonymous volumes, and network.
-Set `CONTAINER_ENGINE=podman` to use Podman, with container storage on a Linux
-filesystem that supports container permissions and metadata.
+The smoke runner requires Node.js 24 and Docker. It creates a private test network,
+a fresh Postgres database, and a Drop container without host ports or mounted game
+data. It removes only its own containers, anonymous volumes, and network afterward.
+Set `CONTAINER_ENGINE=podman` to use Podman instead. Container storage must reside
+on a filesystem that supports Linux permissions and container filesystem metadata.
 
-Checks cover existing library types, migrations, nginx, styled web assets,
-authorization, helper health and overrides, and failed-migration startup.
-The client-auth probe uses an invalid identity rather than a real user's keys.
-GitHub and Forgejo CI run these checks, and release CI tests each native server
-architecture before publishing. Desktop bundles require their platform runners.
+The tests cover fresh Prisma and CAS schema initialization, the existing library
+types, nginx routing, styled server-rendered HTML and client assets, anonymous API
+denial, torrential health, and the installed `downpour` binary. The CAS round trip
+checks directories, ZIP, solid 7z, and tar.gz, identical content hashes, upgrades and
+rollbacks, deep integrity verification, garbage collection, and truncated uploads.
+RAR ingestion uses libarchive but is not covered by this generated-archive test.
+An invalid-database startup test also verifies that failed migrations stop the
+entrypoint before the application starts.
+The client-auth probe uses an invalid test identity to check CA initialization
+without accessing a real user's credentials.
+The upload proxy check verifies that 64 MiB chunks reach server authorization,
+larger chunks are rejected, and other routes retain nginx's default body limit.
+
+For an already running development server, the read-only web check is:
+
+```sh
+node scripts/smoke/web.mjs http://localhost:3000
+```
+
+Nuxt's experimental build cache is disabled: restoring the cached client and SSR
+artifacts can omit the global CSS entry while the client manifest assumes inline
+styles. The web smoke check rejects that unstyled output. Run typechecks before
+the production build and test the actual output, rather than relying on a successful
+compiler exit alone.
+
+## CAS dependencies and persistent storage
+
+`downpour` is the [Rust CLI](../cli/README.md). CAS server tasks call its `cas`
+commands using `DROP_DOWNPOUR_BIN`, or search local development builds and `PATH`.
+The runtime image builds both Rust executables from their lockfiles, installs
+`torrential` on `PATH`, and sets `DROP_DOWNPOUR_BIN=/usr/local/bin/downpour`.
+Both use the image's libarchive runtime; building the CLI also requires OpenSSL
+development headers. Native builds should use a development container or Distrobox
+with the Rust nightly toolchain and these dependencies.
+
+When launching built server output from a source checkout, `TORRENTIAL_PATH` can
+select the compiled helper instead of building its sibling source directory.
+The explicit override takes precedence over automatic source detection. Let the
+server manage the helper's lifetime; if using `EXTERNAL_SERVICE_TORRENTIAL`, the
+external supervisor must keep the helper's RPC connection working across server
+restarts. An HTTP depot health response alone does not verify the RPC connection
+or certificate-authority initialization.
+
+Keep the database and `/data` and `/library` volumes when replacing a container.
+The fallback CAS root is `/data/cas`. CAS libraries can use another configured
+base directory; persist that directory too and make its configured absolute path
+available inside the container. Host paths are not automatically translated or
+rewritten. The desktop client uses CAS directly and does not invoke `downpour`.
+
+The [Forgejo workflow](../.forgejo/workflows/distribution-ci.yml) runs the container
+smoke tests. Separate Forgejo task-recovery and desktop-build workflows run their
+regression suites. Upstream GitHub server CI runs the
+same container smoke script; its release workflow tests each native architecture
+before publishing. Windows, macOS, Linux, and ARM desktop bundles still require
+their platform release runners; a Linux smoke pass does not verify those bundles.

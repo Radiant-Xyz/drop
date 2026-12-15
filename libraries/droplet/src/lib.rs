@@ -2,6 +2,7 @@
 // `#[async_trait]` emits `#[must_use]` on futures that are already `#[must_use]`, tripping `double_must_use`.
 #![allow(clippy::double_must_use)]
 #![feature(impl_trait_in_bindings)]
+pub mod cas;
 pub mod file_utils;
 pub mod manifest;
 pub mod ssl;

@@ -144,7 +144,13 @@
 <script setup lang="ts">
 import type { WorkingLibrarySource } from "~/server/api/v1/admin/library/sources/index.get";
 import type { LibraryBackend } from "~/prisma/client/enums";
-import { BackwardIcon, CheckIcon, XMarkIcon } from "@heroicons/vue/24/outline";
+import {
+  BackwardIcon,
+  CheckIcon,
+  CircleStackIcon,
+  CubeTransparentIcon,
+  XMarkIcon,
+} from "@heroicons/vue/24/outline";
 import { DropLogo } from "#components";
 import { formatBytes } from "~/server/internal/utils/files";
 import { getBarColor } from "~/utils/colors";
@@ -183,6 +189,20 @@ const optionsMetadata: {
     docsLink:
       "https://droposs.org/docs/reference/library-sources#compatibility-flat-style",
     icon: BackwardIcon,
+  },
+  ContentAddressableStorage: {
+    title: "Per-Game CAS",
+    description:
+      "Keeps each game in its own self-contained folder while saving disk space across that game's updates and versions. Best default for most libraries: fast imports and maintenance, and easy to move, back up, or delete individual games.",
+    docsLink: "https://droposs.org/docs/reference/library-sources",
+    icon: CubeTransparentIcon,
+  },
+  SharedContentAddressableStorage: {
+    title: "Shared CAS",
+    description:
+      "Stores all games in this library in one shared space so identical files across different games are only saved once. Best for closely related games, remasters, or regional versions — avoid putting unrelated games here, as imports, checks, and cleanup slow down as the shared library grows.",
+    docsLink: "https://droposs.org/docs/reference/library-sources",
+    icon: CircleStackIcon,
   },
 };
 </script>

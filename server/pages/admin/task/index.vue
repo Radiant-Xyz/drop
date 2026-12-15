@@ -299,6 +299,22 @@ const scheduledTasks: {
     description:
       "Downloads the LaunchBox metadata archive and rebuilds the local index.",
   },
+  "cas:ingest": {
+    name: "",
+    description: "",
+  },
+  "cas:verify": {
+    name: "",
+    description: "",
+  },
+  "cas:gc": {
+    name: "",
+    description: "",
+  },
+  "cas:repack": {
+    name: "",
+    description: "",
+  },
 };
 
 async function startTask(taskGroup: string) {

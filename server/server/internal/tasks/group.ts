@@ -23,6 +23,18 @@ export const taskGroups = {
   "metadata:launchbox-index": {
     concurrency: false,
   },
+  "cas:ingest": {
+    concurrency: true,
+  },
+  "cas:verify": {
+    concurrency: false,
+  },
+  "cas:gc": {
+    concurrency: false,
+  },
+  "cas:repack": {
+    concurrency: false,
+  },
 } as const;
 
 export type TaskGroup = keyof typeof taskGroups;

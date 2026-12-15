@@ -1,10 +1,11 @@
-import type { LibraryBackend } from "~/prisma/client/enums";
+import { LibraryBackend } from "~/prisma/client/enums";
 import prisma from "../internal/db/database";
 import type { JsonValue } from "@prisma/client/runtime/client";
 import type { LibraryProvider } from "../internal/library/provider";
 import { FilesystemProvider } from "../internal/library/providers/filesystem";
 import libraryManager from "../internal/library";
 import { FlatFilesystemProvider } from "../internal/library/providers/flat";
+import { CasLibraryProvider } from "../internal/library/providers/cas";
 import { logger } from "~/server/internal/logging";
 
 export const libraryConstructors: {
@@ -24,6 +25,26 @@ export const libraryConstructors: {
     id: string,
   ): LibraryProvider<unknown> {
     return new FlatFilesystemProvider(value, id);
+  },
+  ContentAddressableStorage: function (
+    value: JsonValue,
+    id: string,
+  ): LibraryProvider<unknown> {
+    return new CasLibraryProvider(
+      value,
+      id,
+      LibraryBackend.ContentAddressableStorage,
+    );
+  },
+  SharedContentAddressableStorage: function (
+    value: JsonValue,
+    id: string,
+  ): LibraryProvider<unknown> {
+    return new CasLibraryProvider(
+      value,
+      id,
+      LibraryBackend.SharedContentAddressableStorage,
+    );
   },
 };
 

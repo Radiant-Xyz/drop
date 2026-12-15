@@ -1,0 +1,664 @@
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use droplet_types::{DeltaAlgo, FileRecipe, FileRecipeRecord};
+use tempfile::TempDir;
+
+use crate::cas::{
+    IngestConfig, LocalCasStore, cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot,
+    normalize_rel_path, probe_compression, rebuild_refs_from_trees,
+};
+
+/// Deterministic pseudo-random byte generator (incompressible high-entropy data).
+fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut x = seed | 1;
+    while out.len() < len {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let v = x.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+        let take = (len - out.len()).min(8);
+        out.extend_from_slice(&v[..take]);
+    }
+    out
+}
+
+/// Deterministic semi-structured binary (simulates compiled DLL where small pointer
+/// tweaks scattered throughout defeat CDC but `zstd-patch` crushes it).
+fn make_simulated_binary(seed: u64, len: usize, patch_delta: u8) -> Vec<u8> {
+    let mut data = prng_bytes(seed, len);
+    if patch_delta != 0 {
+        let mut i = 100;
+        while i + 4 < data.len() {
+            data[i] = data[i].wrapping_add(patch_delta);
+            i += 512;
+        }
+    }
+    data
+}
+
+/// Deterministic container (simulates a Wwise `.pck` or Unreal `.pak` where inserting
+/// new content at the start shifts offsets, which FastCDC deduplicates cleanly).
+fn make_simulated_pck(prefix_len: usize, seed: u64, body_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix_len + body_len);
+    if prefix_len > 0 {
+        out.extend_from_slice(&prng_bytes(seed.wrapping_add(999), prefix_len));
+    }
+    out.extend_from_slice(&prng_bytes(seed, body_len));
+    out
+}
+
+fn assert_dirs_identical(expected: &Path, actual: &Path) {
+    let mut exp_files = Vec::new();
+    for e in walkdir::WalkDir::new(expected) {
+        let e = e.unwrap();
+        if e.file_type().is_file() {
+            let rel = e.path().strip_prefix(expected).unwrap().to_path_buf();
+            exp_files.push(rel);
+        }
+    }
+    exp_files.sort();
+
+    let mut act_files = Vec::new();
+    for e in walkdir::WalkDir::new(actual) {
+        let e = e.unwrap();
+        if e.file_type().is_file() {
+            let rel = e.path().strip_prefix(actual).unwrap().to_path_buf();
+            if rel.to_string_lossy().starts_with(".drop-cas-") {
+                continue;
+            }
+            act_files.push(rel);
+        }
+    }
+    act_files.sort();
+
+    assert_eq!(exp_files, act_files, "file list mismatch");
+    for rel in exp_files {
+        let a = fs::read(expected.join(&rel)).unwrap();
+        let b = fs::read(actual.join(&rel)).unwrap();
+        assert_eq!(a, b, "byte mismatch for {}", rel.display());
+    }
+}
+
+#[test]
+fn test_normalize_rel_path_rejects_traversal() {
+    assert_eq!(
+        normalize_rel_path("a\\b\\c.dll").unwrap(),
+        "a/b/c.dll".to_string()
+    );
+    assert_eq!(
+        normalize_rel_path("./foo//bar.txt").unwrap(),
+        "foo/bar.txt".to_string()
+    );
+    assert!(normalize_rel_path("../evil.txt").is_err());
+    assert!(normalize_rel_path("a/../../evil.txt").is_err());
+    assert!(normalize_rel_path("").is_err());
+}
+
+#[test]
+fn test_stratified_compression_probe_handles_mixed_files() {
+    // Pure random data -> incompressible (zstd_level = None)
+    let random = prng_bytes(42, 1_500_000);
+    let p_rand = probe_compression(&random);
+    assert!(
+        p_rand.zstd_level.is_none(),
+        "random data should probe as incompressible, got {p_rand:?}"
+    );
+
+    // Highly compressible text/JSON -> compressible (Some(level))
+    let text = b"{\"asset_id\": 12345, \"name\": \"character_mesh\", \"lod\": [0, 1, 2]}\n"
+        .repeat(20_000);
+    let p_text = probe_compression(&text);
+    assert!(
+        p_text.zstd_level.is_some(),
+        "JSON data should probe as compressible, got {p_text:?}"
+    );
+
+    // Mixed file: 64 KiB compressible header + 1.5 MiB incompressible body
+    let mut mixed = vec![b'A'; 64 * 1024];
+    mixed.extend_from_slice(&prng_bytes(99, 1_500_000));
+    let p_mixed = probe_compression(&mixed);
+    assert!(
+        p_mixed.estimated_ratio > 0.85,
+        "stratified probe should not be fooled by compressible header, got {p_mixed:?}"
+    );
+}
+
+#[test]
+fn test_adaptive_recipes_cross_patching_and_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let cas_dir = tmp.path().join("cas");
+    let store = LocalCasStore::open(&cas_dir).unwrap();
+
+    let v1_dir = tmp.path().join("v1");
+    fs::create_dir_all(v1_dir.join("data")).unwrap();
+    fs::write(v1_dir.join("small.txt"), b"version=1.0.0\n").unwrap();
+    fs::write(v1_dir.join("data/unchanged.blk"), prng_bytes(11, 200_000)).unwrap();
+    fs::write(
+        v1_dir.join("data/sound.pck"),
+        make_simulated_pck(0, 22, 600_000),
+    )
+    .unwrap();
+    fs::write(
+        v1_dir.join("GameAssembly.dll"),
+        make_simulated_binary(33, 512_000, 0),
+    )
+    .unwrap();
+    fs::write(v1_dir.join("obsolete.txt"), b"only in v1").unwrap();
+
+    let v2_dir = tmp.path().join("v2");
+    fs::create_dir_all(v2_dir.join("data")).unwrap();
+    fs::write(v2_dir.join("small.txt"), b"version=2.0.0\n").unwrap();
+    fs::write(v2_dir.join("data/renamed.blk"), prng_bytes(11, 200_000)).unwrap();
+    fs::write(
+        v2_dir.join("data/sound.pck"),
+        make_simulated_pck(32_000, 22, 600_000),
+    )
+    .unwrap();
+    fs::write(
+        v2_dir.join("GameAssembly.dll"),
+        make_simulated_binary(33, 512_000, 1),
+    )
+    .unwrap();
+
+    let cfg = IngestConfig::default();
+    let (t1, s1) = ingest_snapshot(
+        &store,
+        &v1_dir,
+        &cfg,
+        Some("main"),
+        &["v1.0".to_string()],
+        |_, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(s1.total_files, 5);
+
+    let (t2, s2) = ingest_snapshot(
+        &store,
+        &v2_dir,
+        &cfg,
+        Some("main"),
+        &["v2.0".to_string()],
+        |_, _, _| {},
+    )
+    .unwrap();
+
+    assert_eq!(s2.exact_reused_files, 1, "renamed.blk should be exact-reused");
+    assert!(
+        s2.chunked_reused_raw_bytes > 400_000,
+        "sound.pck should reuse most chunks via FastCDC, got {}",
+        s2.chunked_reused_raw_bytes
+    );
+
+    let dll_entry = t2
+        .files
+        .iter()
+        .find(|f| f.path == "GameAssembly.dll")
+        .unwrap();
+    let dll_rec = store.get_recipe(&dll_entry.file_hash).unwrap();
+    match &dll_rec.recipe {
+        FileRecipe::Delta {
+            algo,
+            chain_depth,
+            delta_stored_size,
+            ..
+        } => {
+            assert_eq!(*algo, DeltaAlgo::ZstdPatch);
+            assert_eq!(*chain_depth, 1);
+            assert!(*delta_stored_size < 250_000);
+        }
+        other => panic!("expected Delta recipe for GameAssembly.dll, got {other:?}"),
+    }
+
+    // Checkout v1 -> Patch v1 to v2 -> Downgrade v2 back to v1!
+    let install_dir = tmp.path().join("installed");
+    checkout_or_patch(&store, &t1, &install_dir, |_, _, _| {}).unwrap();
+    assert_dirs_identical(&v1_dir, &install_dir);
+
+    let patch_v1_to_v2 = checkout_or_patch(&store, &t2, &install_dir, |_, _, _| {}).unwrap();
+    assert_dirs_identical(&v2_dir, &install_dir);
+    assert_eq!(patch_v1_to_v2.files_moved_or_copied_locally, 1);
+    assert_eq!(
+        patch_v1_to_v2.files_removed, 2,
+        "obsolete.txt and old data/unchanged.blk path should be removed"
+    );
+    assert!(patch_v1_to_v2.reused_local_bytes > 1_000_000);
+
+    checkout_or_patch(&store, &t1, &install_dir, |_, _, _| {}).unwrap();
+    assert_dirs_identical(&v1_dir, &install_dir);
+
+    // Deep fsck verifies all trees, recipes, objects, AND reconstructs every Delta end-to-end!
+    let report = fsck(&store, true).unwrap();
+    assert!(report.is_ok(), "deep fsck errors: {:?}", report.errors);
+    assert_eq!(report.deltas_reconstructed, 1);
+
+    // Prove stable tree_hash: upgrading/repacking a recipe does NOT change t2's tree_hash!
+    let full_dll_bytes = fs::read(v2_dir.join("GameAssembly.dll")).unwrap();
+    let whole_obj = store.put_object(&full_dll_bytes, Some(3)).unwrap();
+    store
+        .put_recipe(&FileRecipeRecord {
+            file_hash: dll_entry.file_hash.clone(),
+            size: dll_entry.size,
+            recipe: FileRecipe::Whole {
+                object: whole_obj.hash,
+                stored_size: whole_obj.stored_size,
+                compressed: whole_obj.compressed,
+            },
+            sketch: dll_rec.sketch,
+        })
+        .unwrap();
+    assert_eq!(
+        store.resolve_ref("v2.0").unwrap(),
+        s2.tree_hash,
+        "tree_hash must remain unchanged after repacking a file recipe"
+    );
+    // Restore delta recipe to test GC protection below.
+    store.put_recipe(&dll_rec).unwrap();
+
+    // DB-independent recovery: delete refs.json and rebuild from trees!
+    fs::remove_file(store.refs_path()).unwrap();
+    let rebuilt = rebuild_refs_from_trees(&store).unwrap();
+    assert_eq!(rebuilt.snapshots.len(), 2);
+
+    // Safe GC protects delta bases even when v1 is removed from refs.json!
+    let mut refs = store.load_refs().unwrap();
+    refs.snapshots.remove(&s1.tree_hash);
+    refs.tags.remove("v1.0");
+    store.save_refs(&refs).unwrap();
+
+    let gc_report = gc(&store).unwrap();
+    assert!(gc_report.removed_objects >= 1);
+
+    let fresh_v2 = tmp.path().join("fresh_v2");
+    checkout_or_patch(&store, &t2, &fresh_v2, |_, _, _| {}).unwrap();
+    assert_dirs_identical(&v2_dir, &fresh_v2);
+
+    let stats = cas_stats(&store).unwrap();
+    assert_eq!(stats.snapshot_count, 1);
+}
+
+#[test]
+fn test_renamed_and_modified_binary_uses_sketch_delta() {
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let cfg = IngestConfig::default();
+
+    // v1 has engine_v1.dll; v2 renames it to bin/engine_v2_renamed.dll AND modifies scattered bytes!
+    let v1_dir = tmp.path().join("v1");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::write(
+        v1_dir.join("engine_v1.dll"),
+        make_simulated_binary(123, 512_000, 0),
+    )
+    .unwrap();
+
+    let v2_dir = tmp.path().join("v2");
+    fs::create_dir_all(v2_dir.join("bin")).unwrap();
+    // Insert a 1024-byte header shift + scattered relocation tweaks so it is both renamed & shifted!
+    let mut shifted = prng_bytes(888, 1024);
+    shifted.extend_from_slice(&make_simulated_binary(123, 512_000, 1));
+    fs::write(v2_dir.join("bin/engine_v2_renamed.dll"), &shifted).unwrap();
+
+    let (t1, _) = ingest_snapshot(&store, &v1_dir, &cfg, None, &["v1".into()], |_, _, _| {}).unwrap();
+    let (t2, s2) = ingest_snapshot(&store, &v2_dir, &cfg, None, &["v2".into()], |_, _, _| {}).unwrap();
+
+    assert_eq!(
+        s2.delta_renamed_matches, 1,
+        "MinHash sketch should match renamed+modified binary to v1's engine_v1.dll"
+    );
+
+    // Patch installed v1 -> v2 and verify local base file was reused across the rename!
+    let install_dir = tmp.path().join("install");
+    checkout_or_patch(&store, &t1, &install_dir, |_, _, _| {}).unwrap();
+    let pstats = checkout_or_patch(&store, &t2, &install_dir, |_, _, _| {}).unwrap();
+    assert_dirs_identical(&v2_dir, &install_dir);
+    assert!(
+        pstats.reused_local_bytes >= 512_000,
+        "client should reuse renamed local base file, got {}",
+        pstats.reused_local_bytes
+    );
+    assert!(
+        pstats.transferred_stored_bytes < 250_000,
+        "transfer should only be the delta, got {}",
+        pstats.transferred_stored_bytes
+    );
+}
+
+#[test]
+fn test_zip_ingest_and_corruption_detection() {
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+
+    let zip_path = tmp.path().join("game_v1.zip");
+    {
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("bin/game.exe", opts).unwrap();
+        zw.write_all(&prng_bytes(77, 150_000)).unwrap();
+        zw.start_file("readme.txt", opts).unwrap();
+        zw.write_all(b"hello from zip").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let (tree, stats) = ingest_snapshot(
+        &store,
+        &zip_path,
+        &IngestConfig::default(),
+        Some("beta"),
+        &["zip-v1".to_string()],
+        |_, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(stats.total_files, 2);
+
+    assert_eq!(store.resolve_ref("zip-v1").unwrap(), stats.tree_hash);
+    assert_eq!(store.resolve_ref("beta").unwrap(), stats.tree_hash);
+    assert_eq!(
+        store.resolve_ref(&stats.tree_hash[..8]).unwrap(),
+        stats.tree_hash
+    );
+
+    let first_rec = store.get_recipe(&tree.files[0].file_hash).unwrap();
+    let target_obj = match &first_rec.recipe {
+        FileRecipe::Whole { object, .. } => object.clone(),
+        FileRecipe::Chunked { chunks } => chunks[0].object.clone(),
+        FileRecipe::Delta { delta_object, .. } => delta_object.clone(),
+    };
+    let obj_path = store.object_path(&target_obj).unwrap();
+    let mut bytes = fs::read(&obj_path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    fs::write(&obj_path, &bytes).unwrap();
+
+    let bad_report = fsck(&store, false).unwrap();
+    assert!(
+        !bad_report.is_ok(),
+        "fsck must detect bit-flipped CAS object"
+    );
+
+    let out_dir = tmp.path().join("checkout_corrupt");
+    assert!(
+        checkout_or_patch(&store, &tree, &out_dir, |_, _, _| {}).is_err(),
+        "checkout must refuse corrupted CAS object"
+    );
+}
+
+#[test]
+fn test_bounded_delta_chain_depth() {
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let cfg = IngestConfig {
+        max_delta_depth: 2,
+        ..Default::default()
+    };
+
+    let mut prev_hashes = Vec::new();
+    for step in 0u8..4 {
+        let dir = tmp.path().join(format!("v{step}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("GameAssembly.dll"),
+            make_simulated_binary(55, 400_000, step),
+        )
+        .unwrap();
+        let (t, _) = ingest_snapshot(&store, &dir, &cfg, None, &[], |_, _, _| {}).unwrap();
+        let fhash = t.files[0].file_hash.clone();
+        let rec = store.get_recipe(&fhash).unwrap();
+        match &rec.recipe {
+            FileRecipe::Delta {
+                chain_depth,
+                base_file_hash,
+                ..
+            } => {
+                assert!(
+                    *chain_depth <= cfg.max_delta_depth,
+                    "chain depth {chain_depth} exceeded max {}",
+                    cfg.max_delta_depth
+                );
+                // On step 3, step 2 is already at max_delta_depth=2, so step 3 must never
+                // chain onto step 2 (it either re-anchors to a shallower base or writes a keyframe).
+                if step == 3 {
+                    assert_ne!(
+                        base_file_hash, &prev_hashes[2],
+                        "step 3 must not chain onto step 2 which is already at max_delta_depth"
+                    );
+                }
+            }
+            FileRecipe::Chunked { .. } | FileRecipe::Whole { .. } => {}
+        }
+        prev_hashes.push(fhash);
+    }
+    assert_eq!(prev_hashes.len(), 4);
+}
+
+#[test]
+fn test_tree_hash_is_deterministic_across_dir_zip_and_time() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = IngestConfig::default();
+
+    let dir = tmp.path().join("game_dir");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    let bin_bytes = prng_bytes(321, 120_000);
+    let txt_bytes = b"deterministic snapshot test\n";
+    fs::write(dir.join("sub/data.pak"), &bin_bytes).unwrap();
+    fs::write(dir.join("readme.txt"), txt_bytes).unwrap();
+
+    // Server A ingests from directory
+    let store_a = LocalCasStore::open(tmp.path().join("cas_a")).unwrap();
+    let (_, stats_a) =
+        ingest_snapshot(&store_a, &dir, &cfg, Some("main"), &["v1".into()], |_, _, _| {}).unwrap();
+
+    // Wait briefly so timestamps differ, then pack the exact same files into a .zip
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let zip_path = tmp.path().join("game.zip");
+    {
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+        // Deliberately write in reverse order to also test canonical sorting!
+        zw.start_file("sub/data.pak", opts).unwrap();
+        zw.write_all(&bin_bytes).unwrap();
+        zw.start_file("readme.txt", opts).unwrap();
+        zw.write_all(txt_bytes).unwrap();
+        zw.finish().unwrap();
+    }
+
+    // Server B ingests from .zip into a completely separate CAS store
+    let store_b = LocalCasStore::open(tmp.path().join("cas_b")).unwrap();
+    let (_, stats_b) =
+        ingest_snapshot(&store_b, &zip_path, &cfg, None, &[], |_, _, _| {}).unwrap();
+
+    assert_eq!(
+        stats_a.tree_hash, stats_b.tree_hash,
+        "independent servers ingesting identical files from dir vs zip must produce the exact same tree_hash"
+    );
+}
+
+#[test]
+fn test_preflight_disk_check_and_gc_temp_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.bin"), prng_bytes(7, 100_000)).unwrap();
+
+    // Impossible headroom requirement must fail fast before writing anything!
+    let impossible_cfg = IngestConfig {
+        check_disk_space: true,
+        min_free_headroom_bytes: u64::MAX / 2,
+        ..Default::default()
+    };
+    let err = ingest_snapshot(&store, &src, &impossible_cfg, None, &[], |_, _, _| {});
+    assert!(err.is_err(), "preflight disk check must reject impossible space requirement");
+    assert!(
+        store.list_object_hashes().unwrap().is_empty(),
+        "failed preflight must not write any objects"
+    );
+
+    // Normal ingest succeeds
+    ingest_snapshot(&store, &src, &IngestConfig::default(), None, &[], |_, _, _| {}).unwrap();
+
+    // Simulate a leftover `.tmp` file from a crashed ingest and verify `gc` sweeps it!
+    let leftover = store.root().join("objects/.tmp_crashed_write");
+    fs::write(&leftover, b"half-written chunk").unwrap();
+    assert!(leftover.is_file());
+    let gc_report = gc(&store).unwrap();
+    assert!(!leftover.exists(), "gc must sweep leftover .tmp files");
+    assert!(gc_report.reclaimed_bytes >= 18);
+}
+
+#[test]
+fn test_repack_flattens_chains_and_retroactively_deltas_whole_files() {
+    use crate::cas::{RepackConfig, repack};
+
+    let tmp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+
+    // 1. Ingest two similar versions with delta DISABLED so both are stored as `Whole`.
+    let no_delta_cfg = IngestConfig {
+        max_delta_depth: 0,
+        whole_threshold_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    let v1_dir = tmp.path().join("v1");
+    let v2_dir = tmp.path().join("v2");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::create_dir_all(&v2_dir).unwrap();
+    let v1_bytes = make_simulated_binary(91, 400_000, 0);
+    let v2_bytes = make_simulated_binary(91, 400_000, 1);
+    fs::write(v1_dir.join("GameAssembly.dll"), &v1_bytes).unwrap();
+    fs::write(v2_dir.join("GameAssembly.dll"), &v2_bytes).unwrap();
+
+    let (t1, _) = ingest_snapshot(&store, &v1_dir, &no_delta_cfg, None, &[], |_, _, _| {}).unwrap();
+    let (t2, _) = ingest_snapshot(&store, &v2_dir, &no_delta_cfg, None, &[], |_, _, _| {}).unwrap();
+    let stats_before = cas_stats(&store).unwrap();
+    assert_eq!(stats_before.whole_recipes, 2);
+    assert_eq!(stats_before.delta_recipes, 0);
+
+    // Dry-run must report savings without mutating anything.
+    let dry = repack(
+        &store,
+        &RepackConfig {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.recipes_redeltaed, 1);
+    assert!(dry.estimated_bytes_saved > 100_000);
+    assert_eq!(cas_stats(&store).unwrap().delta_recipes, 0);
+
+    // Real repack converts the second Whole into a verified Delta and GC reclaims the old object.
+    let rep = repack(&store, &RepackConfig::default()).unwrap();
+    assert_eq!(rep.recipes_redeltaed, 1);
+    assert!(rep.gc_reclaimed_bytes > 100_000);
+    let stats_after = cas_stats(&store).unwrap();
+    assert_eq!(stats_after.delta_recipes, 1);
+    assert!(
+        stats_after.total_stored_object_bytes < stats_before.total_stored_object_bytes,
+        "repack must reduce total stored bytes"
+    );
+
+    // Deep fsck + checkout of both snapshots must succeed identically (tree_hashes unchanged!).
+    assert!(fsck(&store, true).unwrap().is_ok());
+    let out1 = tmp.path().join("out1");
+    let out2 = tmp.path().join("out2");
+    checkout_or_patch(&store, &t1, &out1, |_, _, _| {}).unwrap();
+    checkout_or_patch(&store, &t2, &out2, |_, _, _| {}).unwrap();
+    assert_eq!(fs::read(out1.join("GameAssembly.dll")).unwrap(), v1_bytes);
+    assert_eq!(fs::read(out2.join("GameAssembly.dll")).unwrap(), v2_bytes);
+
+    // 2. Build a deeper delta chain (depth 3) and verify repack(max_delta_depth=1) flattens it.
+    let deep_cfg = IngestConfig {
+        max_delta_depth: 6,
+        ..Default::default()
+    };
+    let mut last_tree = t2;
+    let mut last_bytes = v2_bytes;
+    for step in 2u8..5 {
+        let dir = tmp.path().join(format!("v{}", step + 1));
+        fs::create_dir_all(&dir).unwrap();
+        last_bytes = make_simulated_binary(91, 400_000, step);
+        fs::write(dir.join("GameAssembly.dll"), &last_bytes).unwrap();
+        let (t, _) = ingest_snapshot(&store, &dir, &deep_cfg, None, &[], |_, _, _| {}).unwrap();
+        last_tree = t;
+    }
+
+    let flatten_rep = repack(
+        &store,
+        &RepackConfig {
+            max_delta_depth: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(flatten_rep.chains_flattened >= 1);
+    assert!(fsck(&store, true).unwrap().is_ok());
+    let out_last = tmp.path().join("out_last");
+    checkout_or_patch(&store, &last_tree, &out_last, |_, _, _| {}).unwrap();
+    assert_eq!(
+        fs::read(out_last.join("GameAssembly.dll")).unwrap(),
+        last_bytes
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_libarchive_tar_gz_matches_directory_tree_hash() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("game_src");
+    fs::create_dir_all(src_dir.join("sub")).unwrap();
+    fs::write(src_dir.join("readme.txt"), b"hello drop cas archive\n").unwrap();
+    fs::write(src_dir.join("sub/data.bin"), prng_bytes(42, 128_000)).unwrap();
+
+    let tar_path = tmp.path().join("game.tar.gz");
+    let status = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&tar_path)
+        .arg("-C")
+        .arg(&src_dir)
+        .arg(".")
+        .status()
+        .expect("tar command must be available on Linux");
+    assert!(status.success(), "tar -czf failed");
+
+    let store_dir = LocalCasStore::open(tmp.path().join("cas_dir")).unwrap();
+    let store_tar = LocalCasStore::open(tmp.path().join("cas_tar")).unwrap();
+
+    let (_, stats_dir) = ingest_snapshot(
+        &store_dir,
+        &src_dir,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+    let (tree_tar, stats_tar) = ingest_snapshot(
+        &store_tar,
+        &tar_path,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
+
+    assert_eq!(stats_tar.total_files, 2);
+    assert_eq!(
+        stats_dir.tree_hash, stats_tar.tree_hash,
+        "libarchive .tar.gz ingest must produce the exact same deterministic tree_hash as raw directory ingest"
+    );
+    assert!(fsck(&store_tar, true).unwrap().is_ok());
+
+    let out = tmp.path().join("out");
+    checkout_or_patch(&store_tar, &tree_tar, &out, |_, _, _| {}).unwrap();
+    assert_eq!(
+        fs::read(out.join("sub/data.bin")).unwrap(),
+        fs::read(src_dir.join("sub/data.bin")).unwrap()
+    );
+}

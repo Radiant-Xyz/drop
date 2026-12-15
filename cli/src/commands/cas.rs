@@ -1,0 +1,463 @@
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Result, bail};
+use clap::Subcommand;
+use droplet_rs::cas::{
+    IngestConfig, LocalCasStore, RepackConfig, cas_stats, checkout_or_patch, fsck_with_progress,
+    gc, ingest_snapshot, rebuild_refs_from_trees, repack_with_progress,
+};
+use indicatif::{ProgressBar, ProgressStyle};
+
+#[derive(Subcommand)]
+pub enum CasCommands {
+    /// Ingest a game directory or ZIP, 7z, RAR, or tar archive into the CAS
+    Ingest {
+        /// Path to a game folder or ZIP, 7z, RAR, or tar archive
+        source: PathBuf,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+        /// Optional release track / branch name to advance (e.g. main, beta, nightly)
+        #[arg(long)]
+        track: Option<String>,
+        /// Optional tag(s) or version string(s) to attach (may be repeated)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Skip the pre-flight free disk space check
+        #[arg(long)]
+        skip_space_check: bool,
+    },
+    /// Checkout or cross-patch a directory to any snapshot, track, or tag
+    #[command(alias = "checkout")]
+    Patch {
+        /// Target tag, track name, or permanent tree hash (or unique prefix)
+        reference: String,
+        /// Destination game directory
+        dest: PathBuf,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// List all tracks, tags, and snapshots in the CAS
+    List {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// Attach or move a tag to an existing snapshot
+    Tag {
+        /// Tag name (e.g. v3.4.5)
+        name: String,
+        /// Existing tag, track, or tree hash
+        reference: String,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// Create or move a release track (branch) head to an existing snapshot
+    Track {
+        /// Track name (e.g. main, beta)
+        name: String,
+        /// Existing tag, track, or tree hash
+        reference: String,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// Verify BLAKE3 integrity of all trees, recipes, objects, and delta chains
+    #[command(alias = "fsck")]
+    Verify {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+        /// Deep scrub: also reconstruct every Delta file end-to-end and verify its BLAKE3
+        #[arg(long)]
+        deep: bool,
+        /// Rebuild refs.json snapshot entries from immutable trees on disk
+        #[arg(long)]
+        rebuild_refs: bool,
+    },
+    /// Explicitly delete a snapshot (and any tracks/tags pointing to it)
+    DeleteSnapshot {
+        /// Snapshot tree hash to delete
+        tree_hash: String,
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// Run safe reference-counted garbage collection
+    Gc {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+    /// Optimize delta chains and retroactively deduplicate stored files
+    Repack {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+        /// Maximum delta chain depth (chains deeper than this are flattened)
+        #[arg(long, default_value_t = 4)]
+        max_depth: u8,
+        /// Zstandard compression level for repacked deltas (1-22)
+        #[arg(long, default_value_t = 9)]
+        level: i32,
+        /// Preview potential savings without modifying recipes or objects
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip running garbage collection after repacking
+        #[arg(long)]
+        no_gc: bool,
+    },
+    /// Show CAS storage efficiency and recipe breakdown
+    Stats {
+        /// Path to the CAS store directory
+        #[arg(short, long)]
+        store: PathBuf,
+    },
+}
+
+fn fmt_bytes(b: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let f = b as f64;
+    if f >= GIB {
+        format!("{:.2} GiB", f / GIB)
+    } else if f >= MIB {
+        format!("{:.2} MiB", f / MIB)
+    } else if f >= KIB {
+        format!("{:.2} KiB", f / KIB)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn make_progress_reporter(verb: &'static str) -> Box<dyn FnMut(usize, usize, &str) + Send> {
+    if std::io::stdout().is_terminal() {
+        let pb = ProgressBar::new(0);
+        pb.set_style(
+            ProgressStyle::with_template(&format!(
+                "{{spinner:.green}} {verb} [{{pos}}/{{len}}] {{wide_msg}}"
+            ))
+            .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        Box::new(move |done, total, msg| {
+            pb.set_length(total as u64);
+            pb.set_position(done as u64);
+            pb.set_message(msg.to_string());
+            if done >= total && total > 0 {
+                pb.finish_and_clear();
+            }
+        })
+    } else {
+        // Non-TTY (piped to Drop server TaskHandler): emit throttled plain progress lines.
+        let mut last_emit = Instant::now() - std::time::Duration::from_secs(10);
+        let mut last_pct: usize = usize::MAX;
+        Box::new(move |done, total, msg| {
+            let pct = if total > 0 { (done * 100) / total } else { 0 };
+            let now = Instant::now();
+            if done == total || pct != last_pct && now.duration_since(last_emit).as_millis() >= 400
+            {
+                last_emit = now;
+                last_pct = pct;
+                println!("{verb} [{done}/{total}] {msg}");
+                let _ = std::io::stdout().flush();
+            }
+        })
+    }
+}
+
+pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
+    match cmd {
+        CasCommands::Ingest {
+            source,
+            store: store_path,
+            track,
+            tags,
+            skip_space_check,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let mut report_progress = make_progress_reporter("Ingesting");
+            let config = IngestConfig {
+                check_disk_space: !skip_space_check,
+                ..Default::default()
+            };
+            let (_tree, stats) = ingest_snapshot(
+                &store,
+                &source,
+                &config,
+                track.as_deref(),
+                &tags,
+                |idx, total, rel| report_progress(idx, total, rel),
+            )?;
+
+            let pct = if stats.total_raw_bytes > 0 {
+                stats.total_new_stored_bytes as f64 / stats.total_raw_bytes as f64 * 100.0
+            } else {
+                0.0
+            };
+            println!("Ingested snapshot (tree): {}", stats.tree_hash);
+            if let Some(t) = track {
+                println!("  Track updated : {t}");
+            }
+            if !tags.is_empty() {
+                println!("  Tags attached : {}", tags.join(", "));
+            }
+            println!(
+                "  Files / Raw   : {} files ({})",
+                stats.total_files,
+                fmt_bytes(stats.total_raw_bytes)
+            );
+            println!(
+                "  Exact reused  : {} files ({})",
+                stats.exact_reused_files,
+                fmt_bytes(stats.exact_reused_bytes)
+            );
+            println!(
+                "  Whole stored  : {} files ({} new)",
+                stats.whole_files,
+                fmt_bytes(stats.whole_new_stored_bytes)
+            );
+            println!(
+                "  FastCDC chunks: {} files ({} reused, {} new)",
+                stats.chunked_files,
+                fmt_bytes(stats.chunked_reused_raw_bytes),
+                fmt_bytes(stats.chunked_new_stored_bytes)
+            );
+            println!(
+                "  Binary deltas : {} files ({} renamed-base matches, {} raw -> {} stored)",
+                stats.delta_files,
+                stats.delta_renamed_matches,
+                fmt_bytes(stats.delta_raw_bytes),
+                fmt_bytes(stats.delta_stored_bytes)
+            );
+            println!(
+                "  New CAS bytes : {} ({:.1}% of snapshot raw size)",
+                fmt_bytes(stats.total_new_stored_bytes),
+                pct
+            );
+        }
+        CasCommands::Patch {
+            reference,
+            dest,
+            store: store_path,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let thash = store.resolve_ref(&reference)?;
+            let tree = store.get_tree(&thash)?;
+            let mut report_progress = make_progress_reporter("Patching");
+            let stats = checkout_or_patch(&store, &tree, &dest, |idx, total, rel| {
+                report_progress(idx, total, rel);
+            })?;
+
+            println!(
+                "Checked out / patched '{}' ({}) -> {}",
+                reference,
+                &thash[..12],
+                dest.display()
+            );
+            println!(
+                "  Unchanged     : {} files ({})",
+                stats.files_unchanged,
+                fmt_bytes(stats.unchanged_bytes)
+            );
+            println!(
+                "  Local reused  : {} moved/copied, {} local chunk/base bytes",
+                stats.files_moved_or_copied_locally,
+                fmt_bytes(stats.reused_local_bytes)
+            );
+            println!(
+                "  Written       : {} files (transferred {})",
+                stats.files_patched_or_written,
+                fmt_bytes(stats.transferred_stored_bytes)
+            );
+            println!("  Removed stale : {} files", stats.files_removed);
+        }
+        CasCommands::List { store: store_path } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let refs = store.load_refs()?;
+            println!("Tracks ({}):", refs.tracks.len());
+            for (name, h) in &refs.tracks {
+                println!("  {name:<20} -> {}", &h[..12]);
+            }
+            println!("\nTags ({}):", refs.tags.len());
+            for (name, h) in &refs.tags {
+                println!("  {name:<20} -> {}", &h[..12]);
+            }
+            println!("\nSnapshots ({}):", refs.snapshots.len());
+            for (h, meta) in &refs.snapshots {
+                println!(
+                    "  {}  {:>6} files  {:>10}  source={}",
+                    &h[..12],
+                    meta.file_count,
+                    fmt_bytes(meta.total_size),
+                    meta.source_name.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        CasCommands::Tag {
+            name,
+            reference,
+            store: store_path,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let thash = store.resolve_ref(&reference)?;
+            let mut refs = store.load_refs()?;
+            refs.tags.insert(name.clone(), thash.clone());
+            store.save_refs(&refs)?;
+            println!("Tagged '{}' -> {}", name, &thash[..12]);
+        }
+        CasCommands::Track {
+            name,
+            reference,
+            store: store_path,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let thash = store.resolve_ref(&reference)?;
+            let mut refs = store.load_refs()?;
+            refs.tracks.insert(name.clone(), thash.clone());
+            store.save_refs(&refs)?;
+            println!("Track '{}' -> {}", name, &thash[..12]);
+        }
+        CasCommands::Verify {
+            store: store_path,
+            deep,
+            rebuild_refs,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            if rebuild_refs {
+                let refs = rebuild_refs_from_trees(&store)?;
+                println!(
+                    "Rebuilt refs.json from trees ({} snapshots).",
+                    refs.snapshots.len()
+                );
+            }
+            let mut report_progress = make_progress_reporter("Verifying");
+            let report = fsck_with_progress(&store, deep, |phase, done, total| {
+                report_progress(done, total, phase);
+            })?;
+            println!(
+                "Verified {} trees, {} recipes, {} objects, {} delta chains ({} deep-reconstructed).",
+                report.trees_checked,
+                report.recipes_checked,
+                report.objects_checked,
+                report.delta_chains_checked,
+                report.deltas_reconstructed
+            );
+            if report.is_ok() {
+                println!("CAS integrity: OK");
+            } else {
+                for err in &report.errors {
+                    eprintln!("  ERROR: {err}");
+                }
+                bail!(
+                    "CAS verification failed with {} error(s)",
+                    report.errors.len()
+                );
+            }
+        }
+        CasCommands::Gc { store: store_path } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let report = gc(&store)?;
+            println!(
+                "GC complete: {} live trees, {} live recipes, {} live objects; removed {} recipes and {} objects ({} reclaimed).",
+                report.live_trees,
+                report.live_recipes,
+                report.live_objects,
+                report.removed_recipes,
+                report.removed_objects,
+                fmt_bytes(report.reclaimed_bytes)
+            );
+        }
+        CasCommands::Repack {
+            store: store_path,
+            max_depth,
+            level,
+            dry_run,
+            no_gc,
+        } => {
+            let start = Instant::now();
+            let store = LocalCasStore::open(&store_path)?;
+            let cfg = RepackConfig {
+                max_delta_depth: max_depth,
+                zstd_level: level,
+                dry_run,
+                run_gc: !no_gc,
+                ..Default::default()
+            };
+            let is_tty = std::io::stdout().is_terminal();
+            let mut last_pct: usize = usize::MAX;
+            let mut last_phase = String::new();
+            let report = repack_with_progress(&store, &cfg, |phase, done, total| {
+                let pct = if total == 0 { 100 } else { (done * 100) / total };
+                if phase != last_phase || pct != last_pct {
+                    last_phase = phase.to_string();
+                    last_pct = pct;
+                    if is_tty {
+                        print!("\rRepack [{phase}] {done}/{total} ({pct}%)   ");
+                        let _ = std::io::stdout().flush();
+                    } else {
+                        println!("Repack [{phase}] {done}/{total} ({pct}%)");
+                    }
+                }
+            })?;
+            if is_tty {
+                println!();
+            }
+            println!(
+                "Repack {}in {:.2}s: inspected {} recipes, flattened {} chains ({} promoted to whole), re-delta'd {} recipes, estimated savings {}, GC reclaimed {}.",
+                if report.dry_run { "(dry-run) " } else { "" },
+                start.elapsed().as_secs_f64(),
+                report.recipes_inspected,
+                report.chains_flattened,
+                report.recipes_promoted_to_whole,
+                report.recipes_redeltaed,
+                fmt_bytes(report.estimated_bytes_saved),
+                fmt_bytes(report.gc_reclaimed_bytes)
+            );
+        }
+        CasCommands::DeleteSnapshot {
+            tree_hash,
+            store: store_path,
+        } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let removed = store.delete_snapshot(&tree_hash)?;
+            if removed {
+                println!("Deleted snapshot {tree_hash}");
+            } else {
+                println!("Snapshot {tree_hash} was not present in store");
+            }
+        }
+        CasCommands::Stats { store: store_path } => {
+            let store = LocalCasStore::open(&store_path)?;
+            let s = cas_stats(&store)?;
+            let ratio = if s.total_logical_raw_bytes > 0 {
+                s.total_stored_object_bytes as f64 / s.total_logical_raw_bytes as f64 * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "Snapshots: {} | Tracks: {} | Tags: {}",
+                s.snapshot_count, s.track_count, s.tag_count
+            );
+            println!(
+                "Logical raw total : {}",
+                fmt_bytes(s.total_logical_raw_bytes)
+            );
+            println!(
+                "Stored CAS objects: {} ({} objects, {:.1}% of logical raw)",
+                fmt_bytes(s.total_stored_object_bytes),
+                s.object_count,
+                ratio
+            );
+            println!(
+                "Unique recipes    : {} ({} whole, {} chunked, {} delta)",
+                s.recipe_count, s.whole_recipes, s.chunked_recipes, s.delta_recipes
+            );
+        }
+    }
+    Ok(())
+}

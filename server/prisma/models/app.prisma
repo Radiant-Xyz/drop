@@ -21,6 +21,8 @@ enum Platform {
 enum LibraryBackend {
     Filesystem
     FlatFilesystem
+    ContentAddressableStorage
+    SharedContentAddressableStorage
 }
 
 model Library {
