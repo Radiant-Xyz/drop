@@ -77,7 +77,11 @@ try {
       }
     },
   };
-  await pool.query(`CREATE SCHEMA drop_cas;
+  await pool.query(`CREATE TABLE "Library" (id TEXT PRIMARY KEY);
+    INSERT INTO "Library" VALUES ('normal'),('cas'),('alias');
+    CREATE TABLE "Game" (id TEXT PRIMARY KEY, "libraryId" TEXT REFERENCES "Library"(id) ON DELETE CASCADE);
+    INSERT INTO "Game" VALUES ('fixture','cas'),('other','alias'),('legacy','normal');
+    CREATE SCHEMA drop_cas;
     CREATE TABLE drop_cas.snapshots (
       tree_hash TEXT PRIMARY KEY, game_id TEXT NOT NULL, source_name TEXT,
       total_size BIGINT NOT NULL, file_count INTEGER NOT NULL,
@@ -91,8 +95,12 @@ try {
     createCasSchemaInitializer(database)(),
   ]);
   assert.deepEqual(
-    (await pool.query("SELECT version FROM drop_cas.schema_migrations")).rows,
-    [{ version: 1 }, { version: 2 }],
+    (
+      await pool.query(
+        "SELECT version FROM drop_cas.schema_migrations ORDER BY version",
+      )
+    ).rows,
+    [{ version: 1 }, { version: 2 }, { version: 3 }],
   );
   await pool.query(
     "INSERT INTO drop_cas.snapshots (game_id,tree_hash,total_size,file_count) VALUES ('fixture','hash',1,1)",
@@ -139,9 +147,6 @@ try {
     hooks.deregister();
     delete globalThis.casSchemaSmokeDatabase;
   }
-  await pool.query(
-    `CREATE TABLE "Game" (id TEXT PRIMARY KEY); INSERT INTO "Game" VALUES ('fixture'),('other')`,
-  );
   await Promise.all([
     refs.upsertCasTrack("fixture", "release", "hash"),
     refs.upsertCasTrack("fixture", "beta", "hash"),
@@ -256,6 +261,46 @@ try {
   );
   console.log(
     "Conflicting legacy defaults fail migration without changing administrator choices.",
+  );
+  await pool.query(`INSERT INTO drop_cas.staged_uploads (upload_id,game_id,filename,staged_path,size_bytes) VALUES ('upload','fixture','game.zip','fixture',0);
+    INSERT INTO drop_cas.library_storage_stats (library_id,store_root,measurement) VALUES ('cas','pool','{}'),('alias','pool','{}')`);
+  await assert.rejects(pool.query(`DELETE FROM "Library" WHERE id='cas'`), {
+    code: "23503",
+  });
+  assert.equal((await pool.query("SELECT * FROM drop_cas.tracks")).rowCount, 2);
+  await pool.query(
+    `DELETE FROM drop_cas.staged_uploads WHERE upload_id='upload'; DELETE FROM "Library" WHERE id='cas'`,
+  );
+  for (const table of ["tracks", "track_snapshots", "snapshots"])
+    assert.equal(
+      (
+        await pool.query(
+          `SELECT * FROM drop_cas.${table} WHERE game_id='fixture'`,
+        )
+      ).rowCount,
+      0,
+    );
+  assert.deepEqual(
+    (
+      await pool.query(
+        "SELECT game_id FROM drop_cas.snapshots ORDER BY game_id",
+      )
+    ).rows,
+    [{ game_id: "legacy" }, { game_id: "other" }],
+  );
+  assert.deepEqual(
+    (await pool.query("SELECT library_id FROM drop_cas.library_storage_stats"))
+      .rows,
+    [{ library_id: "alias" }],
+  );
+  await assert.rejects(
+    pool.query(
+      "INSERT INTO drop_cas.snapshots (game_id,tree_hash,total_size,file_count) VALUES ('fixture','late',1,1)",
+    ),
+    { code: "23503" },
+  );
+  console.log(
+    "Source detachment preserves other games, blocks staged transfers and rejects late writes.",
   );
 } finally {
   await pool?.end();

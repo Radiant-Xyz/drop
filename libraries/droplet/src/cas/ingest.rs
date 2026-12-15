@@ -1,6 +1,6 @@
 use super::volumes::ArchiveVolumes;
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -57,7 +57,7 @@ impl Default for IngestConfig {
             cdc_avg_size: 64 * 1024,
             cdc_max_size: 256 * 1024,
             max_delta_depth: 6,
-            max_delta_file_size: 1024 * 1024 * 1024, // 1 GiB
+            max_delta_file_size: 64 * 1024 * 1024, // Larger files use streaming CDC.
             delta_zstd_level: 3,
             delta_trigger_reuse_ratio: 0.50,
             delta_accept_ratio: 0.70,
@@ -135,6 +135,10 @@ where
 }
 
 /// Passwords are used only while reading archive entries and are never stored in CAS metadata.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the public ingest API compatible with existing CLI and library callers"
+)]
 pub fn ingest_snapshot_with_password<F>(
     store: &LocalCasStore,
     source: &Path,
@@ -209,8 +213,11 @@ where
         let total = entries.len();
         for (idx, (rel_path, full_path, size, executable)) in entries.into_iter().enumerate() {
             let tree_entry = if size <= config.max_delta_file_size {
-                let data = fs::read(&full_path)
+                let data = cas_install::read_bounded(File::open(&full_path)?, size)
                     .with_context(|| format!("failed to read {}", full_path.display()))?;
+                if data.len() as u64 != size {
+                    bail!("source file changed during ingest");
+                }
                 ingest_file_bytes(
                     store, &mut index, &rel_path, executable, &data, config, &mut stats,
                 )?
@@ -238,11 +245,17 @@ where
         let mut paths = std::collections::HashSet::new();
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i)?;
-            if entry.is_dir() || entry.unix_mode().is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000)) {
+            if entry.is_dir()
+                || entry
+                    .unix_mode()
+                    .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000))
+            {
                 continue;
             }
             let norm = normalize_rel_path(entry.name()?.as_ref())?;
-            if !paths.insert(norm.clone()) { bail!("Duplicate archive path: {norm}"); }
+            if !paths.insert(norm.clone()) {
+                bail!("Duplicate archive path: {norm}");
+            }
             let executable = entry.unix_mode().is_some_and(|m| (m & 0o111) != 0);
             zip_entries.push((norm, i, entry.size(), executable));
         }
@@ -259,8 +272,7 @@ where
             }
             .context("Cannot open ZIP entry: a password may be required or incorrect")?;
             let tree_entry = if size <= config.max_delta_file_size {
-                let mut data = Vec::with_capacity(size as usize);
-                entry.read_to_end(&mut data).context("ZIP integrity check failed: the password may be incorrect or the archive damaged")?;
+                let data = cas_install::read_bounded(&mut entry, size).context("ZIP integrity check failed: the password may be incorrect or the archive damaged")?;
                 if data.len() as u64 != size {
                     bail!("ZIP entry is truncated");
                 }
@@ -508,7 +520,7 @@ fn ingest_file_bytes(
                     let delta_len = delta_bytes.len() as u64;
                     if delta_len < threshold {
                         // Verify-before-commit failsafe: prove exact roundtrip before accepting!
-                        if let Ok(rebuilt) = decode_zstd_patch(&base_bytes, &delta_bytes) {
+                        if let Ok(rebuilt) = decode_zstd_patch(&base_bytes, &delta_bytes, size) {
                             if rebuilt.len() as u64 == size && blake3_hex(&rebuilt) == file_hash {
                                 let is_better = match &best_delta {
                                     None => true,
@@ -649,6 +661,9 @@ fn ingest_large_stream<R: Read>(
         let chunk = chunk_res?;
         file_hasher.update(&chunk.data);
         actual_size += chunk.length as u64;
+        if actual_size > expected_size {
+            bail!("streamed input exceeds declared size for {rel_path}");
+        }
 
         let chash = blake3_hex(&chunk.data);
         let stored = store.put_object_with_hash(&chash, &chunk.data, Some(3))?;
@@ -670,6 +685,24 @@ fn ingest_large_stream<R: Read>(
     }
 
     let file_hash = file_hasher.finalize().to_hex().to_string();
+    // Ingest only appends resources. Keep an existing recipe unchanged even
+    // when an older ingest used a different large-file threshold.
+    if let Some(existing) = index.by_file_hash.get(&file_hash) {
+        if existing.size != actual_size {
+            bail!("existing recipe size mismatch");
+        }
+        stats.exact_reused_files += 1;
+        stats.exact_reused_bytes += actual_size;
+        index
+            .by_path
+            .insert(rel_path.to_string(), file_hash.clone());
+        return Ok(TreeFileEntry {
+            path: rel_path.to_string(),
+            size: actual_size,
+            executable,
+            file_hash,
+        });
+    }
     stats.chunked_files += 1;
     stats.chunked_reused_raw_bytes += reused_raw;
 

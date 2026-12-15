@@ -1,7 +1,7 @@
 mod archive;
 mod archive_scratch;
-mod durability;
 pub mod delta;
+mod durability;
 pub mod ingest;
 pub mod maintenance;
 pub mod patch;
@@ -9,6 +9,8 @@ pub mod similarity;
 pub mod store;
 mod volumes;
 
+#[cfg(test)]
+mod resource_limits_tests;
 #[cfg(test)]
 mod tests;
 

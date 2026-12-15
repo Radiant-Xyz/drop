@@ -1,12 +1,10 @@
 import { libraryStorageBasis } from "./library-storage-cache";
 import { casStoreRefName } from "~/utils/cas-store-ref";
-export { casStoreRefName } from "~/utils/cas-store-ref";
 import { physicalStoreIdentity } from "./store-identity";
-import { bindCasStoreMutation } from "./store-mutation";
-export { physicalStoreIdentity } from "./store-identity";
 import { withUploadLock } from "~/utils/upload-lock";
 import { openCasWriterSession } from "./writer-session";
 import {
+  bindCasStoreMutation,
   reserveCasStoreMutation,
   ownsCasStoreMutation,
 } from "./store-mutation";
@@ -20,7 +18,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import zlib from "node:zlib";
+import { readCasMetadata } from "./metadata";
+import { casTransferLimits } from "~/utils/cas-transfer-limits";
 import { LibraryBackend } from "~/prisma/client/enums";
 import { systemConfig } from "../config/sys-conf";
 import prisma from "../db/database";
@@ -45,6 +44,7 @@ import {
   withCasGameTransaction,
 } from "./db";
 
+export { casStoreRefName, physicalStoreIdentity };
 export type { CasDiskStats } from "./disk-stats";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
@@ -310,8 +310,7 @@ export async function readCasTreeJson(
   if (!fs.existsSync(p)) {
     throw createError({ statusCode: 404, message: "CAS tree not found" });
   }
-  const compressed = await fsp.readFile(p);
-  return zlib.zstdDecompressSync(compressed);
+  return readCasMetadata(p, casTransferLimits.tree_json_bytes);
 }
 
 /** Read and decompress a `FileRecipeRecord` JSON from disk. */
@@ -329,8 +328,7 @@ export async function readCasRecipeJson(
   if (!fs.existsSync(p)) {
     throw createError({ statusCode: 404, message: "CAS recipe not found" });
   }
-  const compressed = await fsp.readFile(p);
-  return zlib.zstdDecompressSync(compressed);
+  return readCasMetadata(p, casTransferLimits.recipe_json_bytes);
 }
 
 /** Resolve path to an immutable framed CAS object on disk. */
@@ -338,9 +336,13 @@ export async function resolveCasObjectPath(
   gameId: string,
   objectHash: string,
 ): Promise<string> {
+  return casObjectPath(await resolveGameCasDir(gameId), objectHash);
+}
+
+export function casObjectPath(dir: string, objectHash: string): string {
   validateCasHash(objectHash);
   const p = path.join(
-    await resolveGameCasDir(gameId),
+    dir,
     "objects",
     objectHash.slice(0, 2),
     objectHash.slice(2, 4),
@@ -370,6 +372,16 @@ interface ActiveCasRun {
 }
 
 const activeCasRuns = new Set<ActiveCasRun>();
+
+export function assertCasSourceIdle(libraryId: string, games: Set<string>) {
+  for (const run of activeCasRuns) {
+    if (run.libraryId === libraryId || (run.gameId && games.has(run.gameId)))
+      throw createError({
+        statusCode: 409,
+        message: "Wait for running CAS tasks before removing this library.",
+      });
+  }
+}
 
 /** Cancel a running CAS child process belonging to `gameId` and `taskId`. */
 export function cancelCasTask(gameId: string, taskId: string): boolean {

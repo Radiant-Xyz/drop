@@ -253,7 +253,7 @@ pub fn run_cas_command(cmd: CasCommands) -> Result<()> {
         _ => None,
     };
     let _lease = mutation.as_ref().map(|store| store.lock_writer(false)).transpose()?;
-    if let Some(store) = &mutation { store.mark_storage_generation(true)?; }
+    if let Some(store) = &mutation { store.mark_storage_generation_for(true, if matches!(&cmd, CasCommands::Ingest { .. }) { Some("ingest") } else { None })?; }
     let result = run_cas_command_inner(cmd, None);
     if let Some(store) = &mutation { store.mark_storage_generation(false)?; }
     result
@@ -289,6 +289,7 @@ fn run_cas_session(path: PathBuf, wait: bool) -> Result<()> {
             #[serde(deny_unknown_fields)]
             struct Request { args: Vec<String>, input: Option<String> }
             let request: Request = serde_json::from_str(&line)?;
+            let mut active_operation = None;
             let result = (|| -> Result<()> {
                 let cli = crate::cli::Cli::try_parse_from(
                     ["downpour".to_owned(), "cas".to_owned()].into_iter().chain(request.args)
@@ -298,12 +299,13 @@ fn run_cas_session(path: PathBuf, wait: bool) -> Result<()> {
                 if std::fs::canonicalize(command_store(&command))? != canonical {
                     bail!("CAS command does not belong to the reserved store");
                 }
-                store.mark_storage_generation(true)?;
+                active_operation = if matches!(&command, CasCommands::Ingest { .. }) { Some("ingest") } else { None };
+                store.mark_storage_generation_for(true, active_operation)?;
                 run_cas_command_inner(command, request.input.as_deref())
             })();
             // Generation changes cover all command results, while the lease remains
             // active until the parent finishes DB publication and closes stdin.
-            store.mark_storage_generation(true)?;
+            store.mark_storage_generation_for(true, active_operation)?;
             println!("CAS_SESSION_RESULT {}", serde_json::json!({
                 "ok": result.is_ok(), "error": result.err().map(|error| format!("{error:#}"))
             }));

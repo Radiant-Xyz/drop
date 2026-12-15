@@ -7,8 +7,12 @@ use std::{
     path::Path,
 };
 
+mod bounded;
 mod confined;
+pub use bounded::{byte_batches, read_bounded, validate_recipe};
+mod limits;
 pub use confined::Root;
+pub use limits::TRANSFER_LIMITS;
 mod locking;
 pub use locking::FileLock;
 mod state;

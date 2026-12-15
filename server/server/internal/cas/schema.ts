@@ -23,7 +23,7 @@ async function initializeCasSchema(
       const versions = await tx.$queryRawUnsafe<Array<{ version: number }>>(
         `SELECT version FROM drop_cas.schema_migrations ORDER BY version`,
       );
-      if (versions.some(({ version }) => version > 2))
+      if (versions.some(({ version }) => version > 3))
         throw new Error("CAS schema is newer than this server supports");
       if (!versions.some(({ version }) => version === 1)) {
         await migrateLegacyCasSchema(tx);
@@ -38,6 +38,30 @@ async function initializeCasSchema(
           ON drop_cas.tracks (game_id) WHERE is_default`);
         await tx.$executeRawUnsafe(
           `INSERT INTO drop_cas.schema_migrations (version) VALUES (2)`,
+        );
+      }
+      if (!versions.some(({ version }) => version === 3)) {
+        // Enforce ownership for new writes even during a concurrent source
+        // removal. Leave pre-existing orphan records intact for manual recovery.
+        for (const table of [
+          "snapshots",
+          "tracks",
+          "track_snapshots",
+          "tags",
+          "game_stats",
+          "launch_profiles",
+          "game_launches",
+          "launch_profile_assignments",
+        ]) {
+          await tx.$executeRawUnsafe(`ALTER TABLE drop_cas.${table} ADD CONSTRAINT ${table}_game_fk
+            FOREIGN KEY (game_id) REFERENCES public."Game"(id) ON DELETE CASCADE NOT VALID`);
+        }
+        await tx.$executeRawUnsafe(`ALTER TABLE drop_cas.staged_uploads ADD CONSTRAINT staged_uploads_game_fk
+          FOREIGN KEY (game_id) REFERENCES public."Game"(id) ON DELETE RESTRICT NOT VALID`);
+        await tx.$executeRawUnsafe(`ALTER TABLE drop_cas.library_storage_stats ADD CONSTRAINT storage_library_fk
+          FOREIGN KEY (library_id) REFERENCES public."Library"(id) ON DELETE CASCADE NOT VALID`);
+        await tx.$executeRawUnsafe(
+          `INSERT INTO drop_cas.schema_migrations (version) VALUES (3)`,
         );
       }
     },

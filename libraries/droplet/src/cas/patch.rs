@@ -2,16 +2,16 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use droplet_types::{FileRecipe, TreeManifest};
 use walkdir::WalkDir;
 
 use crate::cas::delta::{apply_delta, reconstruct_file_bytes};
 use crate::cas::ingest::normalize_rel_path;
-use crate::cas::store::{LocalCasStore, blake3_hex};
+use crate::cas::store::{blake3_hex, LocalCasStore};
 
 const STAGING_DIR_NAME: &str = ".drop-cas-staging";
 const INSTALLED_TREE_FILE: &str = ".drop-cas-tree.json";
@@ -87,13 +87,13 @@ where
                         if let FileRecipe::Chunked { chunks } = &rec.recipe {
                             let mut offset: u64 = 0;
                             for c in chunks {
-                                local_chunks
-                                    .entry(c.object.clone())
-                                    .or_insert_with(|| LocalChunkLoc {
+                                local_chunks.entry(c.object.clone()).or_insert_with(|| {
+                                    LocalChunkLoc {
                                         path: full.clone(),
                                         offset,
                                         length: c.raw_size,
-                                    });
+                                    }
+                                });
                                 offset += c.raw_size as u64;
                             }
                         }
@@ -199,13 +199,14 @@ where
                                     )
                                 })?;
 
+                            cas_install::validate_recipe(rec, file.size)?;
                             match &rec.recipe {
                                 FileRecipe::Whole {
                                     object,
                                     stored_size,
                                     ..
                                 } => {
-                                    let bytes = store.get_object(object)?;
+                                    let bytes = store.get_object_limited(object, file.size)?;
                                     write_and_verify(&filesys, &staged_path, &bytes, &file.file_hash, file.size)?;
                                     local_stats.transferred_stored_bytes += *stored_size;
                                 }
@@ -233,7 +234,7 @@ where
                                             }
                                         }
                                         if !reused {
-                                            let data = store.get_object(&chunk.object)?;
+                                            let data = store.get_object_limited(&chunk.object, u64::from(chunk.raw_size))?;
                                             if data.len() != chunk.raw_size as usize {
                                                 bail!(
                                                     "chunk {} size mismatch while patching {}",
@@ -271,9 +272,9 @@ where
                                                 == *base_file_hash
                                         {
                                             let base_bytes = filesys.read(local_base_path)?;
-                                            let delta_bytes = store.get_object(delta_object)?;
+                                            let delta_bytes = store.get_object_limited(delta_object, zstd::zstd_safe::compress_bound(usize::try_from(file.size)?) as u64)?;
                                             let target_bytes =
-                                                apply_delta(*algo, &base_bytes, &delta_bytes)?;
+                                                apply_delta(*algo, &base_bytes, &delta_bytes, file.size)?;
                                             write_and_verify(&filesys,
                                                 &staged_path,
                                                 &target_bytes,
@@ -355,13 +356,17 @@ where
         #[cfg(not(unix))]
         let _ = executable;
 
-        let relative = target_path.strip_prefix(dest_dir)?.to_str().context("Non-UTF-8 install path")?;
+        let relative = target_path
+            .strip_prefix(dest_dir)?
+            .to_str()
+            .context("Non-UTF-8 install path")?;
         if cas_install::replace_file(&filesys, relative, &staged_path, installed_tree.as_ref())? {
             stats.files_backed_up += 1;
         }
     }
 
-    stats.files_removed = cas_install::remove_obsolete(&filesys, installed_tree.as_ref(), target_tree)?;
+    stats.files_removed =
+        cas_install::remove_obsolete(&filesys, installed_tree.as_ref(), target_tree)?;
 
     // Persist installed tree marker atomically and clean up staging directory.
     let marker_bytes = serde_json::to_vec(target_tree)?;
@@ -401,7 +406,12 @@ fn write_and_verify(
     Ok(())
 }
 
-fn read_local_slice(filesys: &cas_install::Root, path: &Path, offset: u64, length: usize) -> Result<Vec<u8>> {
+fn read_local_slice(
+    filesys: &cas_install::Root,
+    path: &Path,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>> {
     let mut f = filesys.open_file(path)?;
     f.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; length];

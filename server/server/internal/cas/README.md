@@ -17,7 +17,7 @@ Isolated libraries retain their whole-store physical footprint, including object
 awaiting garbage collection.
 
 Cached statistics are keyed by game snapshot membership, canonical store path,
-storage scope and a durable store revision. Managed ingest, GC, repack and snapshot
+storage scope, CLI generation and a durable store revision. Managed ingest, GC, repack and snapshot
 deletion advance the store revision before and after execution, invalidating all
 related games' caches even after a failed mutation. Results observed across a
 revision change are not cached. Legacy cache rows without a basis are recomputed.
@@ -72,11 +72,23 @@ Cleanup checks the complete retained snapshot set and shared delta bases. A
 missing or unreadable live recipe aborts collection before sweeping occurs.
 Library tasks invalidate cached game statistics after their child exits.
 
-Managed writes reserve the canonical store path until the child exits and cache
-invalidation finishes, including failure and cancellation paths. Snapshot deletion
-reserves before changing database membership and passes that reservation to its
-child operation. This excludes overlapping managed mutations within the server
-process; separate CLI processes still require operator coordination.
+The server and CLI take an exclusive advisory lock on `.drop-cas-writer.lock`
+inside the pool. The managed helper holds the lock through database publication.
+Keep this file in place, use matching CLI and server versions, and ensure the
+filesystem supports advisory locking across every host accessing the pool.
+
+## Client transfers
+
+The [transfer limits](../../../../libraries/cas_install/transfer-limits.json)
+bound decoded metadata, batch sizes and the server's exact resource index.
+The desktop client splits oversized object batches and can fetch a single large
+object separately. A large individual file or delta base can still require
+substantial memory. Existing stores with metadata above the limits may need a
+larger configured limit and a rebuild of both the client and the server.
+
+Ingest keeps existing recipes intact so clients can continue reading published
+snapshots during the upload. A generation change during indexing can require
+a retry. Other active operations prevent reuse of the resource index.
 
 ## Library size on disk
 
@@ -106,8 +118,36 @@ Older CLI versions and out-of-band filesystem edits do not participate in this
 protocol. After such changes, an authorized administrator can POST
 `{"force":true}` to `/api/v1/cas/admin/libraries/<library-id>/storage` to remeasure.
 The endpoint requires `library:sources:read` and resolves only configured roots.
-Generation tracking is advisory: if its metadata cannot be written (for example on
-a full filesystem), the CLI warns but still permits the underlying operation,
-particularly cleanup. Managed server operations also advance database revisions;
-after a standalone tracking failure, force a measurement before trusting a cached
-size. An unreadable marker always disables cache reuse.
+If the CLI cannot publish the active generation, it stops before mutation.
+After a crash, a statistics request can restore an idle marker only after
+acquiring the pool's writer lock. Unreadable markers disable cache reuse.
+
+## Removing a source and returning to vanilla Drop
+
+Back up PostgreSQL, configuration, client installations and storage together.
+Stop new writes and wait for maintenance and ingestion to finish. Resolve any
+staged archives by completing or explicitly cancelling the uploads. Keep a
+separate copy of any saves, settings and local modifications before uninstalling
+CAS games with the CAS-aware client.
+
+Removing a source in Library Sources detaches the public library and game rows
+and removes their CAS catalog metadata, including track assignments, launch
+settings and cached measurements. It preserves pool files, even when another
+source points to the same directory. Reattaching the directory alone cannot
+recover shared game assignments. Restore the matching database backup to
+recover them. Old orphan rows from before ownership enforcement are retained
+for manual recovery.
+
+Before starting vanilla Drop, remove all CAS sources with the CAS-aware server.
+Check that the following query returns no rows.
+
+```sql
+SELECT id, name FROM "Library"
+WHERE backend::text IN ('ContentAddressableStorage', 'SharedContentAddressableStorage');
+```
+
+Vanilla Prisma cannot decode those backend values. Removing the isolated
+schema alone will not help. Leave unused enum values and dormant CAS tables
+in place. Run the normal vanilla migration and startup procedure, then check
+the remaining libraries and installed games. There is no automatic conversion
+of snapshots to vanilla versions.

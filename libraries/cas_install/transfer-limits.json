@@ -1,0 +1,8 @@
+{
+  "tree_json_bytes": 268435456,
+  "recipe_json_bytes": 16777216,
+  "recipe_batch_json_bytes": 134217728,
+  "object_batch_wire_bytes": 134217728,
+  "client_batch_raw_bytes": 33554432,
+  "server_resource_index_bytes": 268435456
+}

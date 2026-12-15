@@ -548,7 +548,14 @@ function deleteSource(index: number) {
     ModalType.Confirmation,
     {
       title: t("library.admin.sources.deleteTitle"),
-      description: t("library.admin.sources.deleteDesc", [source.name]),
+      description:
+        t("library.admin.sources.deleteDesc", [source.name]) +
+        ([
+          "ContentAddressableStorage",
+          "SharedContentAddressableStorage",
+        ].includes(source.backend)
+          ? " Snapshot assignments, tracks, tags and launch settings will be removed. Pool files will stay on disk. Finish or cancel staged uploads first."
+          : ""),
       buttonText: t("library.admin.sources.deleteButton"),
     },
     async (event, close) => {

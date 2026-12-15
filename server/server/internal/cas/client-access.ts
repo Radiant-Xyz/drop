@@ -25,6 +25,7 @@ export async function authorizeCasGame(
 let cached:
   | { key: string; value: ReturnType<typeof collectCasResourceClosure> }
   | undefined;
+let building: Promise<unknown> | undefined;
 export async function authorizeCasResources(
   gameId: string,
   kind: "trees" | "recipes" | "objects",
@@ -38,12 +39,17 @@ export async function authorizeCasResources(
   }
   const dir = await resolveGameCasDir(gameId);
   const generation = await libraryStorageBasis(dir, true, false);
-  if (!generation.stable)
+  if (!generation.readable)
     throw createError({
       statusCode: 503,
       message: "CAS maintenance is running; retry shortly",
     });
   const key = JSON.stringify([gameId, dir, generation.basis, trees]);
+  // A cache miss for another game must not start another large closure in
+  // parallel. Same-generation consumers share the existing promise.
+  while (cached?.key !== key && building) {
+    await building.catch(() => {});
+  }
   if (cached?.key !== key) {
     const value = collectCasResourceClosure(trees, async (kind, hash) =>
       JSON.parse(
@@ -56,7 +62,7 @@ export async function authorizeCasResources(
     );
     const stableValue = value.then(async (closure) => {
       const after = await libraryStorageBasis(dir, true, false);
-      if (!after.stable || after.basis !== generation.basis)
+      if (!after.readable || after.basis !== generation.basis)
         throw createError({
           statusCode: 503,
           message: "CAS changed during authorization; retry shortly",
@@ -65,6 +71,15 @@ export async function authorizeCasResources(
     });
     const entry = { key, value: stableValue };
     cached = entry;
+    building = stableValue;
+    void stableValue.then(
+      () => {
+        if (building === stableValue) building = undefined;
+      },
+      () => {
+        if (building === stableValue) building = undefined;
+      },
+    );
     void stableValue.catch(() => {
       if (cached === entry) cached = undefined;
     });

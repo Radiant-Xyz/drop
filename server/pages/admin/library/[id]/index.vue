@@ -187,25 +187,27 @@ enum GameEditorMode {
 
 const isCasGame = computed(() => (game.value.versions?.length ?? 0) === 0);
 
-const components = computed((): Record<string, { editor: Component; icon: Component }> => {
-  const map: Record<string, { editor: Component; icon: Component }> = {
-    [GameEditorMode.Metadata]: {
-      editor: GameEditorMetadata,
-      icon: DocumentIcon,
-    },
-    [GameEditorMode.Versions]: {
-      editor: GameEditorVersion,
-      icon: ServerStackIcon,
-    },
-  };
-  if (isCasGame.value) {
-    map[GameEditorMode.Launch] = {
-      editor: GameEditorCasLaunch,
-      icon: RocketLaunchIcon,
+const components = computed(
+  (): Record<string, { editor: Component; icon: Component }> => {
+    const map: Record<string, { editor: Component; icon: Component }> = {
+      [GameEditorMode.Metadata]: {
+        editor: GameEditorMetadata,
+        icon: DocumentIcon,
+      },
+      [GameEditorMode.Versions]: {
+        editor: GameEditorVersion,
+        icon: ServerStackIcon,
+      },
     };
-  }
-  return map;
-});
+    if (isCasGame.value) {
+      map[GameEditorMode.Launch] = {
+        editor: GameEditorCasLaunch,
+        icon: RocketLaunchIcon,
+      };
+    }
+    return map;
+  },
+);
 
 const { data: launchConfig, refresh: refreshLaunchConfig } = await useFetch(
   `/api/v1/cas/admin/games/${encodeURIComponent(gameId)}/launches`,

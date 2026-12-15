@@ -309,7 +309,7 @@ where
                             break;
                         }
                         let (ref obj_hash, is_required) = all_objects[idx];
-                        if let Err(err) = store.get_object(obj_hash) {
+                        if let Err(err) = store.verify_object(obj_hash) {
                             let prefix = if is_required {
                                 "object"
                             } else {
@@ -318,7 +318,7 @@ where
                             local_errs.push(format!("{prefix} {obj_hash}: {err}"));
                         }
                         let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                        if done % 1024 == 0 || done == obj_total {
+                        if done.is_multiple_of(1024) || done == obj_total {
                             if let Ok(mut cb) = progress_cb.lock() {
                                 cb("objects", done, obj_total);
                             }
@@ -822,7 +822,7 @@ where
         {
             if let Ok(delta_bytes) = encode_zstd_patch(&root_bytes, &target_bytes, cfg.zstd_level) {
                 if (delta_bytes.len() as f64) < (target_bytes.len() as f64) * 0.75 {
-                    let verified = decode_zstd_patch(&root_bytes, &delta_bytes)?;
+                    let verified = decode_zstd_patch(&root_bytes, &delta_bytes, target_rec.size)?;
                     if verified.len() as u64 == target_rec.size
                         && blake3_hex(&verified) == target_rec.file_hash
                     {
@@ -833,7 +833,7 @@ where
                             let updated = FileRecipeRecord {
                                 file_hash: target_rec.file_hash.clone(),
                                 size: target_rec.size,
-                                sketch: target_rec.sketch.clone(),
+                                sketch: target_rec.sketch,
                                 recipe: FileRecipe::Delta {
                                     algo: DeltaAlgo::ZstdPatch,
                                     base_file_hash: root_hash.clone(),
@@ -861,7 +861,7 @@ where
                 let updated = FileRecipeRecord {
                     file_hash: target_rec.file_hash.clone(),
                     size: target_rec.size,
-                    sketch: target_rec.sketch.clone(),
+                    sketch: target_rec.sketch,
                     recipe: FileRecipe::Whole {
                         object: stored.hash,
                         stored_size: stored.stored_size,
@@ -957,7 +957,7 @@ where
             if savings >= cfg.min_savings_bytes
                 && (new_size as f64) < (current_stored as f64) * cfg.min_savings_ratio
             {
-                let verified = decode_zstd_patch(&base_bytes, &delta_bytes)?;
+                let verified = decode_zstd_patch(&base_bytes, &delta_bytes, target_rec.size)?;
                 if verified.len() as u64 == target_rec.size
                     && blake3_hex(&verified) == target_rec.file_hash
                 {
@@ -969,7 +969,7 @@ where
                         let updated = FileRecipeRecord {
                             file_hash: target_rec.file_hash.clone(),
                             size: target_rec.size,
-                            sketch: target_rec.sketch.clone(),
+                            sketch: target_rec.sketch,
                             recipe: FileRecipe::Delta {
                                 algo: DeltaAlgo::ZstdPatch,
                                 base_file_hash: base_hash.clone(),

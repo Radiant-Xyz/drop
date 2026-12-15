@@ -6,8 +6,8 @@ use droplet_types::{DeltaAlgo, FileRecipe, FileRecipeRecord};
 use tempfile::TempDir;
 
 use crate::cas::{
-    IngestConfig, LocalCasStore, cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot,
-    normalize_rel_path, probe_compression, rebuild_refs_from_trees,
+    cas_stats, checkout_or_patch, fsck, gc, ingest_snapshot, normalize_rel_path, probe_compression,
+    rebuild_refs_from_trees, IngestConfig, LocalCasStore,
 };
 
 #[test]
@@ -75,9 +75,20 @@ fn checkout_refuses_a_directory_symlink_without_modifying_external_data() {
     fs::write(source.join("nested/config.ini"), b"new default").unwrap();
     fs::write(outside.join("config.ini"), b"external player data").unwrap();
     std::os::unix::fs::symlink(&outside, install.join("nested")).unwrap();
-    let (tree, _) = ingest_snapshot(&store, &source, &IngestConfig::default(), None, &[], |_, _, _| {}).unwrap();
+    let (tree, _) = ingest_snapshot(
+        &store,
+        &source,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {},
+    )
+    .unwrap();
     assert!(checkout_or_patch(&store, &tree, &install, |_, _, _| {}).is_err());
-    assert_eq!(fs::read(outside.join("config.ini")).unwrap(), b"external player data");
+    assert_eq!(
+        fs::read(outside.join("config.ini")).unwrap(),
+        b"external player data"
+    );
     assert!(!install.join(".drop-cas-tree.json").exists());
 }
 
@@ -87,12 +98,21 @@ fn zip_refuses_duplicate_normalized_paths_before_publishing() {
     let archive = temp.path().join("duplicate.zip");
     let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
     for name in ["game.bin", "./game.bin"] {
-        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
         zip.write_all(b"fixture").unwrap();
     }
     zip.finish().unwrap();
     let store = LocalCasStore::open(temp.path().join("store")).unwrap();
-    assert!(ingest_snapshot(&store, &archive, &IngestConfig::default(), None, &[], |_, _, _| {}).is_err());
+    assert!(ingest_snapshot(
+        &store,
+        &archive,
+        &IngestConfig::default(),
+        None,
+        &[],
+        |_, _, _| {}
+    )
+    .is_err());
     assert!(store.load_refs().unwrap().snapshots.is_empty());
 }
 
@@ -1088,7 +1108,8 @@ fn decode_archive_fixture(source: &str) -> Vec<u8> {
 #[test]
 fn rust_readers_ingest_encrypted_headers_and_volumes_without_publishing_bad_passwords() {
     use crate::cas::ingest_snapshot_with_password;
-    let cases: &[(&str, &[(&str, &str)], &[u8], usize, u64)] = &[
+    type ArchiveCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [u8], usize, u64);
+    let cases: &[ArchiveCase<'_>] = &[
         (
             "7z",
             &[("solid.7z", include_str!("fixtures/solid-encrypted.7z.uu"))],
@@ -1275,8 +1296,12 @@ fn rust_readers_preserve_split_encrypted_7z_and_reject_corruption() {
     corrupt[40] ^= 1;
     let path = tmp.path().join("corrupt.7z");
     fs::write(&path, &corrupt).unwrap();
-    super::archive::Prepared::open(&[path.clone()], super::archive::Format::SevenZip, Some(key))
-        .expect("payload corruption must remain readable at the metadata stage");
+    super::archive::Prepared::open(
+        std::slice::from_ref(&path),
+        super::archive::Format::SevenZip,
+        Some(key),
+    )
+    .expect("payload corruption must remain readable at the metadata stage");
     let bad = LocalCasStore::open(tmp.path().join("bad")).unwrap();
     assert!(ingest_snapshot_with_password(
         &bad,
@@ -1622,7 +1647,7 @@ fn snapshot_verification_follows_delta_bases_and_excludes_unrelated_corruption()
     recipe.size += 1;
     store.put_recipe(&recipe).unwrap();
     assert!(
-        !fsck_snapshots_with_progress(&store, true, &[tree.clone()], |_, _, _| {})
+        !fsck_snapshots_with_progress(&store, true, std::slice::from_ref(&tree), |_, _, _| {})
             .unwrap()
             .is_ok(),
         "deep verify checks reconstructed size"
@@ -1631,7 +1656,7 @@ fn snapshot_verification_follows_delta_bases_and_excludes_unrelated_corruption()
     store.put_recipe(&recipe).unwrap();
     fs::remove_file(store.object_path(&chunk.hash).unwrap()).unwrap();
     assert!(
-        !fsck_snapshots_with_progress(&store, false, &[tree.clone()], |_, _, _| {})
+        !fsck_snapshots_with_progress(&store, false, std::slice::from_ref(&tree), |_, _, _| {})
             .unwrap()
             .is_ok(),
         "missing required shared base object must fail"

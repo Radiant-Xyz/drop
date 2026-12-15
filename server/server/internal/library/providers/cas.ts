@@ -10,9 +10,9 @@ export const CasProviderConfig = type({
   baseDir: "string",
 });
 
-export class CasLibraryProvider
-  implements LibraryProvider<typeof CasProviderConfig.infer>
-{
+export class CasLibraryProvider implements LibraryProvider<
+  typeof CasProviderConfig.infer
+> {
   private config: typeof CasProviderConfig.infer;
   private myId: string;
   private backend: LibraryBackend;
@@ -24,7 +24,9 @@ export class CasLibraryProvider
   ) {
     const config = CasProviderConfig(rawConfig);
     if (config instanceof ArkErrors) {
-      throw new Error(`Failed to create CAS library provider: ${config.summary}`);
+      throw new Error(
+        `Failed to create CAS library provider: ${config.summary}`,
+      );
     }
 
     this.myId = id;
