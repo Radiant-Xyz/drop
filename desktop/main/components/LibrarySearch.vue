@@ -223,6 +223,24 @@ type FetchLibraryResponse = {
   missing: Game[];
 };
 
+const FOCUS_STALE_MS = 60_000;
+const PERIODIC_REFRESH_MS = 5 * 60_000;
+let lastFetchedAt = 0;
+let refreshInFlight = false;
+
+async function silentRefreshIfStale(minAgeMs: number) {
+  if (refreshInFlight || document.hidden) return;
+  if (Date.now() - lastFetchedAt < minAgeMs) return;
+  refreshInFlight = true;
+  try {
+    await calculateGamesLogic(false, true);
+  } catch (e) {
+    console.warn("Background library refresh skipped:", e);
+  } finally {
+    refreshInFlight = false;
+  }
+}
+
 async function calculateGamesLogic(clearAll = false, forceRefresh = false) {
   if (clearAll) {
     collections.value = [];
@@ -233,6 +251,7 @@ async function calculateGamesLogic(clearAll = false, forceRefresh = false) {
   const library = await invoke<FetchLibraryResponse>("fetch_library", {
     hardRefresh: forceRefresh,
   });
+  lastFetchedAt = Date.now();
   const allGames = [
     ...library.library,
     ...library.collections
@@ -244,7 +263,12 @@ async function calculateGamesLogic(clearAll = false, forceRefresh = false) {
   ].filter((v, i, a) => a.indexOf(v) === i);
 
   for (const game of allGames) {
-    if (games[game.id]) continue;
+    if (games[game.id]) {
+      if (forceRefresh) {
+        Object.assign(games[game.id].game, game);
+      }
+      continue;
+    }
     games[game.id] = await useGame(game.id);
   }
 
@@ -345,6 +369,30 @@ listen("update_library", async (event) => {
   if (oldNavigation !== currentNavigation.value) {
     router.push("/library");
   }
+});
+
+const onWindowFocus = () => {
+  void silentRefreshIfStale(FOCUS_STALE_MS);
+};
+const onVisibilityChange = () => {
+  if (!document.hidden) {
+    void silentRefreshIfStale(FOCUS_STALE_MS);
+  }
+};
+let periodicRefreshTimer: ReturnType<typeof setInterval> | undefined;
+
+onMounted(() => {
+  window.addEventListener("focus", onWindowFocus);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  periodicRefreshTimer = setInterval(() => {
+    void silentRefreshIfStale(PERIODIC_REFRESH_MS);
+  }, PERIODIC_REFRESH_MS);
+});
+
+onUnmounted(() => {
+  window.removeEventListener("focus", onWindowFocus);
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+  if (periodicRefreshTimer) clearInterval(periodicRefreshTimer);
 });
 </script>
 

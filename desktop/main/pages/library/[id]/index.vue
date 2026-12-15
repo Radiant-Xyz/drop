@@ -904,6 +904,8 @@ const casInfo = ref<CasGameInfo | null>(null);
 const casState = ref<CasGameStateResponse | null>(null);
 const selectedCasOptionIdx = ref(0);
 let unlistenCasState: UnlistenFn | null = null;
+let unlistenVersionAvailable: UnlistenFn | null = null;
+let unlistenGameUpdated: UnlistenFn | null = null;
 
 async function loadCasData() {
   try {
@@ -928,10 +930,28 @@ onMounted(async () => {
       casState.value = event.payload;
     },
   );
+  unlistenVersionAvailable = await listen<{ gameId: string }>(
+    "client_event/version_available",
+    (event) => {
+      if (event.payload?.gameId === game.id) {
+        void loadCasData();
+      }
+    },
+  );
+  unlistenGameUpdated = await listen<{ gameId: string }>(
+    "client_event/game_updated",
+    (event) => {
+      if (event.payload?.gameId === game.id) {
+        void Promise.all([refreshGame(game.id), loadCasData()]);
+      }
+    },
+  );
 });
 
 onUnmounted(() => {
   if (unlistenCasState) unlistenCasState();
+  if (unlistenVersionAvailable) unlistenVersionAvailable();
+  if (unlistenGameUpdated) unlistenGameUpdated();
 });
 
 const isCasGame = computed(
@@ -1035,9 +1055,9 @@ const effectiveStatus = computed<GameStatus>(() => {
   return { type: "Remote" };
 });
 
-const bannerUrl = await useObject(game.mBannerObjectId);
+const bannerUrl = computed(() => useObject(game.mBannerObjectId));
 
-const htmlDescription = micromark(game.mDescription);
+const htmlDescription = computed(() => micromark(game.mDescription));
 
 function formatPlaytime(seconds: number): string {
   return `${(seconds / 3600).toFixed(1)}h`;
