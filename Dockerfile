@@ -42,7 +42,7 @@ RUN cargo build --locked --release --manifest-path ./torrential/Cargo.toml \
 ### CAS ENGINE REGRESSION TESTS (explicit CI target; not part of runtime)
 FROM rust-build AS cas-tests
 RUN cargo test --locked --manifest-path ./libraries/cas_install/Cargo.toml \
-    && cargo test --locked --manifest-path ./libraries/droplet/Cargo.toml --lib \
+    && cargo test --locked --manifest-path ./libraries/droplet/Cargo.toml --all-features --lib \
     && cargo test --locked --manifest-path ./cli/Cargo.toml
 
 ### BUILD APP

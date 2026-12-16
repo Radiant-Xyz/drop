@@ -6,8 +6,28 @@ version = "0.16.3"
 license = "AGPL-3.0-only"
 description = "Droplet is a `napi.rs` Rust/Node.js package full of high-performance and low-level utils for Drop"
 
+[features]
+default = []
+cas = [
+    "dep:cas-install",
+    "dep:blake3",
+    "dep:fastcdc",
+    "dep:zstd",
+    "dep:zip",
+    "dep:rars",
+    "dep:sevenz-rust2",
+    "dep:tar",
+    "dep:flate2",
+    "dep:bzip2",
+    "dep:lzma-rust2",
+    "dep:walkdir",
+    "dep:tempfile",
+    "dep:libc",
+    "dep:windows-sys",
+]
+
 [dependencies]
-cas-install = { path = "../cas_install" }
+cas-install = { path = "../cas_install", optional = true }
 droplet_types = { path = "../droplet_types" }
 hex = "0.4.3"
 time = "0.3.41"
@@ -34,22 +54,22 @@ getrandom = "0.3.4"
 libarchive-drop = { version = "*", path = "../libarchive" }
 speedometer = "0.2.2"
 test-generator = "0.3.1"
-blake3 = "1.8"
-fastcdc = "3.2"
-zstd = "0.13"
-zip = { version = "9.9", default-features = false, features = ["deflate-flate2", "aes-crypto"] }
-rars = { version = "0.13.3", default-features = false, features = ["encryption"] }
-sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }
-tar = "0.4.46"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-bzip2 = "0.6"
-lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
-walkdir = "2.5"
-tempfile = "3.27"
-libc = "0.2"
+blake3 = { version = "1.8", optional = true }
+fastcdc = { version = "3.2", optional = true }
+zstd = { version = "0.13", optional = true }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2", "aes-crypto"], optional = true }
+rars = { version = "0.13.3", default-features = false, features = ["encryption"], optional = true }
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"], optional = true }
+tar = { version = "0.4.46", optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+bzip2 = { version = "0.6", optional = true }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"], optional = true }
+walkdir = { version = "2.5", optional = true }
+tempfile = { version = "3.27", optional = true }
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"], optional = true }
 
 [dependencies.x509-parser]
 version = "0.17.0"
