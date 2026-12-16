@@ -192,7 +192,8 @@
     "servers": "Servers",
     "srLoading": "Loading…",
     "tags": "Tags",
-    "today": "Today"
+    "today": "Today",
+    "typeToConfirm": "Type {name} to confirm"
   },
   "drop": {
     "desc": "An open-source game distribution platform built for speed, flexibility and beauty.",
@@ -553,13 +554,13 @@
       "offlineTitle": "Game offline",
       "openEditor": "Open in Editor {arrow}",
       "openStore": "Open in Store",
+      "removeGameButton": "Remove game",
+      "removeGameDesc": "Removing \"{0}\" permanently deletes its Drop catalog entry, including versions, metadata, store description, images, tags, and launch settings. Any game files stored on disk in folder-backed libraries will stay untouched.",
+      "removeGameTitle": "Remove game from Drop?",
       "shortDesc": "Short Description",
       "sources": {
         "create": "Create source",
         "createDesc": "Drop will use this source to access your game library, and make them available.",
-        "deleteButton": "Delete source",
-        "deleteDesc": "Deleting \"{0}\" will cascade delete the library, all of its games, all of their versions, and all of their metadata. This action cannot be undone.",
-        "deleteTitle": "Delete library source?",
         "desc": "Configure your library sources, where Drop will look for new games and versions to import.",
         "documentationLink": "Documentation {arrow}",
         "edit": "Edit source",
@@ -574,6 +575,9 @@
         "link": "Sources {arrow}",
         "nameDesc": "The name of your source, for reference.",
         "namePlaceholder": "My New Source",
+        "removeButton": "Remove source",
+        "removeDesc": "Removing \"{0}\" permanently deletes the library from Drop along with all of its games, versions, metadata, store descriptions, images, tags, and launch settings. Any game files stored on disk will stay untouched.",
+        "removeTitle": "Remove library source?",
         "sources": "Library Sources",
         "totalSpace": "Total space",
         "typeDesc": "The type of your source. Changes the required options.",

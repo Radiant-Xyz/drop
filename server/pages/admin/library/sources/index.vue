@@ -198,6 +198,28 @@
         </button>
       </template>
     </ModalTemplate>
+
+    <ModalConfirmTypedDelete
+      :model-value="!!pendingRemoveSource"
+      :title="$t('library.admin.sources.removeTitle')"
+      :expected-text="pendingRemoveSource?.name ?? ''"
+      :confirm-label="$t('library.admin.sources.removeButton')"
+      :loading="removeSourceLoading"
+      :error="removeSourceError"
+      @update:model-value="
+        (open) => {
+          if (!open) pendingRemoveSource = undefined;
+        }
+      "
+      @confirm="confirmRemoveSource"
+    >
+      <p v-if="pendingRemoveSource">
+        {{ $t("library.admin.sources.removeDesc", [pendingRemoveSource.name]) }}
+      </p>
+      <p class="font-semibold text-red-400">
+        {{ $t("common.cannotUndo") }}
+      </p>
+    </ModalConfirmTypedDelete>
   </div>
 </template>
 
@@ -347,45 +369,42 @@ function edit(index: number) {
   actionSourceOpen.value = true;
 }
 
+const pendingRemoveSource = ref<WorkingLibrarySource | undefined>();
+const removeSourceLoading = ref(false);
+const removeSourceError = ref<string | undefined>();
+
 function deleteSource(index: number) {
   const source = sources.value[index];
   if (!source) return;
 
-  createModal(
-    ModalType.Confirmation,
-    {
-      title: t("library.admin.sources.deleteTitle"),
-      description: t("library.admin.sources.deleteDesc", [source.name]),
-      buttonText: t("library.admin.sources.deleteButton"),
-    },
-    async (event, close) => {
-      if (event !== "confirm") return close();
+  removeSourceError.value = undefined;
+  pendingRemoveSource.value = source;
+}
 
-      try {
-        await $dropFetch("/api/v1/admin/library/sources", {
-          method: "DELETE",
-          body: { id: source.id },
-          headers,
-        });
-      } catch (e) {
-        createModal(
-          ModalType.Notification,
-          {
-            title: t("errors.library.source.delete.title"),
-            description: t("errors.library.source.delete.desc", [
-              // @ts-expect-error attempt to display statusMessage on error
-              e?.statusMessage ?? t("errors.unknown"),
-            ]),
-          },
-          (_, c) => c(),
-        );
-        return close();
-      }
+async function confirmRemoveSource() {
+  const source = pendingRemoveSource.value;
+  if (!source || removeSourceLoading.value) return;
 
-      const currentIndex = sources.value.findIndex((s) => s.id === source.id);
-      if (currentIndex !== -1) sources.value.splice(currentIndex, 1);
-      close();
-    },
-  );
+  removeSourceLoading.value = true;
+  removeSourceError.value = undefined;
+
+  try {
+    await $dropFetch("/api/v1/admin/library/sources", {
+      method: "DELETE",
+      body: { id: source.id },
+      headers,
+    });
+
+    const currentIndex = sources.value.findIndex((s) => s.id === source.id);
+    if (currentIndex !== -1) sources.value.splice(currentIndex, 1);
+    pendingRemoveSource.value = undefined;
+  } catch (e) {
+    removeSourceError.value = t("errors.library.source.delete.desc", [
+      // @ts-expect-error attempt to display statusMessage on error
+      e?.data?.message ?? e?.statusMessage ?? t("errors.unknown"),
+    ]);
+  } finally {
+    removeSourceLoading.value = false;
+  }
 }
 </script>
