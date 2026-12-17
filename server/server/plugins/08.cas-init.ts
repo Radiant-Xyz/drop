@@ -2,6 +2,7 @@ import {
   ensureCasSchema,
   recoverInterruptedCasIngests,
 } from "../internal/cas/db";
+import { resumePendingCasLibraryDeletions } from "../internal/cas/library-deletion";
 import {
   resolveGameCasLocation,
   withCasStoreMutation,
@@ -18,6 +19,7 @@ export default defineNitroPlugin(async (nitro) => {
       const { storeDir } = await resolveGameCasLocation(gameId);
       await withCasStoreMutation(storeDir, recover, true);
     });
+    await resumePendingCasLibraryDeletions();
     // Staged archives are never auto-deleted unless explicitly opted in via DROP_CAS_STAGING_TTL_HOURS > 0.
     const rawTtl = process.env.DROP_CAS_STAGING_TTL_HOURS;
     const ttlHours = rawTtl ? Number(rawTtl) : 0;

@@ -1150,3 +1150,73 @@ export async function casStoreRevision(
   );
   return rows[0]?.revision ?? "0";
 }
+
+export interface PendingCasLibraryDeletionRow {
+  id: string;
+  library_id: string;
+  library_name: string;
+  base_dir: string;
+  scope: "shared" | "per-game";
+  game_ids: string[];
+  created_at: Date;
+}
+
+export async function insertPendingCasLibraryDeletion(
+  input: Omit<PendingCasLibraryDeletionRow, "created_at">,
+  tx: Pick<Prisma.TransactionClient, "$executeRawUnsafe">,
+): Promise<void> {
+  await ensureCasSchema();
+  await tx.$executeRawUnsafe(
+    `INSERT INTO drop_cas.pending_library_deletions
+       (id, library_id, library_name, base_dir, scope, game_ids)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+    input.id,
+    input.library_id,
+    input.library_name,
+    input.base_dir,
+    input.scope,
+    JSON.stringify(input.game_ids),
+  );
+}
+
+export async function listPendingCasLibraryDeletions(
+  client: Pick<Prisma.TransactionClient, "$queryRawUnsafe"> = prisma,
+): Promise<PendingCasLibraryDeletionRow[]> {
+  await ensureCasSchema();
+  const rows = await client.$queryRawUnsafe<
+    Array<{
+      id: string;
+      library_id: string;
+      library_name: string;
+      base_dir: string;
+      scope: string;
+      game_ids: unknown;
+      created_at: Date;
+    }>
+  >(
+    `SELECT id, library_id, library_name, base_dir, scope, game_ids, created_at
+     FROM drop_cas.pending_library_deletions
+     ORDER BY created_at ASC`,
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    library_id: row.library_id,
+    library_name: row.library_name,
+    base_dir: row.base_dir,
+    scope: row.scope === "shared" ? "shared" : "per-game",
+    game_ids: Array.isArray(row.game_ids)
+      ? row.game_ids.filter((id): id is string => typeof id === "string")
+      : [],
+    created_at: row.created_at,
+  }));
+}
+
+export async function deletePendingCasLibraryDeletion(
+  id: string,
+): Promise<void> {
+  await ensureCasSchema();
+  await prisma.$executeRawUnsafe(
+    `DELETE FROM drop_cas.pending_library_deletions WHERE id = $1`,
+    id,
+  );
+}

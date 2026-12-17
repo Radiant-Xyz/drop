@@ -38,6 +38,9 @@ export const taskGroups = {
   "cas:repack": {
     concurrency: false,
   },
+  "cas:delete-library": {
+    concurrency: true,
+  },
 } as const;
 
 export type TaskGroup = keyof typeof taskGroups;

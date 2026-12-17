@@ -1,6 +1,7 @@
 import { libraryStorageBasis } from "./library-storage-cache";
 import { casStoreRefName } from "~/utils/cas-store-ref";
 import { physicalStoreIdentity } from "./store-identity";
+import { removeCasStoreFiles, rmdirIfEmpty } from "./pool-removal";
 import { withUploadLock } from "~/utils/upload-lock";
 import { openCasWriterSession } from "./writer-session";
 import {
@@ -904,4 +905,21 @@ export async function deleteCasGameData(
     // Keep the reservation until the public game row is gone as well.
     await removeGame?.();
   });
+
+  if (
+    loc.scope === "per-game" &&
+    path.basename(loc.storeDir) === gameId &&
+    path.basename(path.dirname(loc.storeDir)) === "games"
+  ) {
+    const storePath = await canonicalStorePath(loc.storeDir);
+    const release = reserveCasStoreMutation(storePath);
+    if (release) {
+      try {
+        await removeCasStoreFiles(loc.storeDir);
+        await rmdirIfEmpty(path.dirname(loc.storeDir));
+      } finally {
+        release();
+      }
+    }
+  }
 }

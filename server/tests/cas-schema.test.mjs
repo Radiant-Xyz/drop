@@ -34,3 +34,31 @@ test("schema initialization rejects future schemas without running legacy DDL", 
     false,
   );
 });
+
+test("schema initialization applies v4 pending_library_deletions migration", async () => {
+  const statements = [];
+  const initialize = createCasSchemaInitializer({
+    $transaction: async (run) =>
+      run({
+        $executeRawUnsafe: async (sql) => statements.push(sql),
+        $queryRawUnsafe: async () => [
+          { version: 1 },
+          { version: 2 },
+          { version: 3 },
+        ],
+      }),
+  });
+  await initialize();
+  assert.ok(
+    statements.some((sql) =>
+      sql.includes("drop_cas.pending_library_deletions"),
+    ),
+  );
+  assert.ok(
+    statements.some((sql) =>
+      sql.includes(
+        "INSERT INTO drop_cas.schema_migrations (version) VALUES (4)",
+      ),
+    ),
+  );
+});

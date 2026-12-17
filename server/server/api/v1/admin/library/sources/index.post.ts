@@ -3,6 +3,11 @@ import { randomUUID } from "crypto";
 import { LibraryBackend } from "~/prisma/client/enums";
 import { readDropValidatedBody, throwingArktype } from "~/server/arktype";
 import aclManager from "~/server/internal/acls";
+import { listPendingCasLibraryDeletions } from "~/server/internal/cas/db";
+import {
+  extractLibraryBaseDir,
+  hasOverlappingLibraryBaseDir,
+} from "~/server/internal/cas/pool-removal";
 import prisma from "~/server/internal/db/database";
 import libraryManager from "~/server/internal/library";
 import { libraryConstructors } from "~/server/plugins/05.library-init";
@@ -31,6 +36,25 @@ export default defineEventHandler<{ body: typeof CreateLibrarySource.infer }>(
         statusCode: 400,
         statusMessage: "Invalid source backend.",
       });
+
+    const isCas =
+      backend === LibraryBackend.ContentAddressableStorage ||
+      backend === LibraryBackend.SharedContentAddressableStorage;
+    if (isCas) {
+      const baseDir = extractLibraryBaseDir(body.options);
+      if (baseDir) {
+        const pendingDirs = (await listPendingCasLibraryDeletions()).map(
+          (row) => row.base_dir,
+        );
+        if (await hasOverlappingLibraryBaseDir(baseDir, pendingDirs)) {
+          throw createError({
+            statusCode: 409,
+            statusMessage:
+              "CAS files in this directory are currently being deleted. Wait until deletion finishes before reusing it.",
+          });
+        }
+      }
+    }
 
     const constructor = libraryConstructors[backend];
 

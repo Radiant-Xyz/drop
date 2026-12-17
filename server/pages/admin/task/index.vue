@@ -319,6 +319,10 @@ const scheduledTasks: {
     name: "",
     description: "",
   },
+  "cas:delete-library": {
+    name: "",
+    description: "",
+  },
 };
 
 async function startTask(taskGroup: string) {

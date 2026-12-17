@@ -1,6 +1,12 @@
 import { type } from "arktype";
 import { readDropValidatedBody, throwingArktype } from "~/server/arktype";
 import aclManager from "~/server/internal/acls";
+import { LibraryBackend } from "~/prisma/client/enums";
+import { listPendingCasLibraryDeletions } from "~/server/internal/cas/db";
+import {
+  extractLibraryBaseDir,
+  hasOverlappingLibraryBaseDir,
+} from "~/server/internal/cas/pool-removal";
 import prisma from "~/server/internal/db/database";
 import libraryManager from "~/server/internal/library";
 import type { WorkingLibrarySource } from "~/server/api/v1/admin/library/sources/index.get";
@@ -28,6 +34,25 @@ export default defineEventHandler<{ body: typeof UpdateLibrarySource.infer }>(
         statusCode: 400,
         statusMessage: "Library source not found",
       });
+
+    if (
+      source.backend === LibraryBackend.ContentAddressableStorage ||
+      source.backend === LibraryBackend.SharedContentAddressableStorage
+    ) {
+      const baseDir = extractLibraryBaseDir(body.options);
+      if (baseDir) {
+        const pendingDirs = (await listPendingCasLibraryDeletions()).map(
+          (row) => row.base_dir,
+        );
+        if (await hasOverlappingLibraryBaseDir(baseDir, pendingDirs)) {
+          throw createError({
+            statusCode: 409,
+            statusMessage:
+              "CAS files in this directory are currently being deleted. Wait until deletion finishes before reusing it.",
+          });
+        }
+      }
+    }
 
     const constructor = libraryConstructors[source.backend];
 

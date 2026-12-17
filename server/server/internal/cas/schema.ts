@@ -23,7 +23,7 @@ async function initializeCasSchema(
       const versions = await tx.$queryRawUnsafe<Array<{ version: number }>>(
         `SELECT version FROM drop_cas.schema_migrations ORDER BY version`,
       );
-      if (versions.some(({ version }) => version > 3))
+      if (versions.some(({ version }) => version > 4))
         throw new Error("CAS schema is newer than this server supports");
       if (!versions.some(({ version }) => version === 1)) {
         await migrateLegacyCasSchema(tx);
@@ -62,6 +62,24 @@ async function initializeCasSchema(
           FOREIGN KEY (library_id) REFERENCES public."Library"(id) ON DELETE CASCADE NOT VALID`);
         await tx.$executeRawUnsafe(
           `INSERT INTO drop_cas.schema_migrations (version) VALUES (3)`,
+        );
+      }
+      if (!versions.some(({ version }) => version === 4)) {
+        // Outbox table intentionally omits a foreign key to public."Library" so
+        // pending disk cleanups survive library row deletion and server restarts.
+        await tx.$executeRawUnsafe(`
+          CREATE TABLE IF NOT EXISTS drop_cas.pending_library_deletions (
+            id           TEXT PRIMARY KEY,
+            library_id   TEXT NOT NULL,
+            library_name TEXT NOT NULL,
+            base_dir     TEXT NOT NULL,
+            scope        TEXT NOT NULL,
+            game_ids     JSONB NOT NULL DEFAULT '[]'::jsonb,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+          )
+        `);
+        await tx.$executeRawUnsafe(
+          `INSERT INTO drop_cas.schema_migrations (version) VALUES (4)`,
         );
       }
     },
