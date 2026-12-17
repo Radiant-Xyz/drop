@@ -228,6 +228,8 @@ struct CasPendingDownload {
     ref_kind: String,
     ref_name: String,
     dest_dir: String,
+    #[serde(default)]
+    conflict_policy: cas_install::ConflictPolicy,
 }
 
 fn cas_pending_path() -> PathBuf {
@@ -267,6 +269,7 @@ pub fn resume_pending_cas_downloads(app_handle: AppHandle) {
             item.ref_kind,
             item.ref_name,
             PathBuf::from(item.dest_dir),
+            item.conflict_policy,
         ) {
             CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), format!("{error:#}"));
             emit_cas_game_state(&app_handle, &id);
@@ -614,6 +617,81 @@ pub fn get_cas_queue() -> Vec<CasQueueEntry> {
     current_cas_queue_entries()
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CasConflictCheckResult {
+    pub install_dir: String,
+    pub conflicts: Vec<cas_install::UpdateConflict>,
+}
+
+fn resolve_cas_dest_dir(
+    game_id: &str,
+    game_name: &str,
+    install_dir_index: Option<usize>,
+) -> Result<PathBuf> {
+    let installs = load_cas_installs()?;
+    if let Some(existing) = installs.get(game_id) {
+        return Ok(PathBuf::from(&existing.install_dir));
+    }
+    if let Some(pending) = load_cas_pending()?.get(game_id) {
+        return Ok(PathBuf::from(&pending.dest_dir));
+    }
+    let base_dirs = {
+        let lock = borrow_db_checked();
+        lock.applications.install_dirs.clone()
+    };
+    let idx = install_dir_index.unwrap_or(0);
+    let base = base_dirs.get(idx).ok_or_else(|| {
+        anyhow!("No install directory configured. Add one in Settings → Downloads.")
+    })?;
+    Ok(base.join(cas_install::install_directory_name(game_name, game_id)))
+}
+
+#[tauri::command]
+pub async fn check_cas_update_conflicts(
+    game_id: String,
+    game_name: String,
+    tree_hash: String,
+    install_dir_index: Option<usize>,
+) -> Result<CasConflictCheckResult, String> {
+    let dest_dir = resolve_cas_dest_dir(&game_id, &game_name, install_dir_index)
+        .map_err(|error| error.to_string())?;
+    if !dest_dir.exists() {
+        return Ok(CasConflictCheckResult {
+            install_dir: dest_dir.to_string_lossy().to_string(),
+            conflicts: Vec::new(),
+        });
+    }
+
+    let target_tree = fetch_tree(&game_id, &tree_hash)
+        .await
+        .map_err(|error| error.to_string())?;
+    cas_install::validate_tree(&target_tree).map_err(|error| error.to_string())?;
+
+    let install_dir = dest_dir.to_string_lossy().to_string();
+    let conflicts = tokio::task::spawn_blocking(
+        move || -> Result<Vec<cas_install::UpdateConflict>> {
+            let root = cas_install::Root::open(&dest_dir)?;
+            let installed_tree = cas_install::load_installed_tree(&root)?;
+            let installed_mtimes = cas_install::load_installed_mtimes(&root);
+            cas_install::detect_update_conflicts(
+                &root,
+                installed_tree.as_ref(),
+                &target_tree,
+                installed_mtimes.as_ref(),
+            )
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+
+    Ok(CasConflictCheckResult {
+        install_dir,
+        conflicts,
+    })
+}
+
 #[tauri::command]
 pub async fn start_cas_download(
     app_handle: AppHandle,
@@ -623,6 +701,7 @@ pub async fn start_cas_download(
     ref_kind: String,
     ref_name: String,
     install_dir_index: Option<usize>,
+    conflict_policy: Option<cas_install::ConflictPolicy>,
 ) -> Result<(), String> {
     {
         let guard = CAS_ACTIVE_DOWNLOADS
@@ -633,25 +712,8 @@ pub async fn start_cas_download(
         }
     }
 
-    let installs = load_cas_installs().map_err(|error| error.to_string())?;
-    let dest_dir = if let Some(existing) = installs.get(&game_id)
-    {
-        PathBuf::from(&existing.install_dir)
-    } else if let Some(pending) = load_cas_pending().map_err(|error| error.to_string())?.get(&game_id) {
-        PathBuf::from(&pending.dest_dir)
-    } else {
-        let base_dirs = {
-            let lock = borrow_db_checked();
-            lock.applications.install_dirs.clone()
-        };
-        let idx = install_dir_index.unwrap_or(0);
-        let base = base_dirs
-            .get(idx)
-            .ok_or_else(|| {
-                "No install directory configured. Add one in Settings → Downloads.".to_string()
-            })?;
-        base.join(cas_install::install_directory_name(&game_name, &game_id))
-    };
+    let dest_dir = resolve_cas_dest_dir(&game_id, &game_name, install_dir_index)
+        .map_err(|error| error.to_string())?;
 
     spawn_cas_download(
         app_handle,
@@ -661,7 +723,9 @@ pub async fn start_cas_download(
         ref_kind,
         ref_name,
         dest_dir,
-    ).map_err(|error| error.to_string())
+        conflict_policy.unwrap_or_default(),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn spawn_cas_download(
@@ -672,6 +736,7 @@ fn spawn_cas_download(
     ref_kind: String,
     ref_name: String,
     dest_dir: PathBuf,
+    conflict_policy: cas_install::ConflictPolicy,
 ) -> Result<()> {
     let processes = process::PROCESS_MANAGER.lock();
     if processes.is_game_running(&game_id) { bail!("Close the game before updating or changing tracks"); }
@@ -705,6 +770,7 @@ fn spawn_cas_download(
         record_cas_pending(CasPendingDownload {
             game_id: game_id.clone(), game_name, tree_hash: tree_hash.clone(),
             ref_kind: ref_kind.clone(), ref_name: ref_name.clone(), dest_dir: dest_str.clone(),
+            conflict_policy,
         })?;
         guard.insert(game_id.clone(), CasActiveDownload {
             cancel: cancel.clone(), entry: initial_entry, started_at: Instant::now(),
@@ -721,7 +787,7 @@ fn spawn_cas_download(
     drop(processes);
     tokio::spawn(async move {
         let result: Result<()> = async {
-            cas_patch_game_inner(&app_handle, &game_id, &tree_hash, &destination.root, Some(cancel.clone())).await?;
+            cas_patch_game_inner(&app_handle, &game_id, &tree_hash, &destination.root, Some(cancel.clone()), conflict_policy).await?;
             let rec = CasInstalledRecord {
                 install_dir: dest_str, tree_hash: tree_hash.clone(), ref_kind, ref_name,
                 updated_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -986,7 +1052,15 @@ pub async fn cas_patch_game(
         emit_cas_transient_status(&app_handle, &game_id, ApplicationTransientStatus::Updating { version_id: tree_hash.clone() });
         destination
     };
-    let result = cas_patch_game_inner(&app_handle, &game_id, &tree_hash, &destination.root, None).await;
+    let result = cas_patch_game_inner(
+        &app_handle,
+        &game_id,
+        &tree_hash,
+        &destination.root,
+        None,
+        cas_install::ConflictPolicy::Backup,
+    )
+    .await;
     clear_cas_transient(&game_id, false);
     restore_persisted_cas_status(&app_handle, &game_id);
     result.map_err(|error| error.to_string())
@@ -1395,6 +1469,7 @@ async fn cas_patch_game_inner(
     tree_hash: &str,
     filesys: &cas_install::Root,
     cancel: Option<Arc<AtomicBool>>,
+    conflict_policy: cas_install::ConflictPolicy,
 ) -> Result<CasPatchResult> {
     let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
     if is_cancelled() {
@@ -1915,6 +1990,7 @@ async fn cas_patch_game_inner(
     emit_cas_queue(app_handle, 0.0, 0.0);
 
     // Atomic swap into install_dir
+    let date_stamp = chrono::Local::now().format("%Y%m%d").to_string();
     for (staged_path, target_path, executable) in staged_swaps {
         if let Some(parent) = target_path.parent() {
             filesys.create_dir_all(parent)?;
@@ -1929,9 +2005,29 @@ async fn cas_patch_game_inner(
         let _ = executable;
 
         let relative = target_path.strip_prefix(dest_dir)?.to_str().context("Non-UTF-8 install path")?;
-        if cas_install::replace_file(&filesys, relative, &staged_path, installed_tree.as_ref())? {
-            stats.files_backed_up += 1;
-            log::info!("Preserved locally changed file in .drop-cas-backups: {relative}");
+        match cas_install::replace_file_with_policy(
+            filesys,
+            relative,
+            &staged_path,
+            installed_tree.as_ref(),
+            conflict_policy,
+            Some(&date_stamp),
+        )? {
+            cas_install::ReplaceOutcome::Replaced => {}
+            cas_install::ReplaceOutcome::BackedUp(_) => {
+                stats.files_backed_up += 1;
+                log::info!("Preserved locally changed file in .drop-cas-backups: {relative}");
+            }
+            cas_install::ReplaceOutcome::Renamed(sibling) => {
+                stats.files_backed_up += 1;
+                log::info!(
+                    "Renamed locally changed file {relative} -> {}",
+                    sibling.display()
+                );
+            }
+            cas_install::ReplaceOutcome::Overwritten => {
+                log::info!("Overwrote locally changed file per user choice: {relative}");
+            }
         }
     }
     stats.files_removed = cas_install::remove_obsolete(&filesys, installed_tree.as_ref(), &target_tree)?;
@@ -2022,5 +2118,19 @@ mod lifecycle_tests {
         let (finished, waiting) = tokio::sync::watch::channel(false);
         drop(finished);
         assert!(wait_for_cas_cleanup(Some(waiting)).await.is_err());
+    }
+
+    #[test]
+    fn pending_download_defaults_conflict_policy_when_omitted() {
+        let legacy_json = r#"{
+            "gameId": "game-1",
+            "gameName": "Test",
+            "treeHash": "abc",
+            "refKind": "track",
+            "refName": "stable",
+            "destDir": "/tmp/game"
+        }"#;
+        let parsed: CasPendingDownload = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.conflict_policy, cas_install::ConflictPolicy::Backup);
     }
 }

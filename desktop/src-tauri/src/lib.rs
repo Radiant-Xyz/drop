@@ -277,6 +277,7 @@ pub fn run() {
             cas_patch_game,
             get_cas_install_state,
             get_cas_queue,
+            check_cas_update_conflicts,
             start_cas_download,
             uninstall_cas_game,
             open_cas_install_dir,

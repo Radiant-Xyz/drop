@@ -100,10 +100,12 @@
               effectiveStatus.type === 'Installed' &&
               effectiveStatus.update_available
             "
-            class="transition-transform duration-300 hover:scale-105 active:scale-95 inline-flex gap-x-2 items-center rounded-md bg-blue-600 px-6 font-semibold text-white shadow-xl backdrop-blur-sm hover:bg-blue-700 uppercase font-display"
+            :disabled="casCheckingConflicts"
+            class="transition-transform duration-300 hover:scale-105 active:scale-95 disabled:opacity-60 disabled:cursor-wait inline-flex gap-x-2 items-center rounded-md bg-blue-600 px-6 font-semibold text-white shadow-xl backdrop-blur-sm hover:bg-blue-700 uppercase font-display"
             @click="() => (isCasGame ? updateCasTrack() : installFlow())"
           >
-            Update <ArrowDownTrayIcon class="size-5" />
+            {{ casCheckingConflicts ? "Checking..." : "Update" }}
+            <ArrowDownTrayIcon class="size-5" />
           </button>
           <NuxtLink
             class="transition-transform duration-300 hover:scale-105 active:scale-95 inline-flex items-center rounded-md bg-zinc-800/50 px-6 font-semibold text-white shadow-xl backdrop-blur-sm hover:bg-zinc-800/80 uppercase font-display"
@@ -830,6 +832,105 @@
     v-if="dependencyRequiredModal"
     v-model="dependencyRequiredModal"
   />
+
+  <ModalTemplate v-model="casConflictModalOpen" size-class="sm:max-w-xl">
+    <template #default v-if="casConflictPrompt">
+      <div class="sm:flex sm:items-start">
+        <div
+          class="mx-auto flex size-10 shrink-0 items-center justify-center rounded-full bg-amber-500/10 ring-1 ring-amber-500/30 sm:mx-0"
+        >
+          <ExclamationTriangleIcon
+            class="size-5 text-amber-400"
+            aria-hidden="true"
+          />
+        </div>
+        <div class="mt-3 w-full min-w-0 flex-1 text-center sm:ml-4 sm:mt-0 sm:text-left">
+          <h3
+            class="text-base font-semibold text-zinc-100 break-words [overflow-wrap:anywhere]"
+          >
+            Locally modified files in "{{ casConflictPrompt.gameName }}"
+          </h3>
+          <p class="mt-2 text-sm text-zinc-400">
+            These files on disk differ from the expected game files and will be
+            affected by this update:
+          </p>
+
+          <div
+            class="mt-3 max-h-48 overflow-y-auto rounded-md bg-zinc-950/60 p-2.5 text-left ring-1 ring-inset ring-zinc-800"
+          >
+            <ul class="space-y-1.5 text-xs font-mono text-zinc-200 select-text">
+              <li
+                v-for="conflict in visibleCasConflicts"
+                :key="conflict.path"
+                class="flex items-start justify-between gap-2"
+              >
+                <span class="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                  {{ conflict.path }}
+                </span>
+                <span
+                  :class="[
+                    conflict.kind === 'modified'
+                      ? 'bg-amber-500/10 text-amber-300 ring-amber-500/30'
+                      : 'bg-blue-500/10 text-blue-300 ring-blue-500/30',
+                    'shrink-0 rounded px-1.5 py-0.5 font-sans text-[10px] font-medium ring-1 ring-inset',
+                  ]"
+                >
+                  {{ conflict.kind === "modified" ? "Modified" : "Existing file" }}
+                </span>
+              </li>
+              <li
+                v-if="hiddenCasConflictCount > 0"
+                class="pt-1 font-sans text-zinc-400"
+              >
+                … and {{ hiddenCasConflictCount }} more
+              </li>
+            </ul>
+          </div>
+
+          <div
+            class="mt-3 rounded-md bg-zinc-950/40 px-3 py-2 text-left text-xs text-zinc-400 ring-1 ring-inset ring-zinc-800/80 space-y-1"
+          >
+            <p>
+              <span class="font-medium text-zinc-200">Rename &amp; update:</span>
+              keeps each file right beside the new one as
+              <code class="font-mono text-zinc-300">&lt;name&gt;.modified.YYYYMMDD</code>
+              (some games or anti-cheat may scan folders for extra files).
+            </p>
+            <p>
+              <span class="font-medium text-zinc-200">Overwrite:</span>
+              discards your local changes to these files and installs cleanly.
+            </p>
+          </div>
+        </div>
+      </div>
+    </template>
+    <template #buttons>
+      <LoadingButton
+        :loading="casConflictActionLoading === 'rename'"
+        :disabled="casConflictActionLoading !== null"
+        @click="() => confirmCasConflictPolicy('rename')"
+        class="w-full sm:w-fit"
+      >
+        Rename &amp; update
+      </LoadingButton>
+      <button
+        type="button"
+        :disabled="casConflictActionLoading !== null"
+        @click="() => confirmCasConflictPolicy('overwrite')"
+        class="mt-3 inline-flex w-full justify-center rounded-md bg-red-600/20 px-3 py-2 text-sm font-semibold text-red-200 shadow-sm ring-1 ring-inset ring-red-500/40 hover:bg-red-600/30 disabled:opacity-50 sm:mt-0 sm:w-auto"
+      >
+        {{ casConflictActionLoading === "overwrite" ? "Starting..." : "Overwrite" }}
+      </button>
+      <button
+        type="button"
+        :disabled="casConflictActionLoading !== null"
+        @click="() => { casConflictPrompt = null; }"
+        class="mt-3 inline-flex w-full justify-center rounded-md bg-zinc-800 px-3 py-2 text-sm font-semibold text-zinc-100 shadow-sm ring-1 ring-inset ring-zinc-700 hover:bg-zinc-900 disabled:opacity-50 sm:mt-0 sm:w-auto"
+      >
+        Cancel
+      </button>
+    </template>
+  </ModalTemplate>
 </template>
 
 <script setup lang="ts">
@@ -852,7 +953,10 @@ import {
   PlayIcon,
   InformationCircleIcon,
 } from "@heroicons/vue/20/solid";
-import { BuildingStorefrontIcon } from "@heroicons/vue/24/outline";
+import {
+  BuildingStorefrontIcon,
+  ExclamationTriangleIcon,
+} from "@heroicons/vue/24/outline";
 import {
   ArrowDownTrayIcon,
   CheckCircleIcon,
@@ -905,6 +1009,27 @@ interface CasSelectableVersion {
   refKind: "track" | "tag" | "snapshot";
   refName: string;
   isInstalled: boolean;
+}
+
+type CasConflictPolicy = "backup" | "rename" | "overwrite";
+
+interface CasUpdateConflict {
+  path: string;
+  kind: "modified" | "unowned";
+}
+
+interface CasConflictCheckResult {
+  installDir: string;
+  conflicts: CasUpdateConflict[];
+}
+
+interface CasConflictPrompt {
+  gameName: string;
+  treeHash: string;
+  refKind: string;
+  refName: string;
+  installDirIndex: number | null;
+  conflicts: CasUpdateConflict[];
 }
 
 const route = useRoute();
@@ -1108,20 +1233,128 @@ async function installFlow() {
   }
 }
 
+const casConflictPrompt = ref<CasConflictPrompt | null>(null);
+const casConflictActionLoading = ref<"rename" | "overwrite" | null>(null);
+const casCheckingConflicts = ref(false);
+const casConflictModalOpen = computed({
+  get: () => casConflictPrompt.value !== null,
+  set: (value: boolean) => {
+    if (!value && casConflictActionLoading.value === null) {
+      casConflictPrompt.value = null;
+    }
+  },
+});
+const maxVisibleCasConflicts = 200;
+const visibleCasConflicts = computed(
+  () => casConflictPrompt.value?.conflicts.slice(0, maxVisibleCasConflicts) ?? [],
+);
+const hiddenCasConflictCount = computed(() =>
+  Math.max(
+    0,
+    (casConflictPrompt.value?.conflicts.length ?? 0) - maxVisibleCasConflicts,
+  ),
+);
+
+async function requestCasDownload(params: {
+  treeHash: string;
+  refKind: string;
+  refName: string;
+  installDirIndex: number | null;
+}): Promise<boolean> {
+  casCheckingConflicts.value = true;
+  try {
+    const check = await invoke<CasConflictCheckResult>(
+      "check_cas_update_conflicts",
+      {
+        gameId: game.id,
+        gameName: game.mName,
+        treeHash: params.treeHash,
+        installDirIndex: params.installDirIndex,
+      },
+    );
+    if (check.conflicts.length > 0) {
+      casConflictPrompt.value = {
+        gameName: game.mName,
+        treeHash: params.treeHash,
+        refKind: params.refKind,
+        refName: params.refName,
+        installDirIndex: params.installDirIndex,
+        conflicts: check.conflicts,
+      };
+      return false;
+    }
+    await invoke("start_cas_download", {
+      gameId: game.id,
+      gameName: game.mName,
+      treeHash: params.treeHash,
+      refKind: params.refKind,
+      refName: params.refName,
+      installDirIndex: params.installDirIndex,
+      conflictPolicy: "rename" satisfies CasConflictPolicy,
+    });
+    return true;
+  } finally {
+    casCheckingConflicts.value = false;
+  }
+}
+
+async function confirmCasConflictPolicy(policy: "rename" | "overwrite") {
+  const prompt = casConflictPrompt.value;
+  if (!prompt || casConflictActionLoading.value !== null) return;
+  casConflictActionLoading.value = policy;
+  try {
+    await invoke("start_cas_download", {
+      gameId: game.id,
+      gameName: game.mName,
+      treeHash: prompt.treeHash,
+      refKind: prompt.refKind,
+      refName: prompt.refName,
+      installDirIndex: prompt.installDirIndex,
+      conflictPolicy: policy satisfies CasConflictPolicy,
+    });
+    casConflictPrompt.value = null;
+  } catch (e) {
+    casConflictPrompt.value = null;
+    createModal(
+      ModalType.Notification,
+      {
+        title: `Couldn't update "${game.mName}"`,
+        description: `Drop failed to start the update for "${game.mName}": ${e}`,
+        buttonText: "Close",
+      },
+      (e, c) => c(),
+    );
+  } finally {
+    casConflictActionLoading.value = null;
+  }
+}
+
 async function updateCasTrack() {
-  if (!casState.value?.installed || !casInfo.value) return;
+  if (!casState.value?.installed || !casInfo.value || casCheckingConflicts.value) {
+    return;
+  }
   const track = casInfo.value.tracks.find(
     (t) => t.name === casState.value!.installed!.refName,
   );
   if (!track) return;
-  await invoke("start_cas_download", {
-    gameId: game.id,
-    gameName: game.mName,
-    treeHash: track.headTreeHash,
-    refKind: "track",
-    refName: track.name,
-    installDirIndex: null,
-  });
+  try {
+    await requestCasDownload({
+      treeHash: track.headTreeHash,
+      refKind: "track",
+      refName: track.name,
+      installDirIndex: null,
+    });
+  } catch (e) {
+    createModal(
+      ModalType.Notification,
+      {
+        title: `Couldn't update "${game.mName}"`,
+        description: `Drop couldn't check local files before updating "${game.mName}": ${e}`,
+        buttonText: "Close",
+      },
+      (e, c) => c(),
+    );
+  }
 }
 
 const installLoading = ref(false);
@@ -1136,9 +1369,7 @@ async function install() {
     if (isCasGame.value) {
       const opt = casVersionOptions.value[selectedCasOptionIdx.value];
       if (!opt) throw new Error("Please select a version or track");
-      await invoke("start_cas_download", {
-        gameId: game.id,
-        gameName: game.mName,
+      await requestCasDownload({
         treeHash: opt.treeHash,
         refKind: opt.refKind,
         refName: opt.refName,

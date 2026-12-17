@@ -1,10 +1,14 @@
 //! File ownership and player-data preservation shared by CAS installers.
 use anyhow::{Context, Result, bail};
-use droplet_types::{CAS_TREE_FORMAT, TreeManifest};
+use droplet_types::{CAS_TREE_FORMAT, TreeFileEntry, TreeManifest};
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
-    io::{Read, Write},
+    collections::{HashMap, HashSet},
+    fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 mod bounded;
@@ -120,18 +124,244 @@ fn hash_reader(mut file: impl Read) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Back up locally changed or unowned data before replacing it. The content hash
-/// makes backups immutable and deduplicated across retries and track changes.
-pub fn replace_file(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictKind {
+    Modified,
+    Unowned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateConflict {
+    pub path: String,
+    pub kind: ConflictKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    #[default]
+    Backup,
+    Rename,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceOutcome {
+    Replaced,
+    BackedUp(PathBuf),
+    Renamed(PathBuf),
+    Overwritten,
+}
+
+fn format_utc_yyyymmdd(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Howard Hinnant's civil-from-days algorithm in UTC.
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}{m:02}{d:02}")
+}
+
+fn sanitize_date_stamp(date_stamp: Option<&str>) -> String {
+    if let Some(raw) = date_stamp
+        && !raw.is_empty()
+        && raw.len() <= 32
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return raw.to_string();
+    }
+    format_utc_yyyymmdd(SystemTime::now())
+}
+
+/// Detect files on disk inside `root` that would be overwritten by `target` and
+/// do not match either `target` itself or an unmodified file from `previous`.
+/// Uses `.drop-cas-mtimes.json` when available and falls back to parallel BLAKE3.
+pub fn detect_update_conflicts(
+    root: &Root,
+    previous: Option<&TreeManifest>,
+    target: &TreeManifest,
+    mtimes: Option<&InstalledMtimes>,
+) -> Result<Vec<UpdateConflict>> {
+    validate_tree(target)?;
+    let prev_by_path: HashMap<&str, &TreeFileEntry> = previous
+        .map(|tree| tree.files.iter().map(|f| (f.path.as_str(), f)).collect())
+        .unwrap_or_default();
+
+    let mut conflicts = Vec::new();
+    let mut needs_hash: Vec<(&TreeFileEntry, Option<&TreeFileEntry>, PathBuf)> = Vec::new();
+
+    for target_file in &target.files {
+        let file_path = root.path().join(&target_file.path);
+        let meta = match root.symlink_metadata(&file_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if mtimes.is_some_and(|m| {
+            m.matches_cap_metadata(
+                &target_file.path,
+                target_file.size,
+                &target_file.file_hash,
+                &meta,
+            )
+        }) {
+            continue;
+        }
+        let prev = prev_by_path.get(target_file.path.as_str()).copied();
+        if prev.is_some_and(|p| {
+            mtimes.is_some_and(|m| m.matches_cap_metadata(&p.path, p.size, &p.file_hash, &meta))
+        }) {
+            continue;
+        }
+        if meta.len() != target_file.size && prev.is_none_or(|p| meta.len() != p.size) {
+            conflicts.push(UpdateConflict {
+                path: target_file.path.clone(),
+                kind: if prev.is_some() {
+                    ConflictKind::Modified
+                } else {
+                    ConflictKind::Unowned
+                },
+            });
+            continue;
+        }
+        needs_hash.push((target_file, prev, file_path));
+    }
+
+    if !needs_hash.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(needs_hash.len());
+        let next_index = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+
+        let hashed_conflicts = std::thread::scope(|scope| -> Result<Vec<UpdateConflict>> {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| -> Result<Vec<UpdateConflict>> {
+                    let mut local = Vec::new();
+                    while !failed.load(Ordering::Relaxed) {
+                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                        if idx >= needs_hash.len() {
+                            break;
+                        }
+                        let (target_file, prev, file_path) = &needs_hash[idx];
+                        match root.hash_file(file_path) {
+                            Ok(hash) => {
+                                let matches_target = hash == target_file.file_hash;
+                                let matches_prev = prev.is_some_and(|p| hash == p.file_hash);
+                                if !matches_target && !matches_prev {
+                                    local.push(UpdateConflict {
+                                        path: target_file.path.clone(),
+                                        kind: if prev.is_some() {
+                                            ConflictKind::Modified
+                                        } else {
+                                            ConflictKind::Unowned
+                                        },
+                                    });
+                                }
+                            }
+                            Err(error) => {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok(local)
+                }));
+            }
+
+            let mut merged = Vec::new();
+            for handle in handles {
+                let chunk = handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Worker thread panicked scanning conflicts"))??;
+                merged.extend(chunk);
+            }
+            Ok(merged)
+        })?;
+        conflicts.extend(hashed_conflicts);
+    }
+
+    conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(conflicts)
+}
+
+fn copy_verified_atomic(
+    root: &Root,
+    source: &Path,
+    dest: &Path,
+    permissions: fs::Permissions,
+    expected_hash: &str,
+    relative: &str,
+) -> Result<()> {
+    let temporary = dest.with_file_name(format!(".pending-{}.tmp", uuid::Uuid::new_v4()));
+    let saved = (|| -> Result<()> {
+        let mut temp = root.create_new(&temporary)?;
+        let mut original = root.open_file(source)?;
+        io::copy(&mut original, &mut temp)?;
+        temp.flush()?;
+        temp.set_permissions(permissions)?;
+        temp.sync_all()?;
+        drop(temp);
+        drop(original);
+        if root.hash_file(&temporary)? != expected_hash {
+            bail!("Player file changed while being preserved: {relative}");
+        }
+        root.rename(&temporary, dest)?;
+        Ok(())
+    })();
+    if saved.is_err() {
+        let _ = root.remove_file(&temporary);
+    }
+    saved
+}
+
+#[cfg(unix)]
+fn sync_ancestors_to_root(root: &Root, start: &Path) -> Result<()> {
+    let mut directory = Some(start);
+    while let Some(dir) = directory {
+        root.sync_directory(dir)?;
+        if dir == root.path() {
+            break;
+        }
+        directory = dir.parent();
+    }
+    Ok(())
+}
+
+/// Replace `relative` with `staged`, preserving any locally modified or unowned
+/// original according to `policy` (`Backup` in `.drop-cas-backups/`, sibling
+/// `.modified.<date>` via `Rename`, or `Overwrite`).
+pub fn replace_file_with_policy(
     root: &Root,
     relative: &str,
     staged: &Path,
     previous: Option<&TreeManifest>,
-) -> Result<bool> {
+    policy: ConflictPolicy,
+    date_stamp: Option<&str>,
+) -> Result<ReplaceOutcome> {
     validate_path(relative)?;
     let target = root.path().join(relative);
-    let mut backed_up = false;
-    match root.metadata(&target) {
+    let outcome = match root.metadata(&target) {
         Ok(metadata) => {
             if !metadata.is_file() {
                 bail!("Refusing to replace non-regular install path: {relative}");
@@ -140,67 +370,132 @@ pub fn replace_file(
             let owned = previous
                 .and_then(|tree| tree.files.iter().find(|f| f.path == relative))
                 .is_some_and(|file| file.file_hash == current);
-            if !owned {
-                let backup = root.path().join(BACKUPS).join(&current).join(relative);
-                let parent = backup.parent().context("Invalid backup path")?;
-                root.create_dir_all(parent)?;
-                if root.is_file(&backup) {
-                    if root.hash_file(&backup)? != current {
-                        bail!("Existing player-data backup failed verification: {relative}");
-                    }
-                } else {
-                    let temporary =
-                        backup.with_file_name(format!(".pending-{}.tmp", uuid::Uuid::new_v4()));
-                    let saved = (|| -> Result<()> {
-                        let mut temp = root.create_new(&temporary)?;
-                        let mut original = root.open_file(&target)?;
-                        std::io::copy(&mut original, &mut temp)?;
-                        temp.flush()?;
-                        temp.set_permissions(metadata.permissions())?;
-                        temp.sync_all()?;
-                        drop(temp);
-                        drop(original);
-                        if root.hash_file(&temporary)? != current {
-                            bail!("Player file changed while being backed up: {relative}");
+            if owned {
+                ReplaceOutcome::Replaced
+            } else {
+                match policy {
+                    ConflictPolicy::Overwrite => ReplaceOutcome::Overwritten,
+                    ConflictPolicy::Backup => {
+                        let backup = root.path().join(BACKUPS).join(&current).join(relative);
+                        let parent = backup.parent().context("Invalid backup path")?;
+                        root.create_dir_all(parent)?;
+                        if root.is_file(&backup) {
+                            if root.hash_file(&backup)? != current {
+                                bail!(
+                                    "Existing player-data backup failed verification: {relative}"
+                                );
+                            }
+                        } else {
+                            copy_verified_atomic(
+                                root,
+                                &target,
+                                &backup,
+                                metadata.permissions(),
+                                &current,
+                                relative,
+                            )?;
                         }
-                        root.rename(&temporary, &backup)?;
-                        Ok(())
-                    })();
-                    if saved.is_err() {
-                        let _ = root.remove_file(&temporary);
-                    }
-                    saved?;
-                }
-                #[cfg(unix)]
-                {
-                    // Persist the file's directory entry and newly created backup
-                    // ancestors before replacing the only original copy.
-                    let mut directory = Some(parent);
-                    while let Some(dir) = directory {
-                        root.sync_directory(dir)?;
-                        if dir == root.path() {
-                            break;
+                        #[cfg(unix)]
+                        sync_ancestors_to_root(root, parent)?;
+                        if root.hash_file(&target)? != current {
+                            bail!("Player file changed during update: {relative}");
                         }
-                        directory = dir.parent();
+                        ReplaceOutcome::BackedUp(backup)
+                    }
+                    ConflictPolicy::Rename => {
+                        let parent = target.parent().context("Invalid install parent path")?;
+                        let file_name = target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .context("Invalid install filename")?;
+                        let stamp = sanitize_date_stamp(date_stamp);
+                        let mut chosen = None;
+                        for attempt in 0..=1000usize {
+                            let candidate_name = match attempt {
+                                0 => format!("{file_name}.modified.{stamp}"),
+                                1..=999 => {
+                                    format!("{file_name}.modified.{stamp}.{}", attempt + 1)
+                                }
+                                _ => format!(
+                                    "{file_name}.modified.{stamp}.{}",
+                                    uuid::Uuid::new_v4()
+                                ),
+                            };
+                            let sibling = parent.join(candidate_name);
+                            match root.symlink_metadata(&sibling) {
+                                Ok(existing_meta) => {
+                                    if existing_meta.is_file()
+                                        && existing_meta.len() == metadata.len()
+                                        && root.hash_file(&sibling)? == current
+                                    {
+                                        chosen = Some(sibling);
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                    match root.hard_link(&target, &sibling) {
+                                        Ok(()) => {
+                                            chosen = Some(sibling);
+                                            break;
+                                        }
+                                        Err(error)
+                                            if error.kind() == io::ErrorKind::AlreadyExists =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => {
+                                            copy_verified_atomic(
+                                                root,
+                                                &target,
+                                                &sibling,
+                                                metadata.permissions(),
+                                                &current,
+                                                relative,
+                                            )?;
+                                            chosen = Some(sibling);
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        let sibling = chosen.context("Could not allocate .modified filename")?;
+                        #[cfg(unix)]
+                        root.sync_directory(parent)?;
+                        if root.hash_file(&target)? != current {
+                            bail!("Player file changed during update: {relative}");
+                        }
+                        ReplaceOutcome::Renamed(sibling)
                     }
                 }
-                // Never remove a player file if the backup failed or it changed.
-                if root.hash_file(&target)? != current {
-                    bail!("Player file changed during update: {relative}");
-                }
-                backed_up = true;
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ReplaceOutcome::Replaced,
         Err(error) => return Err(error.into()),
-    }
+    };
     if let Some(parent) = target.parent() {
         root.create_dir_all(parent)?;
     }
     // Rust rename replaces a regular destination atomically on supported platforms.
     root.rename(staged, &target)
         .with_context(|| format!("Cannot install {relative}"))?;
-    Ok(backed_up)
+    Ok(outcome)
+}
+
+/// Back up locally changed or unowned data before replacing it. The content hash
+/// makes backups immutable and deduplicated across retries and track changes.
+pub fn replace_file(
+    root: &Root,
+    relative: &str,
+    staged: &Path,
+    previous: Option<&TreeManifest>,
+) -> Result<bool> {
+    Ok(matches!(
+        replace_file_with_policy(root, relative, staged, previous, ConflictPolicy::Backup, None)?,
+        ReplaceOutcome::BackedUp(_)
+    ))
 }
 
 pub(crate) fn prune_empty_ancestors(
@@ -506,5 +801,189 @@ mod tests {
             fs::read(user_dir.join("player_save.dat")).unwrap(),
             b"save"
         );
+    }
+
+    #[test]
+    fn detect_update_conflicts_distinguishes_unchanged_modified_and_unowned() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(dir.path()).unwrap();
+
+        let prev_a = b"shipped-a";
+        let prev_b = b"cfg-old";
+        let prev_same_size = b"opt-aaa";
+        let new_b = b"cfg-new-v2";
+        let target_only = b"extra-default";
+
+        let entry = |path: &str, data: &[u8]| TreeFileEntry {
+            path: path.into(),
+            size: data.len() as u64,
+            executable: false,
+            file_hash: blake3::hash(data).to_hex().to_string(),
+        };
+
+        let previous = TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: (prev_a.len() + prev_b.len() + prev_same_size.len()) as u64,
+            files: vec![
+                entry("a.bin", prev_a),
+                entry("b.cfg", prev_b),
+                entry("same_size.cfg", prev_same_size),
+            ],
+        };
+        let target = TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: (prev_a.len() + new_b.len() + prev_same_size.len() + target_only.len())
+                as u64,
+            files: vec![
+                entry("a.bin", prev_a),
+                entry("b.cfg", new_b),
+                entry("same_size.cfg", prev_same_size),
+                entry("unowned.ini", target_only),
+                entry("fresh.bin", b"brand-new"),
+            ],
+        };
+
+        let old_time = SystemTime::now() - Duration::from_secs(120);
+        let newer_time = SystemTime::now() - Duration::from_secs(10);
+        fs::write(dir.path().join("a.bin"), prev_a).unwrap();
+        fs::write(dir.path().join("b.cfg"), prev_b).unwrap();
+        fs::write(dir.path().join("same_size.cfg"), prev_same_size).unwrap();
+        for f in ["a.bin", "b.cfg", "same_size.cfg"] {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(dir.path().join(f))
+                .unwrap();
+            file.set_modified(old_time).unwrap();
+        }
+        write_installed_mtimes(&root, &previous).unwrap();
+
+        // Simulate a same-size local edit and an unowned colliding file on disk.
+        fs::write(dir.path().join("same_size.cfg"), b"opt-zzz").unwrap();
+        let edited_file = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("same_size.cfg"))
+            .unwrap();
+        edited_file.set_modified(newer_time).unwrap();
+        fs::write(dir.path().join("unowned.ini"), b"player custom unowned").unwrap();
+
+        let mtimes = load_installed_mtimes(&root);
+        let conflicts =
+            detect_update_conflicts(&root, Some(&previous), &target, mtimes.as_ref()).unwrap();
+        assert_eq!(
+            conflicts,
+            vec![
+                UpdateConflict {
+                    path: "same_size.cfg".into(),
+                    kind: ConflictKind::Modified,
+                },
+                UpdateConflict {
+                    path: "unowned.ini".into(),
+                    kind: ConflictKind::Unowned,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_file_rename_policy_creates_sibling_deduplicates_and_increments_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(dir.path()).unwrap();
+        let previous = tree("sub/config.ini", b"shipped-v1");
+        fs::create_dir_all(dir.path().join("sub")).unwrap();
+
+        // 1st edit -> sub/config.ini.modified.20261217
+        fs::write(dir.path().join("sub/config.ini"), b"player-edit-1").unwrap();
+        let staged = dir.path().join("staged");
+        fs::write(&staged, b"shipped-v2").unwrap();
+        let out1 = replace_file_with_policy(
+            &root,
+            "sub/config.ini",
+            &staged,
+            Some(&previous),
+            ConflictPolicy::Rename,
+            Some("20261217"),
+        )
+        .unwrap();
+        let first_sibling = dir.path().join("sub/config.ini.modified.20261217");
+        assert_eq!(out1, ReplaceOutcome::Renamed(first_sibling.clone()));
+        assert_eq!(fs::read(&first_sibling).unwrap(), b"player-edit-1");
+        assert_eq!(
+            fs::read(dir.path().join("sub/config.ini")).unwrap(),
+            b"shipped-v2"
+        );
+
+        // Retrying with identical content reuses (deduplicates) the existing sibling
+        fs::write(dir.path().join("sub/config.ini"), b"player-edit-1").unwrap();
+        fs::write(&staged, b"shipped-v2b").unwrap();
+        let out2 = replace_file_with_policy(
+            &root,
+            "sub/config.ini",
+            &staged,
+            Some(&previous),
+            ConflictPolicy::Rename,
+            Some("20261217"),
+        )
+        .unwrap();
+        assert_eq!(out2, ReplaceOutcome::Renamed(first_sibling.clone()));
+        assert!(!dir.path().join("sub/config.ini.modified.20261217.2").exists());
+
+        // Different edit on the same day -> sub/config.ini.modified.20261217.2
+        fs::write(dir.path().join("sub/config.ini"), b"player-edit-2").unwrap();
+        fs::write(&staged, b"shipped-v3").unwrap();
+        let out3 = replace_file_with_policy(
+            &root,
+            "sub/config.ini",
+            &staged,
+            Some(&previous),
+            ConflictPolicy::Rename,
+            Some("20261217"),
+        )
+        .unwrap();
+        let second_sibling = dir.path().join("sub/config.ini.modified.20261217.2");
+        assert_eq!(out3, ReplaceOutcome::Renamed(second_sibling.clone()));
+        assert_eq!(fs::read(&first_sibling).unwrap(), b"player-edit-1");
+        assert_eq!(fs::read(&second_sibling).unwrap(), b"player-edit-2");
+        assert_eq!(
+            fs::read(dir.path().join("sub/config.ini")).unwrap(),
+            b"shipped-v3"
+        );
+    }
+
+    #[test]
+    fn replace_file_overwrite_policy_replaces_without_backup_or_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(dir.path()).unwrap();
+        let previous = tree("config.ini", b"shipped-v1");
+        fs::write(dir.path().join("config.ini"), b"player-edit").unwrap();
+        let staged = dir.path().join("staged");
+        fs::write(&staged, b"shipped-v2").unwrap();
+
+        let outcome = replace_file_with_policy(
+            &root,
+            "config.ini",
+            &staged,
+            Some(&previous),
+            ConflictPolicy::Overwrite,
+            Some("20261217"),
+        )
+        .unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Overwritten);
+        assert_eq!(
+            fs::read(dir.path().join("config.ini")).unwrap(),
+            b"shipped-v2"
+        );
+        assert!(!dir.path().join(BACKUPS).exists());
+        assert!(!dir.path().join("config.ini.modified.20261217").exists());
+    }
+
+    #[test]
+    fn format_utc_yyyymmdd_handles_epoch_and_leap_day() {
+        use std::time::Duration;
+        assert_eq!(format_utc_yyyymmdd(UNIX_EPOCH), "19700101");
+        // 2024-02-29T12:00:00Z = 19782 days * 86400 + 43200
+        let leap = UNIX_EPOCH + Duration::from_secs(19_782 * 86_400 + 43_200);
+        assert_eq!(format_utc_yyyymmdd(leap), "20240229");
     }
 }

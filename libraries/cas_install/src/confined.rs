@@ -200,6 +200,11 @@ impl Root {
         let (to_dir, to_name) = self.parent(to, true)?;
         from_dir.rename(from_name, &to_dir, to_name)
     }
+    pub fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (from_dir, from_name) = self.parent(from, false)?;
+        let (to_dir, to_name) = self.parent(to, true)?;
+        from_dir.hard_link(from_name, &to_dir, to_name)
+    }
     pub fn remove_file(&self, path: &Path) -> io::Result<()> {
         let (dir, name) = self.parent(path, false)?;
         dir.remove_file(name)
@@ -275,5 +280,27 @@ mod tests {
             fs::read(outside.path().join("keep")).unwrap(),
             b"player data"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_creates_sibling_and_blocks_symlink_escape() {
+        let install = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), install.path().join("linked")).unwrap();
+        let root = Root::open(install.path()).unwrap();
+
+        let source = install.path().join("config.ini");
+        let sibling = install.path().join("config.ini.modified.20261217");
+        fs::write(&source, b"player config").unwrap();
+
+        root.hard_link(&source, &sibling).unwrap();
+        assert_eq!(fs::read(&sibling).unwrap(), b"player config");
+
+        assert!(
+            root.hard_link(&source, &install.path().join("linked/escaped"))
+                .is_err()
+        );
+        assert!(!outside.path().join("escaped").exists());
     }
 }
