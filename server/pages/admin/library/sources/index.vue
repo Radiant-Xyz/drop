@@ -296,22 +296,79 @@
       :model-value="!!pendingRemoveSource"
       :title="$t('library.admin.sources.removeTitle')"
       :expected-text="pendingRemoveSource?.name ?? ''"
-      :confirm-label="$t('library.admin.sources.removeButton')"
+      :confirm-label="removeSourceConfirmLabel"
       :loading="removeSourceLoading"
       :error="removeSourceError"
       @update:model-value="
         (open) => {
-          if (!open) pendingRemoveSource = undefined;
+          if (!open) closeRemoveSourceModal();
         }
       "
       @confirm="confirmRemoveSource"
     >
-      <p v-if="pendingRemoveSource">
-        {{ $t("library.admin.sources.removeDesc", [pendingRemoveSource.name]) }}
-      </p>
-      <p class="font-semibold text-red-400">
-        {{ $t("common.cannotUndo") }}
-      </p>
+      <template v-if="pendingRemoveSource">
+        <p v-if="isPendingRemoveCas">
+          {{
+            $t("library.admin.sources.removeCasDetachDesc", [
+              pendingRemoveSource.name,
+            ])
+          }}
+        </p>
+        <p v-else>
+          {{
+            $t("library.admin.sources.removeDesc", [pendingRemoveSource.name])
+          }}
+        </p>
+        <p class="font-semibold text-red-400">
+          {{ $t("common.cannotUndo") }}
+        </p>
+
+        <div
+          v-if="isPendingRemoveCas"
+          :class="[
+            'rounded-md border p-3 space-y-1.5 transition-colors',
+            deletePoolFiles
+              ? 'border-red-500/70 bg-red-950/40'
+              : 'border-zinc-700 bg-zinc-800/60',
+          ]"
+        >
+          <label
+            :class="[
+              'flex items-start gap-2.5 text-sm font-medium',
+              pendingRemoveSource.casPoolShared
+                ? 'cursor-not-allowed text-zinc-400'
+                : 'cursor-pointer text-zinc-100',
+            ]"
+          >
+            <input
+              v-model="deletePoolFiles"
+              type="checkbox"
+              :disabled="
+                removeSourceLoading || !!pendingRemoveSource.casPoolShared
+              "
+              class="mt-0.5 size-4 rounded border-zinc-600 bg-zinc-950 text-red-600 focus:ring-red-500 disabled:opacity-50"
+            />
+            <span>
+              {{ $t("library.admin.sources.removeCasDeleteFilesLabel") }}
+            </span>
+          </label>
+          <p
+            v-if="pendingRemoveSource.casPoolShared"
+            class="pl-6 text-xs text-amber-300"
+          >
+            {{ $t("library.admin.sources.removeCasDeleteFilesShared") }}
+          </p>
+          <p
+            v-else-if="deletePoolFiles"
+            class="pl-6 text-xs font-semibold text-red-300"
+          >
+            {{ $t("library.admin.sources.removeCasDeleteFilesWarn") }}
+          </p>
+          <p v-else class="pl-6 text-xs text-zinc-400">
+            {{ $t("library.admin.sources.removeCasDeleteFilesHint") }}
+          </p>
+        </div>
+      </template>
     </ModalConfirmTypedDelete>
   </div>
 </template>
@@ -362,6 +419,7 @@ useHead({
 });
 
 const { t } = useI18n();
+const { trackDeletion } = useCasDeletions();
 
 // Optional token for setup wizard
 const { token = undefined } = defineProps<{ token?: string }>();
@@ -563,13 +621,33 @@ function edit(index: number) {
 }
 
 const pendingRemoveSource = ref<WorkingLibrarySource | undefined>();
+const deletePoolFiles = ref(false);
 const removeSourceLoading = ref(false);
 const removeSourceError = ref<string | undefined>();
+
+const isPendingRemoveCas = computed(
+  () =>
+    pendingRemoveSource.value?.backend === "ContentAddressableStorage" ||
+    pendingRemoveSource.value?.backend === "SharedContentAddressableStorage",
+);
+
+const removeSourceConfirmLabel = computed(() => {
+  if (!isPendingRemoveCas.value) return t("library.admin.sources.removeButton");
+  return deletePoolFiles.value
+    ? t("library.admin.sources.removeCasDeleteButton")
+    : t("library.admin.sources.removeCasDetachButton");
+});
+
+function closeRemoveSourceModal() {
+  pendingRemoveSource.value = undefined;
+  deletePoolFiles.value = false;
+}
 
 function deleteSource(index: number) {
   const source = sources.value[index];
   if (!source) return;
 
+  deletePoolFiles.value = false;
   removeSourceError.value = undefined;
   pendingRemoveSource.value = source;
 }
@@ -582,15 +660,32 @@ async function confirmRemoveSource() {
   removeSourceError.value = undefined;
 
   try {
-    await $dropFetch("/api/v1/admin/library/sources", {
+    const res = await $dropFetch<{
+      taskId?: string;
+      libraryName?: string;
+      baseDir?: string;
+    }>("/api/v1/admin/library/sources", {
       method: "DELETE",
-      body: { id: source.id },
+      body: {
+        id: source.id,
+        ...(isPendingRemoveCas.value
+          ? { deleteFiles: deletePoolFiles.value }
+          : {}),
+      },
       headers,
     });
 
+    if (res?.taskId) {
+      trackDeletion({
+        taskId: res.taskId,
+        libraryName: res.libraryName ?? source.name,
+        baseDir: res.baseDir ?? "",
+      });
+    }
+
     const currentIndex = sources.value.findIndex((s) => s.id === source.id);
     if (currentIndex !== -1) sources.value.splice(currentIndex, 1);
-    pendingRemoveSource.value = undefined;
+    closeRemoveSourceModal();
   } catch (e) {
     removeSourceError.value = t("errors.library.source.delete.desc", [
       // @ts-expect-error attempt to display statusMessage on error

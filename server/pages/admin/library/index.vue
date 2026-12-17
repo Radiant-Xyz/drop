@@ -549,24 +549,62 @@
 
     <ModalConfirmTypedDelete
       :model-value="!!pendingRemoveGame"
-      :title="$t('library.admin.removeGameTitle')"
+      :title="
+        pendingRemoveGame?.isCas
+          ? $t('library.admin.removeCasGameTitle')
+          : $t('library.admin.removeGameTitle')
+      "
       :expected-text="pendingRemoveGame?.mName ?? ''"
-      :confirm-label="$t('library.admin.removeGameButton')"
+      :confirm-label="
+        pendingRemoveGame?.isCas
+          ? $t('library.admin.removeCasGameButton')
+          : $t('library.admin.removeGameButton')
+      "
+      :confirm-disabled="pendingRemoveGame?.isCas && !confirmCasGameDiskDelete"
       :loading="removeGameLoading"
       :error="removeGameError"
       @update:model-value="
         (open) => {
-          if (!open) pendingRemoveGame = undefined;
+          if (!open) closeRemoveGameModal();
         }
       "
       @confirm="confirmRemoveGame"
     >
-      <p v-if="pendingRemoveGame">
-        {{ $t("library.admin.removeGameDesc", [pendingRemoveGame.mName]) }}
-      </p>
-      <p class="font-semibold text-red-400">
-        {{ $t("common.cannotUndo") }}
-      </p>
+      <template v-if="pendingRemoveGame">
+        <template v-if="pendingRemoveGame.isCas">
+          <div
+            class="rounded-md border border-red-500/70 bg-red-950/40 p-3 space-y-2.5"
+          >
+            <p class="text-sm text-red-100">
+              {{
+                $t("library.admin.removeCasGameDesc", [pendingRemoveGame.mName])
+              }}
+            </p>
+            <p class="font-semibold text-red-300">
+              {{ $t("common.cannotUndo") }}
+            </p>
+            <label
+              class="flex cursor-pointer items-start gap-2.5 border-t border-red-500/30 pt-2 text-sm font-medium text-red-100"
+            >
+              <input
+                v-model="confirmCasGameDiskDelete"
+                type="checkbox"
+                :disabled="removeGameLoading"
+                class="mt-0.5 size-4 rounded border-red-500/60 bg-zinc-950 text-red-600 focus:ring-red-500 disabled:opacity-50"
+              />
+              <span>{{ $t("library.admin.removeCasGameAck") }}</span>
+            </label>
+          </div>
+        </template>
+        <template v-else>
+          <p>
+            {{ $t("library.admin.removeGameDesc", [pendingRemoveGame.mName]) }}
+          </p>
+          <p class="font-semibold text-red-400">
+            {{ $t("common.cannotUndo") }}
+          </p>
+        </template>
+      </template>
     </ModalConfirmTypedDelete>
   </div>
 </template>
@@ -732,20 +770,34 @@ const libraryGames = computed(() =>
 const casLibraryIds = computed(
   () => new Set(casLibraries.value.map((s) => s.id)),
 );
-const pendingRemoveGame = ref<{ id: string; mName: string } | undefined>();
+const pendingRemoveGame = ref<
+  { id: string; mName: string; isCas: boolean } | undefined
+>();
+const confirmCasGameDiskDelete = ref(false);
 const removeGameLoading = ref(false);
 const removeGameError = ref<string | undefined>();
+
+function closeRemoveGameModal() {
+  pendingRemoveGame.value = undefined;
+  confirmCasGameDiskDelete.value = false;
+}
 
 function deleteGame(id: string) {
   const entry = games.value.find((e) => e.game.id === id);
   if (!entry) return;
+  confirmCasGameDiskDelete.value = false;
   removeGameError.value = undefined;
-  pendingRemoveGame.value = { id: entry.game.id, mName: entry.game.mName };
+  pendingRemoveGame.value = {
+    id: entry.game.id,
+    mName: entry.game.mName,
+    isCas: casLibraryIds.value.has(entry.game.libraryId),
+  };
 }
 
 async function confirmRemoveGame() {
   const game = pendingRemoveGame.value;
   if (!game || removeGameLoading.value) return;
+  if (game.isCas && !confirmCasGameDiskDelete.value) return;
 
   removeGameLoading.value = true;
   removeGameError.value = undefined;
@@ -756,7 +808,7 @@ async function confirmRemoveGame() {
     const index = games.value.findIndex((e) => e.game.id === game.id);
     if (index !== -1) games.value.splice(index, 1);
     toImport.value = true;
-    pendingRemoveGame.value = undefined;
+    closeRemoveGameModal();
   } catch (e) {
     removeGameError.value =
       // @ts-expect-error attempt to display statusMessage on error

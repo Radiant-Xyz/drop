@@ -4,7 +4,10 @@
       :aria-label="$t('casUploads.notificationMenu')"
       class="rounded-md focus-visible:outline focus-visible:outline-blue-500"
     >
-      <UserHeaderWidget :notifications="unread.length + notificationCount"
+      <UserHeaderWidget
+        :notifications="
+          unread.length + notificationCount + deletionNotificationCount
+        "
         ><BellIcon class="h-5"
       /></UserHeaderWidget>
     </PopoverButton>
@@ -32,4 +35,9 @@ const unread = computed(() =>
   notifications.value.filter((notification) => !notification.read),
 );
 const { notificationCount } = useCasUploads();
+const { notificationCount: deletionNotificationCount, syncActiveDeletions } =
+  useCasDeletions();
+onMounted(() => {
+  void syncActiveDeletions();
+});
 </script>

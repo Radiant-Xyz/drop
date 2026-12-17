@@ -12,5 +12,9 @@ export const useNotifications = () =>
 ws.listen((e) => {
   const notification = JSON.parse(e) as SerializeObject<NotificationModel>;
   const notifications = useNotifications();
-  notifications.value.push(notification);
+  const existing = notifications.value.findIndex(
+    (entry) => entry.id === notification.id,
+  );
+  if (existing >= 0) notifications.value[existing] = notification;
+  else notifications.value.push(notification);
 });
