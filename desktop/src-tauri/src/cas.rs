@@ -167,12 +167,48 @@ pub struct CasGameStateResponse {
     pub player_backups_available: bool,
 }
 
+const SPEED_WINDOW: Duration = Duration::from_secs(4);
+
+fn compute_rolling_speed(
+    samples: &mut VecDeque<(Instant, u64)>,
+    now: Instant,
+    phase_bytes: u64,
+    phase_started: Instant,
+) -> f64 {
+    if samples.back().is_none_or(|(prev_t, prev_b)| {
+        phase_bytes != *prev_b || now.saturating_duration_since(*prev_t) >= Duration::from_millis(250)
+    }) {
+        samples.push_back((now, phase_bytes));
+    }
+    while samples.len() > 2
+        && samples
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > SPEED_WINDOW)
+    {
+        samples.pop_front();
+    }
+    if let (Some((oldest_t, oldest_b)), Some((newest_t, newest_b))) =
+        (samples.front(), samples.back())
+    {
+        let dt = newest_t.saturating_duration_since(*oldest_t).as_secs_f64();
+        if dt >= 0.25 {
+            return newest_b.saturating_sub(*oldest_b) as f64 / dt;
+        }
+    }
+    let elapsed = now
+        .saturating_duration_since(phase_started)
+        .as_secs_f64()
+        .max(0.1);
+    phase_bytes as f64 / elapsed
+}
+
 struct CasActiveDownload {
     cancel: Arc<AtomicBool>,
     entry: CasQueueEntry,
     started_at: Instant,
     last_emit: Instant,
     phase_base_bytes: u64,
+    speed_samples: VecDeque<(Instant, u64)>,
     is_checking: bool,
     completed: tokio::sync::watch::Receiver<bool>,
 }
@@ -774,7 +810,8 @@ fn spawn_cas_download(
         })?;
         guard.insert(game_id.clone(), CasActiveDownload {
             cancel: cancel.clone(), entry: initial_entry, started_at: Instant::now(),
-            last_emit: Instant::now() - Duration::from_secs(1), phase_base_bytes: 0, is_checking: true, completed: completion,
+            last_emit: Instant::now() - Duration::from_secs(1), phase_base_bytes: 0,
+            speed_samples: VecDeque::new(), is_checking: true, completed: completion,
         });
     }
     CAS_LAST_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).remove(&game_id);
@@ -1182,22 +1219,19 @@ async fn fetch_tree(game_id: &str, tree_hash: &str) -> Result<TreeManifest> {
     Ok(tree)
 }
 
-async fn fetch_recipe(game_id: &str, file_hash: &str) -> Result<FileRecipeRecord> {
-    let url = generate_url(
-        &["/api/v1/cas/client/games", game_id, "recipes", file_hash],
-        &[],
+async fn fetch_recipe(
+    depot: &CasDepotClient,
+    file_hash: &str,
+) -> Result<FileRecipeRecord> {
+    let bytes = request_depot(
+        depot,
+        &["recipes", file_hash],
+        None,
+        cas_install::TRANSFER_LIMITS.recipe_json_bytes,
+        false,
     )
-    .map_err(|e| anyhow!("{e:?}"))?;
-    let auth = generate_authorization_header();
-    let resp = DROP_CLIENT_ASYNC
-        .get(url)
-        .header("Authorization", auth)
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!("failed to fetch CAS recipe {file_hash}: {}", resp.status());
-    }
-    let bytes = read_cas_response(resp, cas_install::TRANSFER_LIMITS.recipe_json_bytes).await?;
+    .await?
+    .ok_or_else(|| anyhow!("unexpected 413 for CAS recipe {file_hash}"))?;
     let rec: FileRecipeRecord = serde_json::from_slice(&bytes)?;
     if rec.file_hash != file_hash {
         bail!("CAS recipe file_hash mismatch for {file_hash}");
@@ -1206,9 +1240,129 @@ async fn fetch_recipe(game_id: &str, file_hash: &str) -> Result<FileRecipeRecord
     Ok(rec)
 }
 
-const OBJECT_BATCH_SIZE: usize = 128;
+const OBJECT_BATCH_SIZE: usize = 256;
 const RECIPE_BATCH_SIZE: usize = 64;
 const BATCH_PIPELINE_DEPTH: usize = 4;
+const DEPOT_HEADER: &str = "x-drop-cas-depot";
+const DEPOT_HEADER_VALUE: &str = "torrential";
+const GRANT_REFRESH_LEEWAY_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CasDownloadGrant {
+    token: String,
+    expires_at: u64,
+    depot_path: String,
+    #[allow(dead_code)]
+    max_batch: usize,
+    #[allow(dead_code)]
+    max_batch_wire_bytes: u64,
+}
+
+fn validate_depot_path(path: &str) -> bool {
+    path.starts_with("/api/v1/depot/")
+        && !path.contains("://")
+        && !path.contains("..")
+        && !path.contains('\\')
+        && !path.contains('?')
+        && !path.contains('#')
+}
+
+fn grant_is_fresh(grant: &CasDownloadGrant, now_secs: u64) -> bool {
+    grant.expires_at > now_secs.saturating_add(GRANT_REFRESH_LEEWAY_SECS)
+}
+
+fn response_is_torrential_depot(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(DEPOT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == DEPOT_HEADER_VALUE)
+}
+
+struct CasDepotClient {
+    game_id: String,
+    tree_hash: String,
+    grant: tokio::sync::Mutex<Option<CasDownloadGrant>>,
+}
+
+impl CasDepotClient {
+    fn new(game_id: &str, tree_hash: &str) -> Self {
+        Self {
+            game_id: game_id.to_string(),
+            tree_hash: tree_hash.to_string(),
+            grant: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn fetch_grant(&self) -> Result<CasDownloadGrant> {
+        let url = generate_url(
+            &["/api/v1/cas/client/games", &self.game_id, "grant"],
+            &[],
+        )
+        .map_err(|e| anyhow!("{e:?}"))?;
+        let auth = generate_authorization_header();
+        let resp = DROP_CLIENT_ASYNC
+            .post(url)
+            .header("Authorization", auth)
+            .json(&serde_json::json!({ "treeHash": self.tree_hash }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("grant endpoint returned {}", resp.status());
+        }
+        let grant: CasDownloadGrant = resp.json().await?;
+        if !validate_depot_path(&grant.depot_path) {
+            bail!("rejected unexpected depotPath '{}'", grant.depot_path);
+        }
+        Ok(grant)
+    }
+
+    async fn ensure_grant(&self) -> Result<()> {
+        let _ = self.active_grant().await?;
+        Ok(())
+    }
+
+    async fn active_grant(&self) -> Result<CasDownloadGrant> {
+        let mut guard = self.grant.lock().await;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX);
+        if let Some(existing) = guard.as_ref()
+            && grant_is_fresh(existing, now)
+        {
+            return Ok(existing.clone());
+        }
+        let is_initial = guard.is_none();
+        let fresh = self.fetch_grant().await?;
+        if is_initial {
+            log::info!(
+                "Using Torrential CAS depot at {} for {}",
+                fresh.depot_path,
+                self.game_id
+            );
+        }
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    async fn refresh_after_unauthorized(&self, failed_token: &str) -> Result<CasDownloadGrant> {
+        let mut guard = self.grant.lock().await;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX);
+        if let Some(existing) = guard.as_ref()
+            && existing.token != failed_token
+            && grant_is_fresh(existing, now)
+        {
+            return Ok(existing.clone());
+        }
+        let fresh = self.fetch_grant().await?;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+}
 
 struct AbortOnDropTask<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortOnDropTask<T> {
@@ -1266,26 +1420,82 @@ struct RecipeBatchResponse {
     recipes: HashMap<String, FileRecipeRecord>,
 }
 
+async fn request_depot(
+    depot: &CasDepotClient,
+    depot_tail: &[&str],
+    json_body: Option<&serde_json::Value>,
+    max_bytes: u64,
+    allow_413_split: bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut grant = depot.active_grant().await?;
+    for attempt in 0..2 {
+        let mut parts = Vec::with_capacity(1 + depot_tail.len());
+        parts.push(grant.depot_path.trim_end_matches('/'));
+        parts.extend_from_slice(depot_tail);
+        let depot_url = generate_url(&parts, &[]).map_err(|e| anyhow!("{e:?}"))?;
+        let req = match json_body {
+            Some(payload) => DROP_CLIENT_ASYNC.post(depot_url).json(payload),
+            None => DROP_CLIENT_ASYNC.get(depot_url),
+        }
+        .bearer_auth(&grant.token);
+
+        let resp = req.send().await.context("sending CAS request to Torrential depot")?;
+        if resp.status().is_server_error() {
+            bail!(
+                "Torrential depot request {} failed: {}",
+                depot_tail.join("/"),
+                resp.status()
+            );
+        }
+        if !response_is_torrential_depot(&resp) {
+            bail!(
+                "Torrential depot response for {} missing expected header ({})",
+                depot_tail.join("/"),
+                resp.status()
+            );
+        }
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if attempt == 0 {
+                grant = depot.refresh_after_unauthorized(&grant.token).await?;
+                continue;
+            }
+            bail!(
+                "Torrential depot rejected refreshed grant for {}",
+                depot_tail.join("/")
+            );
+        }
+        if allow_413_split && resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            return Ok(None);
+        }
+        if resp.status().is_success() {
+            return Ok(Some(read_cas_response(resp, max_bytes).await?));
+        }
+        bail!(
+            "Torrential depot request {} failed: {}",
+            depot_tail.join("/"),
+            resp.status()
+        );
+    }
+    unreachable!("grant refresh loop exits in 2 iterations")
+}
+
 async fn fetch_recipes_batch(
-    game_id: &str,
+    depot: &CasDepotClient,
     hashes: &[String],
 ) -> Result<HashMap<String, FileRecipeRecord>> {
     if hashes.is_empty() {
         return Ok(HashMap::new());
     }
-    let url = generate_url(&["/api/v1/cas/client/games", game_id, "recipes", "batch"], &[])
-        .map_err(|e| anyhow!("{e:?}"))?;
-    let auth = generate_authorization_header();
-    let resp = DROP_CLIENT_ASYNC
-        .post(url)
-        .header("Authorization", auth)
-        .json(&serde_json::json!({ "hashes": hashes }))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!("failed to fetch CAS recipe batch: {}", resp.status());
-    }
-    let bytes = read_cas_response(resp, cas_install::TRANSFER_LIMITS.recipe_batch_json_bytes).await?;
+    let payload = serde_json::json!({ "hashes": hashes });
+    let bytes = request_depot(
+        depot,
+        &["recipes", "batch"],
+        Some(&payload),
+        cas_install::TRANSFER_LIMITS.recipe_batch_json_bytes,
+        false,
+    )
+    .await?
+    .ok_or_else(|| anyhow!("unexpected 413 for CAS recipe batch"))?;
     let parsed: RecipeBatchResponse = serde_json::from_slice(&bytes).with_context(|| {
         let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
         format!("parsing CAS recipe batch JSON (len={}, preview={preview:?})", bytes.len())
@@ -1298,7 +1508,7 @@ async fn fetch_recipes_batch(
 }
 
 async fn fetch_verified_objects_batch(
-    game_id: &str,
+    depot: &CasDepotClient,
     hashes: &[String],
     limits: &[u64],
 ) -> Result<(Vec<Vec<u8>>, u64)> {
@@ -1310,31 +1520,30 @@ async fn fetch_verified_objects_batch(
         sum.checked_add(object_frame_limit(*limit)?.checked_add(4).ok_or_else(|| anyhow!("CAS batch size overflow"))?)
             .ok_or_else(|| anyhow!("CAS batch size overflow"))
     })?;
-    let url = generate_url(&["/api/v1/cas/client/games", game_id, "objects", "batch"], &[])
-        .map_err(|e| anyhow!("{e:?}"))?;
-    let auth = generate_authorization_header();
-    let resp = DROP_CLIENT_ASYNC
-        .post(url)
-        .header("Authorization", auth)
-        .json(&serde_json::json!({ "hashes": hashes }))
-        .send()
-        .await
-        .context("sending CAS object batch request")?;
-    if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-        if hashes.len() == 1 {
-            let (raw, wire) = fetch_verified_object(game_id, &hashes[0], limits[0]).await?;
-            return Ok((vec![raw], wire));
+
+    let payload = serde_json::json!({ "hashes": hashes });
+    let body = match request_depot(
+        depot,
+        &["objects", "batch"],
+        Some(&payload),
+        maximum,
+        true,
+    )
+    .await?
+    {
+        Some(body) => body,
+        None => {
+            if hashes.len() == 1 {
+                let (raw, wire) = fetch_verified_object(depot, &hashes[0], limits[0]).await?;
+                return Ok((vec![raw], wire));
+            }
+            let mid = hashes.len() / 2;
+            let (mut first, first_wire) = Box::pin(fetch_verified_objects_batch(depot, &hashes[..mid], &limits[..mid])).await?;
+            let (second, second_wire) = Box::pin(fetch_verified_objects_batch(depot, &hashes[mid..], &limits[mid..])).await?;
+            first.extend(second);
+            return Ok((first, first_wire + second_wire));
         }
-        let mid = hashes.len() / 2;
-        let (mut first, first_wire) = Box::pin(fetch_verified_objects_batch(game_id, &hashes[..mid], &limits[..mid])).await?;
-        let (second, second_wire) = Box::pin(fetch_verified_objects_batch(game_id, &hashes[mid..], &limits[mid..])).await?;
-        first.extend(second);
-        return Ok((first, first_wire + second_wire));
-    }
-    if !resp.status().is_success() {
-        bail!("failed to fetch CAS object batch: {}", resp.status());
-    }
-    let body = read_cas_response(resp, maximum).await?;
+    };
     let wire_len = body.len() as u64;
 
     let mut out = Vec::with_capacity(hashes.len());
@@ -1357,22 +1566,20 @@ async fn fetch_verified_objects_batch(
     Ok((out, wire_len))
 }
 
-async fn fetch_verified_object(game_id: &str, object_hash: &str, maximum: u64) -> Result<(Vec<u8>, u64)> {
-    let url = generate_url(
-        &["/api/v1/cas/client/games", game_id, "objects", object_hash],
-        &[],
+async fn fetch_verified_object(
+    depot: &CasDepotClient,
+    object_hash: &str,
+    maximum: u64,
+) -> Result<(Vec<u8>, u64)> {
+    let framed = request_depot(
+        depot,
+        &["objects", object_hash],
+        None,
+        object_frame_limit(maximum)?,
+        false,
     )
-    .map_err(|e| anyhow!("{e:?}"))?;
-    let auth = generate_authorization_header();
-    let resp = DROP_CLIENT_ASYNC
-        .get(url)
-        .header("Authorization", auth)
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!("failed to fetch CAS object {object_hash}: {}", resp.status());
-    }
-    let framed = read_cas_response(resp, object_frame_limit(maximum)?).await?;
+    .await?
+    .ok_or_else(|| anyhow!("unexpected 413 for CAS object {object_hash}"))?;
     let wire_len = framed.len() as u64;
     let raw = decode_framed_object(&framed, object_hash, maximum)?;
     Ok((raw, wire_len))
@@ -1387,7 +1594,7 @@ fn decode_zstd_patch(base: &[u8], delta: &[u8], expected: u64) -> Result<Vec<u8>
 }
 
 async fn reconstruct_remote_file(
-    game_id: &str,
+    depot: &CasDepotClient,
     filesys: &cas_install::Root,
     record: &FileRecipeRecord,
     local_by_hash: &HashMap<String, PathBuf>,
@@ -1413,7 +1620,7 @@ async fn reconstruct_remote_file(
 
     let (bytes, transferred, reused) = match &record.recipe {
         FileRecipe::Whole { object, .. } => {
-            let (raw, wire) = fetch_verified_object(game_id, object, record.size).await?;
+            let (raw, wire) = fetch_verified_object(depot, object, record.size).await?;
             (raw, wire, 0)
         }
         FileRecipe::Chunked { chunks } => {
@@ -1422,7 +1629,7 @@ async fn reconstruct_remote_file(
             for batch in cas_install::byte_batches(chunks, OBJECT_BATCH_SIZE, cas_install::TRANSFER_LIMITS.client_batch_raw_bytes, |chunk| u64::from(chunk.raw_size)) {
                 let hashes: Vec<String> = batch.iter().map(|c| c.object.clone()).collect();
                 let limits: Vec<_> = batch.iter().map(|chunk| u64::from(chunk.raw_size)).collect();
-                let (objs, wire) = fetch_verified_objects_batch(game_id, &hashes, &limits).await?;
+                let (objs, wire) = fetch_verified_objects_batch(depot, &hashes, &limits).await?;
                 wire_tot += wire;
                 for raw in objs {
                     if (out.len() as u64).saturating_add(raw.len() as u64) > record.size { bail!("CAS chunks exceed file size"); }
@@ -1438,9 +1645,9 @@ async fn reconstruct_remote_file(
             delta_object,
             ..
         } => {
-            let base_rec = fetch_recipe(game_id, base_file_hash).await?;
+            let base_rec = fetch_recipe(depot, base_file_hash).await?;
             let (base_bytes, base_wire, base_reused) = Box::pin(reconstruct_remote_file(
-                game_id,
+                depot,
                 filesys,
                 &base_rec,
                 local_by_hash,
@@ -1448,7 +1655,7 @@ async fn reconstruct_remote_file(
                 visited,
             ))
             .await?;
-            let (delta_bytes, delta_wire) = fetch_verified_object(game_id, delta_object, zstd::zstd_safe::compress_bound(usize::try_from(record.size)?) as u64).await?;
+            let (delta_bytes, delta_wire) = fetch_verified_object(depot, delta_object, zstd::zstd_safe::compress_bound(usize::try_from(record.size)?) as u64).await?;
             let target = match algo {
                 DeltaAlgo::ZstdPatch => decode_zstd_patch(&base_bytes, &delta_bytes, record.size)?,
                 DeltaAlgo::Hdiff => bail!("HDiffPatch decoding is not yet enabled in desktop client"),
@@ -1568,9 +1775,15 @@ async fn cas_patch_game_inner(
                     active.entry.disk_current = proc_bytes;
                     active.entry.disk_max = total_raw_bytes;
                 }
-                let elapsed = active.started_at.elapsed().as_secs_f64().max(0.1);
+                let now = Instant::now();
                 let phase_bytes = proc_bytes.saturating_sub(active.phase_base_bytes);
-                let bytes_per_sec = phase_bytes as f64 / elapsed;
+                let phase_started = active.started_at;
+                let bytes_per_sec = compute_rolling_speed(
+                    &mut active.speed_samples,
+                    now,
+                    phase_bytes,
+                    phase_started,
+                );
                 let remaining = total_raw_bytes.saturating_sub(proc_bytes) as f64;
                 eta = if bytes_per_sec > 1.0 { remaining / bytes_per_sec } else { 0.0 };
                 // queue.vue formats `stats.speed` with `formatKilobytes(stats.speed)` (KB/s)
@@ -1706,6 +1919,7 @@ async fn cas_patch_game_inner(
         active.is_checking = false;
         active.started_at = Instant::now();
         active.phase_base_bytes = processed_bytes;
+        active.speed_samples.clear();
         active.entry.dl_current = 0;
         active.entry.dl_max = remote_total_bytes;
         active.entry.dl_progress = Some(if remote_total_bytes > 0 { 0.0 } else { 0.99 });
@@ -1718,6 +1932,15 @@ async fn cas_patch_game_inner(
         });
     }
     emit_cas_queue(app_handle, 0.0, 0.0);
+
+    // Acquire Torrential download grant before Pass 2
+    let depot = Arc::new(CasDepotClient::new(game_id, tree_hash));
+    if !remote_work.is_empty() {
+        retry_cas_request(app_handle, game_id, cancel.as_ref(), || {
+            depot.ensure_grant()
+        })
+        .await?;
+    }
 
     // Pass 2: batch-fetch all needed recipes concurrently
     let unique_hashes: Vec<String> = {
@@ -1750,9 +1973,10 @@ async fn cas_patch_game_inner(
             let hashes = batch.to_vec();
             let app = app_handle.clone();
             let cancel_cl = cancel.clone();
+            let depot_cl = Arc::clone(&depot);
             in_flight_recipes.push_back(AbortOnDropTask(tokio::spawn(async move {
                 retry_cas_request(&app, &gid, cancel_cl.as_ref(), || {
-                    fetch_recipes_batch(&gid, &hashes)
+                    fetch_recipes_batch(&depot_cl, &hashes)
                 })
                 .await
             })));
@@ -1764,7 +1988,18 @@ async fn cas_patch_game_inner(
         recipes.extend(map);
     }
 
-    // Pass 3: batch-fetch all Whole files together, stream-pipeline Chunked files, decode Deltas
+    // Reset speed window cleanly before actual object transfers start
+    if let Some(active) = CAS_ACTIVE_DOWNLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(game_id)
+    {
+        active.started_at = Instant::now();
+        active.phase_base_bytes = processed_bytes;
+        active.speed_samples.clear();
+    }
+
+    // Pass 3: batch-fetch all Whole files together (pipelined), stream-pipeline Chunked files, decode Deltas
     let mut whole_queue: Vec<&RemoteFileWork> = Vec::new();
     let mut other_queue: Vec<&RemoteFileWork> = Vec::new();
     for w in &remote_work {
@@ -1779,23 +2014,51 @@ async fn cas_patch_game_inner(
         }
     }
 
-    // 3a: Whole files in batches bounded by decoded bytes and object count.
-    for batch in cas_install::byte_batches(&whole_queue, OBJECT_BATCH_SIZE, cas_install::TRANSFER_LIMITS.client_batch_raw_bytes, |work| work.size) {
+    // 3a: Whole files pipelined (4x256 bounded batches in flight)
+    let mut whole_batches = cas_install::byte_batches(
+        &whole_queue,
+        OBJECT_BATCH_SIZE,
+        cas_install::TRANSFER_LIMITS.client_batch_raw_bytes,
+        |work| work.size,
+    );
+    let mut whole_pipeline: VecDeque<(
+        &[&RemoteFileWork],
+        AbortOnDropTask<Result<(Vec<Vec<u8>>, u64)>>,
+    )> = VecDeque::new();
+    loop {
         if is_cancelled() {
             bail!("Download cancelled");
         }
-        let hashes: Vec<String> = batch
-            .iter()
-            .map(|w| match &recipes[&w.file_hash].recipe {
-                FileRecipe::Whole { object, .. } => object.clone(),
-                _ => unreachable!(),
-            })
-            .collect();
-        let limits: Vec<_> = batch.iter().map(|work| work.size).collect();
-        let (objs, wire) = retry_cas_request(app_handle, game_id, cancel.as_ref(), || {
-            fetch_verified_objects_batch(game_id, &hashes, &limits)
-        })
-        .await?;
+        while whole_pipeline.len() < BATCH_PIPELINE_DEPTH {
+            let Some(batch) = whole_batches.next() else {
+                break;
+            };
+            let gid = game_id.to_string();
+            let hashes: Vec<String> = batch
+                .iter()
+                .map(|w| match &recipes[&w.file_hash].recipe {
+                    FileRecipe::Whole { object, .. } => object.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let limits: Vec<_> = batch.iter().map(|work| work.size).collect();
+            let app = app_handle.clone();
+            let cancel_cl = cancel.clone();
+            let depot_cl = Arc::clone(&depot);
+            whole_pipeline.push_back((
+                batch,
+                AbortOnDropTask(tokio::spawn(async move {
+                    retry_cas_request(&app, &gid, cancel_cl.as_ref(), || {
+                        fetch_verified_objects_batch(&depot_cl, &hashes, &limits)
+                    })
+                    .await
+                })),
+            ));
+        }
+        let Some((batch, handle)) = whole_pipeline.pop_front() else {
+            break;
+        };
+        let (objs, wire) = handle.join().await.map_err(|e| anyhow!("{e}"))??;
         stats.transferred_bytes += wire;
         for (w, bytes) in batch.iter().zip(objs.into_iter()) {
             if bytes.len() as u64 != w.size || blake3_hex(&bytes) != w.file_hash {
@@ -1865,9 +2128,10 @@ async fn cas_patch_game_inner(
                         let limits: Vec<_> = batch.iter().map(|chunk| u64::from(chunk.raw_size)).collect();
                         let app = app_handle.clone();
                         let cancel_cl = cancel.clone();
+                        let depot_cl = Arc::clone(&depot);
                         pipeline.push_back(AbortOnDropTask(tokio::spawn(async move {
                             retry_cas_request(&app, &gid, cancel_cl.as_ref(), || {
-                                fetch_verified_objects_batch(&gid, &hashes, &limits)
+                                fetch_verified_objects_batch(&depot_cl, &hashes, &limits)
                             })
                             .await
                         })));
@@ -1923,9 +2187,10 @@ async fn cas_patch_game_inner(
                     cancel.as_ref(),
                     || {
                         let mut visited = HashSet::new();
+                        let depot_ref = depot.as_ref();
                         async move {
                             reconstruct_remote_file(
-                                game_id,
+                                depot_ref,
                                 filesys_ref,
                                 rec,
                                 local_ref,
@@ -2132,5 +2397,42 @@ mod lifecycle_tests {
         }"#;
         let parsed: CasPendingDownload = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.conflict_policy, cas_install::ConflictPolicy::Backup);
+    }
+
+    #[test]
+    fn depot_grant_path_validation_and_refresh_window() {
+        assert!(validate_depot_path("/api/v1/depot/cas"));
+        assert!(!validate_depot_path("/api/v1/cas/client/games/1"));
+        assert!(!validate_depot_path("https://evil.example/api/v1/depot/cas"));
+        assert!(!validate_depot_path("/api/v1/depot/../admin"));
+        assert!(!validate_depot_path("/api/v1/depot/cas?foo=bar"));
+
+        let grant = CasDownloadGrant {
+            token: "t".into(),
+            expires_at: 1_000,
+            depot_path: "/api/v1/depot/cas".into(),
+            max_batch: 512,
+            max_batch_wire_bytes: 134_217_728,
+        };
+        assert!(grant_is_fresh(&grant, 939));
+        assert!(!grant_is_fresh(&grant, 940));
+        assert!(!grant_is_fresh(&grant, 1_005));
+    }
+
+    #[test]
+    fn rolling_speed_ignores_stale_idle_time() {
+        let mut samples = VecDeque::new();
+        let start = Instant::now();
+        // Initial stall: 0 bytes for 60 seconds
+        assert_eq!(compute_rolling_speed(&mut samples, start, 0, start), 0.0);
+        let t1 = start + Duration::from_secs(60);
+        assert!(compute_rolling_speed(&mut samples, t1, 0, start) < 1.0);
+        // Fast burst over 1 second (100 MB/s) -> rolling window ignores the 60s stall
+        let t2 = t1 + Duration::from_secs(1);
+        let speed = compute_rolling_speed(&mut samples, t2, 100_000_000, start);
+        assert!(
+            speed > 90_000_000.0 && speed < 110_000_000.0,
+            "unexpected rolling speed: {speed}"
+        );
     }
 }

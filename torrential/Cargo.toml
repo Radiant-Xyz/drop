@@ -22,8 +22,13 @@ serde = { version = "1.0.228", features = ["derive"] }
 simple_logger = { version = "5.1.0", default-features = false, features = [
     "colors",
 ] }
-tokio = { version = "*", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "*", features = ["rt-multi-thread", "sync", "fs"] }
 droplet-rs = { path = "../libraries/droplet" }
+droplet_types = { path = "../libraries/droplet_types" }
+ring = "0.17.14"
+base64 = "0.22.1"
+hex = "0.4.3"
+zstd = "0.13"
 dashmap = "6.1.0"
 anyhow = "1.0.100"
 serde_json = "1.0.145"
@@ -40,6 +45,9 @@ protobuf = "3.7.2"
 waitmap = "1.1.0"
 uuid = { version = "1.20.0", features = ["v4"] }
 num_cpus = "1.17.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.178"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

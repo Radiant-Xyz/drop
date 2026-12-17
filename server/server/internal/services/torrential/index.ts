@@ -4,6 +4,7 @@ import fs from "fs";
 import { logger } from "../../logging";
 import type { Socket } from "net";
 import net from "net";
+import { getCasGrantSecret } from "../../cas/grant";
 import { create, toBinary, type Message } from "@bufbuild/protobuf";
 import { fromBinary } from "@bufbuild/protobuf";
 import { StringValueSchema } from "@bufbuild/protobuf/wkt";
@@ -49,9 +50,13 @@ export class TorrentialService extends Service<unknown> {
     super(
       "torrential",
       () => {
+        const env = {
+          ...process.env,
+          DROP_CAS_GRANT_SECRET: getCasGrantSecret(),
+        };
         // An explicitly configured executable takes precedence over source-tree detection.
         const envPath = process.env.TORRENTIAL_PATH;
-        if (envPath) return spawn(envPath, [], {});
+        if (envPath) return spawn(envPath, [], { env });
 
         const torrentialDir = "../torrential";
         if (fs.existsSync(torrentialDir)) {
@@ -69,17 +74,17 @@ export class TorrentialService extends Service<unknown> {
                 `${torrentialDir}/Cargo.toml`,
                 "--release",
               ],
-              {},
+              { env },
             );
           }
         }
 
         const localDir = fs.readdirSync(".");
         if (localDir.includes("torrential")) {
-          return spawn("./torrential", [], {});
+          return spawn("./torrential", [], { env });
         }
 
-        return spawn("torrential", [], {});
+        return spawn("torrential", [], { env });
       },
       async () => {
         const socket = net.createConnection({ port: 33148, host: "127.0.0.1" });

@@ -1,6 +1,6 @@
 import {
   authorizeCasGame,
-  authorizeCasResources,
+  authorizeCasTree,
 } from "~/server/internal/cas/client-access";
 import {
   readCasTreeJson,
@@ -16,7 +16,7 @@ export default defineClientEventHandler(async (h3, { fetchUser }) => {
   setResponseHeader(h3, "Cache-Control", "private, no-store");
   const treeHash = validateCasHash(getRouterParam(h3, "hash") ?? "");
 
-  await authorizeCasResources(gameId, "trees", [treeHash]);
+  await authorizeCasTree(gameId, treeHash);
   const json = await readCasTreeJson(gameId, treeHash);
   setResponseHeader(h3, "Content-Type", "application/json");
   return json;

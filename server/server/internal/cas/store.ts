@@ -314,51 +314,6 @@ export async function readCasTreeJson(
   return readCasMetadata(p, casTransferLimits.tree_json_bytes);
 }
 
-/** Read and decompress a `FileRecipeRecord` JSON from disk. */
-export async function readCasRecipeJson(
-  gameId: string,
-  fileHash: string,
-): Promise<Buffer> {
-  validateCasHash(fileHash);
-  const p = path.join(
-    await resolveGameCasDir(gameId),
-    "recipes",
-    fileHash.slice(0, 2),
-    `${fileHash}.json.zst`,
-  );
-  if (!fs.existsSync(p)) {
-    throw createError({ statusCode: 404, message: "CAS recipe not found" });
-  }
-  return readCasMetadata(p, casTransferLimits.recipe_json_bytes);
-}
-
-/** Resolve path to an immutable framed CAS object on disk. */
-export async function resolveCasObjectPath(
-  gameId: string,
-  objectHash: string,
-): Promise<string> {
-  return casObjectPath(await resolveGameCasDir(gameId), objectHash);
-}
-
-export function buildCasObjectPath(dir: string, objectHash: string): string {
-  validateCasHash(objectHash);
-  return path.join(
-    dir,
-    "objects",
-    objectHash.slice(0, 2),
-    objectHash.slice(2, 4),
-    objectHash,
-  );
-}
-
-export function casObjectPath(dir: string, objectHash: string): string {
-  const p = buildCasObjectPath(dir, objectHash);
-  if (!fs.existsSync(p)) {
-    throw createError({ statusCode: 404, message: "CAS object not found" });
-  }
-  return p;
-}
-
 /** Check available free bytes on the filesystem containing `targetDir`. */
 export async function getAvailableDiskBytes(
   targetDir: string,

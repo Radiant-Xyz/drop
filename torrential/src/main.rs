@@ -13,6 +13,7 @@ use log::info;
 use simple_logger::SimpleLogger;
 use tokio::{runtime::Handle, spawn, time};
 use torrential::{
+    cas,
     downloads::{handlers, serve},
     server::create_drop_server,
     state::AppState,
@@ -84,6 +85,7 @@ fn setup_app(shared_state: Arc<AppState>) -> Router {
         .route("/healthcheck", get(handlers::healthcheck))
         .route("/invalidate", post(handlers::invalidate))
         .with_state(shared_state)
+        .merge(cas::router(cas::CasDepotState::from_env()))
 }
 
 async fn serve(app: Router) -> Result<(), std::io::Error> {
