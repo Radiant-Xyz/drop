@@ -38,8 +38,8 @@ export class ObjectTransactionalHandler {
       const transaction = this.record.get(transactionId);
       if (!transaction) return;
 
-      let progress = 0;
-      const increment = 100 / transaction.size;
+      let completed = 0;
+      const total = transaction.size;
 
       for (const [id, data] of transaction) {
         if (typeof data === "string") {
@@ -58,8 +58,10 @@ export class ObjectTransactionalHandler {
           metadata,
           permissions,
         );
-        progress += increment;
-        context?.progress(progress);
+        completed++;
+        context?.progress(
+          total > 0 ? Math.min(100, (completed / total) * 100) : 100,
+        );
       }
     };
 
