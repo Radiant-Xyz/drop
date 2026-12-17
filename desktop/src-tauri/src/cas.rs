@@ -1431,11 +1431,13 @@ async fn cas_patch_game_inner(
     let mut local_by_path_hash: HashMap<String, String> = HashMap::new();
 
     let installed_tree = cas_install::load_installed_tree(&filesys)?;
+    let installed_mtimes = cas_install::load_installed_mtimes(filesys);
     if let Some(previous) = &installed_tree {
         for prev in &previous.files {
             let full = dest_dir.join(&prev.path);
-            if full.is_file()
-                && filesys.metadata(&full).map(|m| m.len()).unwrap_or(0) == prev.size
+            if filesys
+                .symlink_metadata(&full)
+                .is_ok_and(|m| m.is_file() && m.len() == prev.size)
             {
                 local_by_hash
                     .entry(prev.file_hash.clone())
@@ -1539,8 +1541,13 @@ async fn cas_patch_game_inner(
         let target_path = dest_dir.join(&norm_path);
 
         if local_by_path_hash.get(&norm_path) == Some(&file.file_hash)
-            && target_path.is_file()
-            && filesys.hash_file(&target_path)? == file.file_hash
+            && cas_install::verify_file_unmodified(
+                filesys,
+                &norm_path,
+                file.size,
+                &file.file_hash,
+                installed_mtimes.as_ref(),
+            )?
         {
             stats.files_unchanged += 1;
             stats.unchanged_bytes += file.size;
@@ -1929,10 +1936,17 @@ async fn cas_patch_game_inner(
     }
     stats.files_removed = cas_install::remove_obsolete(&filesys, installed_tree.as_ref(), &target_tree)?;
 
-    // Persist `.drop-cas-tree.json` marker and clean up staging
+    // Persist `.drop-cas-tree.json` marker and `.drop-cas-mtimes.json` cache, then clean up staging
     let marker_tmp = staging_dir.join(INSTALLED_TREE_FILE);
     filesys.write(&marker_tmp, &serde_json::to_vec(&target_tree)?)?;
     filesys.rename(&marker_tmp, &dest_dir.join(INSTALLED_TREE_FILE))?;
+    if let Err(error) = cas_install::write_installed_mtimes(filesys, &target_tree) {
+        log::warn!(
+            "Failed to write {}: {error:#}",
+            cas_install::INSTALLED_MTIMES
+        );
+        let _ = filesys.remove_file(&dest_dir.join(cas_install::INSTALLED_MTIMES));
+    }
     let _ = filesys.remove_dir_all(&staging_dir);
 
     Ok(stats)

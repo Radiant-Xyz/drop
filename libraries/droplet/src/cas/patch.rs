@@ -65,6 +65,7 @@ where
 
     // Load previously installed tree marker if present (enables instant local chunk & hash lookup).
     let installed_tree = cas_install::load_installed_tree(&filesys)?;
+    let installed_mtimes = cas_install::load_installed_mtimes(&filesys);
 
     // Index existing local files (file_hash -> local path) and local chunks (chunk_hash -> loc).
     let mut local_by_hash: HashMap<String, PathBuf> = HashMap::new();
@@ -74,11 +75,8 @@ where
     if let Some(prev) = &installed_tree {
         for prev_file in &prev.files {
             let full = dest_dir.join(&prev_file.path);
-            if !filesys.is_file(&full) {
-                continue;
-            }
-            if let Ok(meta) = filesys.metadata(&full) {
-                if meta.len() == prev_file.size {
+            if let Ok(meta) = filesys.symlink_metadata(&full) {
+                if meta.is_file() && meta.len() == prev_file.size {
                     local_by_hash
                         .entry(prev_file.file_hash.clone())
                         .or_insert_with(|| full.clone());
@@ -110,7 +108,7 @@ where
             }
             let rel = entry.path().strip_prefix(dest_dir)?;
             let rel_str = rel.to_string_lossy();
-            if rel_str.starts_with(STAGING_DIR_NAME) || rel_str == INSTALLED_TREE_FILE {
+            if rel_str.starts_with(".drop-cas-") {
                 continue;
             }
             if let Ok(norm) = normalize_rel_path(&rel_str) {
@@ -157,10 +155,15 @@ where
                     let norm_path = normalize_rel_path(&file.path)?;
                     let target_path = dest_dir.join(&norm_path);
 
-                    // 1. Already present at target path with matching hash? Verify on disk.
+                    // 1. Already present at target path with matching hash? Verify via sidecar or BLAKE3.
                     if local_by_path_hash.get(&norm_path) == Some(&file.file_hash)
-                        && filesys.is_file(&target_path)
-                        && filesys.hash_file(&target_path)? == file.file_hash
+                        && cas_install::verify_file_unmodified(
+                            &filesys,
+                            &norm_path,
+                            file.size,
+                            &file.file_hash,
+                            installed_mtimes.as_ref(),
+                        )?
                     {
                         local_stats.files_unchanged += 1;
                         local_stats.unchanged_bytes += file.size;
@@ -368,13 +371,16 @@ where
     stats.files_removed =
         cas_install::remove_obsolete(&filesys, installed_tree.as_ref(), target_tree)?;
 
-    // Persist installed tree marker atomically and clean up staging directory.
+    // Persist installed tree marker atomically, refresh mtime cache, and clean up staging directory.
     let marker_bytes = serde_json::to_vec(target_tree)?;
     let marker_tmp = staging_dir.join(INSTALLED_TREE_FILE);
     let mut mf = filesys.create_file(&marker_tmp)?;
     mf.write_all(&marker_bytes)?;
     mf.sync_all()?;
     filesys.rename(&marker_tmp, &dest_dir.join(INSTALLED_TREE_FILE))?;
+    if cas_install::write_installed_mtimes(&filesys, target_tree).is_err() {
+        let _ = filesys.remove_file(&dest_dir.join(cas_install::INSTALLED_MTIMES));
+    }
     let _ = filesys.remove_dir_all(&staging_dir);
 
     Ok(stats)

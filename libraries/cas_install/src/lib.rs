@@ -17,10 +17,16 @@ mod locking;
 pub use locking::FileLock;
 mod state;
 pub use state::{read_state, update_state};
+mod mtimes;
+pub use mtimes::{
+    FileStamp, InstalledMtimes, load_installed_mtimes, verify_file_unmodified,
+    write_installed_mtimes,
+};
 mod ownership;
 pub use ownership::{InstallationLease, UninstallOutcome, install_directory_name};
 
 pub const BACKUPS: &str = ".drop-cas-backups";
+pub const INSTALLED_MTIMES: &str = ".drop-cas-mtimes.json";
 pub const INSTALLED_TREE: &str = ".drop-cas-tree.json";
 
 pub fn normalize_relative_path(raw: &str) -> Result<String> {
@@ -239,26 +245,20 @@ pub fn remove_obsolete(
     let mut removed = 0;
     let mut empty_parents = HashSet::new();
     if let Some(previous) = previous {
+        let mut obsolete = Vec::new();
         for file in &previous.files {
             validate_path(&file.path)?;
-            if paths.contains(file.path.as_str()) {
-                continue;
+            if !paths.contains(file.path.as_str()) {
+                obsolete.push(file);
             }
+        }
+        let mtimes = load_installed_mtimes(root);
+        for file in mtimes::verify_unmodified_batch(root, &obsolete, mtimes.as_ref())? {
             let path = root.path().join(&file.path);
-            let metadata = match root.symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if metadata.is_file()
-                && metadata.len() == file.size
-                && root.hash_file(&path)? == file.file_hash
-            {
-                root.remove_file(&path)?;
-                removed += 1;
-                if let Some(parent) = path.parent() {
-                    empty_parents.insert(parent.to_path_buf());
-                }
+            root.remove_file(&path)?;
+            removed += 1;
+            if let Some(parent) = path.parent() {
+                empty_parents.insert(parent.to_path_buf());
             }
         }
     }
@@ -299,6 +299,7 @@ mod tests {
             "a/file ",
             ".DROP-CAS-backups/player",
             ".drop-cas-staging/file",
+            ".drop-cas-mtimes.json",
             ".drop-cas-tree.json",
         ] {
             assert!(normalize_relative_path(bad).is_err(), "accepted {bad}");

@@ -109,43 +109,41 @@ impl InstallationLease {
     }
 
     /// Remove only unmodified tracked CAS game files, `.drop-cas-staging/`,
-    /// and `.drop-cas-tree.json`. Prunes empty subdirectories bottom-up and
-    /// keeps any untracked user files, modified files, or `.drop-cas-backups/`,
-    /// along with `.drop-cas-owner.json` when user data remains so the same
-    /// game can cleanly reinstall over them later.
+    /// `.drop-cas-mtimes.json`, and `.drop-cas-tree.json`. Prunes empty
+    /// subdirectories bottom-up and keeps any untracked user files, modified
+    /// files, or `.drop-cas-backups/`, along with `.drop-cas-owner.json` when
+    /// user data remains so the same game can cleanly reinstall over them later.
     pub fn uninstall(self) -> Result<UninstallOutcome> {
         let Self { root, _lock } = self;
         let path = root.path().to_path_buf();
         let installed_tree = load_installed_tree(&root)?;
+        let installed_mtimes = super::load_installed_mtimes(&root);
 
         let mut removed_files = 0usize;
         let mut empty_candidates: HashSet<PathBuf> = HashSet::new();
         if let Some(tree) = installed_tree {
-            for file in &tree.files {
-                super::validate_path(&file.path)?;
+            let entries: Vec<_> = tree.files.iter().collect();
+            for file in
+                super::mtimes::verify_unmodified_batch(&root, &entries, installed_mtimes.as_ref())?
+            {
                 let file_path = path.join(&file.path);
-                let metadata = match root.symlink_metadata(&file_path) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                if metadata.is_file()
-                    && metadata.len() == file.size
-                    && root.hash_file(&file_path)? == file.file_hash
+                root.remove_file(&file_path)?;
+                removed_files += 1;
+                if let Some(parent) = file_path.parent()
+                    && parent != path
                 {
-                    root.remove_file(&file_path)?;
-                    removed_files += 1;
-                    if let Some(parent) = file_path.parent()
-                        && parent != path
-                    {
-                        empty_candidates.insert(parent.to_path_buf());
-                    }
+                    empty_candidates.insert(parent.to_path_buf());
                 }
             }
             super::prune_empty_ancestors(&root, &empty_candidates)?;
         }
 
         match root.remove_dir_all(&path.join(STAGING)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        match root.remove_file(&path.join(super::INSTALLED_MTIMES)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -396,5 +394,155 @@ mod tests {
         fs::write(path.join("keep"), b"unowned player data").unwrap();
         let _ = lease.uninstall();
         assert_eq!(fs::read(path.join("keep")).unwrap(), b"unowned player data");
+    }
+
+    #[test]
+    fn uninstall_with_mtimes_sidecar_removes_unmodified_and_preserves_same_size_edits() {
+        use droplet_types::{CAS_TREE_FORMAT, TreeFileEntry, TreeManifest};
+        use std::time::{Duration, SystemTime};
+
+        let set_mtime = |file_path: &Path, time: SystemTime| {
+            let file = fs::OpenOptions::new().write(true).open(file_path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+
+        let old_time = SystemTime::now() - Duration::from_secs(120);
+        let newer_time = SystemTime::now() - Duration::from_secs(10);
+
+        // Case A: clean install with unmodified + touched-unmodified -> directory removed cleanly
+        let parent = tempfile::tempdir().unwrap();
+        let clean_path = parent.path().join("sidecar-clean");
+        let clean_lease = InstallationLease::acquire(&clean_path, "game", None, false).unwrap();
+        let untouched = b"untouched-bytes";
+        let touched = b"touched-bytes--";
+        fs::create_dir_all(clean_path.join("sub")).unwrap();
+        fs::write(clean_path.join("untouched.bin"), untouched).unwrap();
+        fs::write(clean_path.join("sub/touched.bin"), touched).unwrap();
+        set_mtime(&clean_path.join("untouched.bin"), old_time);
+        set_mtime(&clean_path.join("sub/touched.bin"), old_time);
+
+        let clean_tree = TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: (untouched.len() + touched.len()) as u64,
+            files: vec![
+                TreeFileEntry {
+                    path: "untouched.bin".into(),
+                    size: untouched.len() as u64,
+                    executable: false,
+                    file_hash: blake3::hash(untouched).to_hex().to_string(),
+                },
+                TreeFileEntry {
+                    path: "sub/touched.bin".into(),
+                    size: touched.len() as u64,
+                    executable: false,
+                    file_hash: blake3::hash(touched).to_hex().to_string(),
+                },
+            ],
+        };
+        fs::write(
+            clean_path.join(super::super::INSTALLED_TREE),
+            serde_json::to_vec(&clean_tree).unwrap(),
+        )
+        .unwrap();
+        super::super::write_installed_mtimes(&clean_lease.root, &clean_tree).unwrap();
+        // Touch mtime without changing contents -> falls back to BLAKE3 and still removes.
+        set_mtime(&clean_path.join("sub/touched.bin"), newer_time);
+
+        let clean_outcome = clean_lease.uninstall().unwrap();
+        assert!(clean_outcome.directory_removed);
+        assert_eq!(clean_outcome.removed_files, 2);
+        assert!(!clean_path.exists());
+        drop(clean_outcome.lock);
+
+        // Case B: one unmodified tracked file + one same-size modified file -> modified preserved
+        let dirty_path = parent.path().join("sidecar-dirty");
+        let dirty_lease = InstallationLease::acquire(&dirty_path, "game", None, false).unwrap();
+        let edited_default = b"default-aaaa";
+        let edited_player = b"default-bbbb";
+        fs::write(dirty_path.join("untouched.bin"), untouched).unwrap();
+        fs::write(dirty_path.join("config.bin"), edited_default).unwrap();
+        set_mtime(&dirty_path.join("untouched.bin"), old_time);
+        set_mtime(&dirty_path.join("config.bin"), old_time);
+
+        let dirty_tree = TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: (untouched.len() + edited_default.len()) as u64,
+            files: vec![
+                TreeFileEntry {
+                    path: "untouched.bin".into(),
+                    size: untouched.len() as u64,
+                    executable: false,
+                    file_hash: blake3::hash(untouched).to_hex().to_string(),
+                },
+                TreeFileEntry {
+                    path: "config.bin".into(),
+                    size: edited_default.len() as u64,
+                    executable: false,
+                    file_hash: blake3::hash(edited_default).to_hex().to_string(),
+                },
+            ],
+        };
+        fs::write(
+            dirty_path.join(super::super::INSTALLED_TREE),
+            serde_json::to_vec(&dirty_tree).unwrap(),
+        )
+        .unwrap();
+        super::super::write_installed_mtimes(&dirty_lease.root, &dirty_tree).unwrap();
+
+        fs::write(dirty_path.join("config.bin"), edited_player).unwrap();
+        set_mtime(&dirty_path.join("config.bin"), newer_time);
+
+        let dirty_outcome = dirty_lease.uninstall().unwrap();
+        assert!(!dirty_outcome.directory_removed);
+        assert_eq!(dirty_outcome.removed_files, 1);
+        assert_eq!(dirty_outcome.remaining_entries, vec!["config.bin".to_string()]);
+        assert!(!dirty_path.join(super::super::INSTALLED_MTIMES).exists());
+        assert!(!dirty_path.join("untouched.bin").exists());
+        assert_eq!(fs::read(dirty_path.join("config.bin")).unwrap(), edited_player);
+        drop(dirty_outcome.lock);
+    }
+
+    #[test]
+    fn uninstall_without_mtimes_sidecar_uses_parallel_fallback() {
+        use droplet_types::{CAS_TREE_FORMAT, TreeFileEntry, TreeManifest};
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("no-sidecar");
+        let lease = InstallationLease::acquire(&path, "game", None, false).unwrap();
+
+        let mut entries = Vec::new();
+        for i in 0..16 {
+            let rel = format!("dir{}/file{i}.bin", i % 4);
+            let data = format!("payload-{i:02}").into_bytes();
+            let full = path.join(&rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, &data).unwrap();
+            entries.push(TreeFileEntry {
+                path: rel,
+                size: data.len() as u64,
+                executable: false,
+                file_hash: blake3::hash(&data).to_hex().to_string(),
+            });
+        }
+        // Modify one tracked file to the same size; leave out .drop-cas-mtimes.json.
+        fs::write(path.join("dir0/file0.bin"), b"MODIFIED--").unwrap();
+
+        let tree = TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: entries.iter().map(|e| e.size).sum(),
+            files: entries,
+        };
+        fs::write(
+            path.join(super::super::INSTALLED_TREE),
+            serde_json::to_vec(&tree).unwrap(),
+        )
+        .unwrap();
+
+        let outcome = lease.uninstall().unwrap();
+        assert!(!outcome.directory_removed);
+        assert_eq!(outcome.removed_files, 15);
+        assert_eq!(outcome.remaining_entries, vec!["dir0".to_string()]);
+        assert_eq!(fs::read(path.join("dir0/file0.bin")).unwrap(), b"MODIFIED--");
+        assert!(!path.join("dir1").exists());
+        drop(outcome.lock);
     }
 }

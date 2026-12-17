@@ -1900,3 +1900,48 @@ fn aes_zip_authenticates_empty_entries_and_rejects_truncated_payloads() {
         .unwrap();
     }
 }
+
+#[test]
+fn checkout_writes_mtimes_sidecar_and_patch_preserves_same_size_user_edit() {
+    let temp = TempDir::new().unwrap();
+    let store = LocalCasStore::open(temp.path().join("store")).unwrap();
+    let source = temp.path().join("source");
+    let install = temp.path().join("install");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("asset.bin"), b"asset-v1-stable").unwrap();
+    fs::write(source.join("config.ini"), b"default-cfg1").unwrap();
+
+    let config = IngestConfig::default();
+    let (t1, _) = ingest_snapshot(&store, &source, &config, None, &[], |_, _, _| {}).unwrap();
+    checkout_or_patch(&store, &t1, &install, |_, _, _| {}).unwrap();
+
+    let sidecar_path = install.join(cas_install::INSTALLED_MTIMES);
+    assert!(sidecar_path.is_file());
+    let root = cas_install::Root::open(&install).unwrap();
+    let loaded = cas_install::load_installed_mtimes(&root).expect("mtimes sidecar should load");
+    assert_eq!(loaded.files.len(), 2);
+
+    // Same-size edit on a tracked file must still be detected and backed up on patch.
+    let player_edit = b"player--cfg9";
+    assert_eq!(player_edit.len(), b"default-cfg1".len());
+    fs::write(install.join("config.ini"), player_edit).unwrap();
+
+    fs::write(source.join("config.ini"), b"default-cfg2").unwrap();
+    let (t2, _) = ingest_snapshot(&store, &source, &config, None, &[], |_, _, _| {}).unwrap();
+    let report = checkout_or_patch(&store, &t2, &install, |_, _, _| {}).unwrap();
+
+    assert_eq!(report.files_unchanged, 1);
+    assert_eq!(report.files_backed_up, 1);
+    assert_eq!(fs::read(install.join("config.ini")).unwrap(), b"default-cfg2");
+    let backup = install
+        .join(cas_install::BACKUPS)
+        .join(blake3::hash(player_edit).to_hex().as_str())
+        .join("config.ini");
+    assert_eq!(fs::read(backup).unwrap(), player_edit);
+
+    let refreshed = cas_install::load_installed_mtimes(&root).expect("updated sidecar should load");
+    assert_eq!(
+        refreshed.files["config.ini"].file_hash,
+        blake3::hash(b"default-cfg2").to_hex().to_string()
+    );
+}
