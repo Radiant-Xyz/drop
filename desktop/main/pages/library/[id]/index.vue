@@ -1295,20 +1295,24 @@ async function uninstall() {
         !outcome.directory_removed &&
         outcome.remaining_entries.length > 0
       ) {
-        const preview = outcome.remaining_entries.slice(0, 5);
-        const extra = outcome.remaining_entries.length - preview.length;
-        const summary =
-          extra > 0
-            ? `${preview.join(", ")} (+${extra} more)`
-            : preview.join(", ");
-        const location = outcome.install_dir
-          ? ` in "${outcome.install_dir}"`
-          : "";
+        const maxItems = 50;
+        const items = outcome.remaining_entries.slice(0, maxItems);
+        const extra = outcome.remaining_entries.length - items.length;
+        if (extra > 0) {
+          items.push(`… and ${extra} more`);
+        }
         createModal(
           ModalType.Notification,
           {
             title: `User files preserved for "${game.mName}"`,
-            description: `Game files were removed, but untracked or modified user data (${summary}) was kept${location}. Reinstalling this game later will keep using that folder.`,
+            description:
+              "Game files were removed, while the following untracked or modified items were kept:",
+            items,
+            detail: outcome.install_dir
+              ? { label: "Location", value: outcome.install_dir }
+              : undefined,
+            footerNote:
+              "Reinstalling this game later will keep using this folder.",
             buttonText: "Close",
           },
           (e, c) => c(),
