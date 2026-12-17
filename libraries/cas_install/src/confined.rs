@@ -204,6 +204,10 @@ impl Root {
         let (dir, name) = self.parent(path, false)?;
         dir.remove_file(name)
     }
+    pub fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        let (dir, name) = self.parent(path, false)?;
+        dir.remove_dir(name)
+    }
     pub fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         let (dir, name) = self.parent(path, false)?;
         // Fail closed on a substituted staging link, rather than following it.
@@ -211,8 +215,8 @@ impl Root {
         drop(owned);
         dir.remove_dir_all(name)
     }
-    pub fn remove_owned(self) -> io::Result<()> {
-        self.directory.remove_open_dir_all()
+    pub fn remove_owned_if_empty(self) -> io::Result<()> {
+        self.directory.remove_open_dir()
     }
     pub fn set_permissions(&self, path: &Path, permissions: fs::Permissions) -> io::Result<()> {
         self.open_file(path)?.set_permissions(permissions)

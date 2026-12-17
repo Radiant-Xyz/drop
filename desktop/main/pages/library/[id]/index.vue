@@ -1277,9 +1277,54 @@ async function queue() {
   router.push("/queue");
 }
 
+interface CasUninstallOutcome {
+  install_dir: string | null;
+  removed_files: number;
+  directory_removed: boolean;
+  remaining_entries: string[];
+}
+
 async function uninstall() {
   if (isCasGame.value) {
-    await invoke("uninstall_cas_game", { gameId: game.id });
+    try {
+      const outcome = await invoke<CasUninstallOutcome>("uninstall_cas_game", {
+        gameId: game.id,
+      });
+      if (
+        outcome &&
+        !outcome.directory_removed &&
+        outcome.remaining_entries.length > 0
+      ) {
+        const preview = outcome.remaining_entries.slice(0, 5);
+        const extra = outcome.remaining_entries.length - preview.length;
+        const summary =
+          extra > 0
+            ? `${preview.join(", ")} (+${extra} more)`
+            : preview.join(", ");
+        const location = outcome.install_dir
+          ? ` in "${outcome.install_dir}"`
+          : "";
+        createModal(
+          ModalType.Notification,
+          {
+            title: `User files preserved for "${game.mName}"`,
+            description: `Game files were removed, but untracked or modified user data (${summary}) was kept${location}. Reinstalling this game later will keep using that folder.`,
+            buttonText: "Close",
+          },
+          (e, c) => c(),
+        );
+      }
+    } catch (e) {
+      createModal(
+        ModalType.Notification,
+        {
+          title: `Couldn't uninstall "${game.mName}"`,
+          description: `Drop failed to uninstall "${game.mName}": ${e}`,
+          buttonText: "Close",
+        },
+        (e, c) => c(),
+      );
+    }
     return;
   }
   await invoke("uninstall_game", { gameId: game.id });

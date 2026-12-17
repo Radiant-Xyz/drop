@@ -1,12 +1,14 @@
 use super::{Root, load_installed_tree};
 use anyhow::{Context, Result, bail};
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const OWNER: &str = ".drop-cas-owner.json";
+const STAGING: &str = ".drop-cas-staging";
 
 /// A friendly name plus a complete identity hash remains distinct even on a
 /// case-insensitive filesystem and after punctuation is sanitized.
@@ -33,6 +35,13 @@ pub fn install_directory_name(name: &str, game_id: &str) -> String {
 pub struct InstallationLease {
     pub root: Root,
     _lock: super::FileLock,
+}
+
+pub struct UninstallOutcome {
+    pub lock: super::FileLock,
+    pub removed_files: usize,
+    pub directory_removed: bool,
+    pub remaining_entries: Vec<String>,
 }
 
 impl InstallationLease {
@@ -99,14 +108,87 @@ impl InstallationLease {
         Ok(Self { root, _lock: lock })
     }
 
-    pub fn remove(self) -> Result<super::FileLock> {
+    /// Remove only unmodified tracked CAS game files, `.drop-cas-staging/`,
+    /// and `.drop-cas-tree.json`. Prunes empty subdirectories bottom-up and
+    /// keeps any untracked user files, modified files, or `.drop-cas-backups/`,
+    /// along with `.drop-cas-owner.json` when user data remains so the same
+    /// game can cleanly reinstall over them later.
+    pub fn uninstall(self) -> Result<UninstallOutcome> {
         let Self { root, _lock } = self;
         let path = root.path().to_path_buf();
-        let parent = path.parent().context("Cannot remove a filesystem root")?;
-        let parent_root = Root::open(parent)?;
-        root.remove_owned()?;
-        parent_root.sync_directory(parent)?;
-        Ok(_lock)
+        let installed_tree = load_installed_tree(&root)?;
+
+        let mut removed_files = 0usize;
+        let mut empty_candidates: HashSet<PathBuf> = HashSet::new();
+        if let Some(tree) = installed_tree {
+            for file in &tree.files {
+                super::validate_path(&file.path)?;
+                let file_path = path.join(&file.path);
+                let metadata = match root.symlink_metadata(&file_path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if metadata.is_file()
+                    && metadata.len() == file.size
+                    && root.hash_file(&file_path)? == file.file_hash
+                {
+                    root.remove_file(&file_path)?;
+                    removed_files += 1;
+                    if let Some(parent) = file_path.parent()
+                        && parent != path
+                    {
+                        empty_candidates.insert(parent.to_path_buf());
+                    }
+                }
+            }
+            super::prune_empty_ancestors(&root, &empty_candidates)?;
+        }
+
+        match root.remove_dir_all(&path.join(STAGING)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        match root.remove_file(&path.join(super::INSTALLED_TREE)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        let mut remaining_entries: Vec<String> = root
+            .entries()?
+            .into_iter()
+            .filter(|name| name != OWNER)
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        remaining_entries.sort();
+
+        if remaining_entries.is_empty() {
+            match root.remove_file(&path.join(OWNER)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let parent = path.parent().context("Cannot remove a filesystem root")?;
+            let parent_root = Root::open(parent)?;
+            root.remove_owned_if_empty()?;
+            parent_root.sync_directory(parent)?;
+            Ok(UninstallOutcome {
+                lock: _lock,
+                removed_files,
+                directory_removed: true,
+                remaining_entries,
+            })
+        } else {
+            root.sync_directory(&path)?;
+            Ok(UninstallOutcome {
+                lock: _lock,
+                removed_files,
+                directory_removed: false,
+                remaining_entries,
+            })
+        }
     }
 }
 
@@ -175,11 +257,131 @@ mod tests {
         let hash = blake3::hash(&bytes).to_hex().to_string();
         let lease = InstallationLease::acquire(&path, "game", Some(&hash), false).unwrap();
         assert_eq!(fs::read(path.join("save.dat")).unwrap(), b"player progress");
-        let removal = lease.remove().unwrap();
-        assert!(!path.exists());
+        let outcome = lease.uninstall().unwrap();
+        assert!(!outcome.directory_removed);
+        assert_eq!(outcome.remaining_entries, vec!["save.dat".to_string()]);
+        assert_eq!(fs::read(path.join("save.dat")).unwrap(), b"player progress");
+        assert!(path.join(OWNER).exists());
+        assert!(InstallationLease::acquire(&path, "game", None, false).is_err());
+        drop(outcome.lock);
         assert!(InstallationLease::acquire(&path, "new-game", None, false).is_err());
-        drop(removal);
-        assert!(InstallationLease::acquire(&path, "new-game", None, false).is_ok());
+        assert!(InstallationLease::acquire(&path, "game", None, false).is_ok());
+    }
+
+    #[test]
+    fn clean_uninstall_removes_tracked_files_and_empty_directory() {
+        use droplet_types::{CAS_TREE_FORMAT, TreeFileEntry, TreeManifest};
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("clean-game");
+        let lease = InstallationLease::acquire(&path, "game", None, false).unwrap();
+        let bin = b"binary-bytes";
+        fs::create_dir_all(path.join("bin/sub")).unwrap();
+        fs::create_dir_all(path.join(STAGING)).unwrap();
+        fs::write(path.join(STAGING).join("part.tmp"), b"temp").unwrap();
+        fs::write(path.join("bin/sub/game.exe"), bin).unwrap();
+        let tree = TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: bin.len() as u64,
+            files: vec![TreeFileEntry {
+                path: "bin/sub/game.exe".into(),
+                size: bin.len() as u64,
+                executable: true,
+                file_hash: blake3::hash(bin).to_hex().to_string(),
+            }],
+        };
+        fs::write(
+            path.join(super::super::INSTALLED_TREE),
+            serde_json::to_vec(&tree).unwrap(),
+        )
+        .unwrap();
+
+        let outcome = lease.uninstall().unwrap();
+        assert!(outcome.directory_removed);
+        assert_eq!(outcome.removed_files, 1);
+        assert!(outcome.remaining_entries.is_empty());
+        assert!(!path.exists());
+        drop(outcome.lock);
+    }
+
+    #[test]
+    fn uninstall_preserves_untracked_modified_and_backup_files_for_reinstall() {
+        use droplet_types::{CAS_TREE_FORMAT, TreeFileEntry, TreeManifest};
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("user-data-game");
+        let lease = InstallationLease::acquire(&path, "game", None, false).unwrap();
+        let asset = b"asset-v1";
+        let config_default = b"default-ini";
+        fs::create_dir_all(path.join("assets/empty_dir")).unwrap();
+        fs::create_dir_all(path.join("Saves")).unwrap();
+        fs::create_dir_all(path.join(super::super::BACKUPS).join("abc")).unwrap();
+        fs::write(path.join("assets/empty_dir/pak.bin"), asset).unwrap();
+        fs::write(path.join("config.ini"), b"player-edited-ini").unwrap();
+        fs::write(path.join("Saves/slot1.sav"), b"save-bytes").unwrap();
+        fs::write(
+            path.join(super::super::BACKUPS).join("abc/config.ini"),
+            b"backup-copy",
+        )
+        .unwrap();
+        let tree = TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: (asset.len() + config_default.len()) as u64,
+            files: vec![
+                TreeFileEntry {
+                    path: "assets/empty_dir/pak.bin".into(),
+                    size: asset.len() as u64,
+                    executable: false,
+                    file_hash: blake3::hash(asset).to_hex().to_string(),
+                },
+                TreeFileEntry {
+                    path: "config.ini".into(),
+                    size: config_default.len() as u64,
+                    executable: false,
+                    file_hash: blake3::hash(config_default).to_hex().to_string(),
+                },
+            ],
+        };
+        fs::write(
+            path.join(super::super::INSTALLED_TREE),
+            serde_json::to_vec(&tree).unwrap(),
+        )
+        .unwrap();
+
+        let outcome = lease.uninstall().unwrap();
+        assert!(!outcome.directory_removed);
+        assert_eq!(outcome.removed_files, 1);
+        assert_eq!(
+            outcome.remaining_entries,
+            vec![
+                super::super::BACKUPS.to_string(),
+                "Saves".to_string(),
+                "config.ini".to_string()
+            ]
+        );
+        assert!(!path.join("assets").exists());
+        assert!(!path.join(super::super::INSTALLED_TREE).exists());
+        assert_eq!(
+            fs::read(path.join("Saves/slot1.sav")).unwrap(),
+            b"save-bytes"
+        );
+        assert_eq!(
+            fs::read(path.join("config.ini")).unwrap(),
+            b"player-edited-ini"
+        );
+        assert!(path.join(OWNER).exists());
+        drop(outcome.lock);
+        assert!(InstallationLease::acquire(&path, "other-game", None, false).is_err());
+        assert!(InstallationLease::acquire(&path, "game", None, false).is_ok());
+    }
+
+    #[test]
+    fn corrupt_manifest_aborts_uninstall_without_deleting_files() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("corrupt");
+        let lease = InstallationLease::acquire(&path, "game", None, false).unwrap();
+        fs::write(path.join(super::super::INSTALLED_TREE), b"not-json").unwrap();
+        fs::write(path.join("save.dat"), b"player").unwrap();
+        assert!(lease.uninstall().is_err());
+        assert_eq!(fs::read(path.join("save.dat")).unwrap(), b"player");
     }
 
     #[cfg(unix)]
@@ -192,7 +394,7 @@ mod tests {
         fs::rename(&path, &moved).unwrap();
         fs::create_dir(&path).unwrap();
         fs::write(path.join("keep"), b"unowned player data").unwrap();
-        let _ = lease.remove();
+        let _ = lease.uninstall();
         assert_eq!(fs::read(path.join("keep")).unwrap(), b"unowned player data");
     }
 }

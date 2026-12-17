@@ -4,7 +4,7 @@ use droplet_types::{CAS_TREE_FORMAT, TreeManifest};
 use std::{
     collections::HashSet,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 mod bounded;
@@ -18,7 +18,7 @@ pub use locking::FileLock;
 mod state;
 pub use state::{read_state, update_state};
 mod ownership;
-pub use ownership::{InstallationLease, install_directory_name};
+pub use ownership::{InstallationLease, UninstallOutcome, install_directory_name};
 
 pub const BACKUPS: &str = ".drop-cas-backups";
 pub const INSTALLED_TREE: &str = ".drop-cas-tree.json";
@@ -37,7 +37,7 @@ pub fn normalize_relative_path(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
-fn validate_path(relative: &str) -> Result<()> {
+pub(crate) fn validate_path(relative: &str) -> Result<()> {
     if relative.is_empty()
         || relative.starts_with(['/', '\\'])
         || relative.contains([':', '\0', '\\'])
@@ -197,6 +197,38 @@ pub fn replace_file(
     Ok(backed_up)
 }
 
+pub(crate) fn prune_empty_ancestors(
+    root: &Root,
+    directories: &HashSet<PathBuf>,
+) -> Result<()> {
+    let mut sorted: Vec<&PathBuf> = directories
+        .iter()
+        .filter(|dir| *dir != root.path() && dir.starts_with(root.path()))
+        .collect();
+    sorted.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    for dir in sorted {
+        let mut cursor = dir.as_path();
+        while cursor != root.path() && cursor.starts_with(root.path()) {
+            match root.remove_dir(cursor) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => break,
+                Err(error) => return Err(error.into()),
+            }
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            cursor = parent;
+        }
+    }
+    Ok(())
+}
+
 pub fn remove_obsolete(
     root: &Root,
     previous: Option<&TreeManifest>,
@@ -205,6 +237,7 @@ pub fn remove_obsolete(
     validate_tree(target)?;
     let paths: HashSet<_> = target.files.iter().map(|file| file.path.as_str()).collect();
     let mut removed = 0;
+    let mut empty_parents = HashSet::new();
     if let Some(previous) = previous {
         for file in &previous.files {
             validate_path(&file.path)?;
@@ -223,9 +256,13 @@ pub fn remove_obsolete(
             {
                 root.remove_file(&path)?;
                 removed += 1;
+                if let Some(parent) = path.parent() {
+                    empty_parents.insert(parent.to_path_buf());
+                }
             }
         }
     }
+    prune_empty_ancestors(root, &empty_parents)?;
     Ok(removed)
 }
 
@@ -417,5 +454,56 @@ mod tests {
             .join(blake3::hash(b"player configuration").to_hex().as_str())
             .join("config.ini");
         assert_eq!(fs::read(backup).unwrap(), b"player configuration");
+    }
+
+    #[test]
+    fn remove_obsolete_prunes_empty_subdirectories_only() {
+        let root = tempfile::tempdir().unwrap();
+        let data_a = b"old-a";
+        let data_b = b"old-b";
+        let data_keep = b"stay";
+        let prev_dir = root.path().join("empty_sub/nested");
+        let user_dir = root.path().join("with_user");
+        fs::create_dir_all(&prev_dir).unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(prev_dir.join("obsolete.bin"), data_a).unwrap();
+        fs::write(user_dir.join("obsolete.bin"), data_b).unwrap();
+        fs::write(user_dir.join("player_save.dat"), b"save").unwrap();
+        fs::write(root.path().join("keep.bin"), data_keep).unwrap();
+
+        let previous = TreeManifest {
+            format: CAS_TREE_FORMAT.into(),
+            total_size: (data_a.len() + data_b.len() + data_keep.len()) as u64,
+            files: vec![
+                TreeFileEntry {
+                    path: "empty_sub/nested/obsolete.bin".into(),
+                    size: data_a.len() as u64,
+                    executable: false,
+                    file_hash: blake3::hash(data_a).to_hex().to_string(),
+                },
+                TreeFileEntry {
+                    path: "with_user/obsolete.bin".into(),
+                    size: data_b.len() as u64,
+                    executable: false,
+                    file_hash: blake3::hash(data_b).to_hex().to_string(),
+                },
+                TreeFileEntry {
+                    path: "keep.bin".into(),
+                    size: data_keep.len() as u64,
+                    executable: false,
+                    file_hash: blake3::hash(data_keep).to_hex().to_string(),
+                },
+            ],
+        };
+        let target = tree("keep.bin", data_keep);
+
+        let removed =
+            remove_obsolete(&Root::open(root.path()).unwrap(), Some(&previous), &target).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!root.path().join("empty_sub").exists());
+        assert_eq!(
+            fs::read(user_dir.join("player_save.dat")).unwrap(),
+            b"save"
+        );
     }
 }

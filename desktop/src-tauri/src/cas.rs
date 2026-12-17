@@ -762,8 +762,19 @@ async fn wait_for_cas_cleanup(completion: Option<tokio::sync::watch::Receiver<bo
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CasUninstallOutcome {
+    pub install_dir: Option<String>,
+    pub removed_files: usize,
+    pub directory_removed: bool,
+    pub remaining_entries: Vec<String>,
+}
+
 #[tauri::command]
-pub async fn uninstall_cas_game(app_handle: AppHandle, game_id: String) -> Result<(), String> {
+pub async fn uninstall_cas_game(
+    app_handle: AppHandle,
+    game_id: String,
+) -> Result<CasUninstallOutcome, String> {
     {
         let processes = process::PROCESS_MANAGER.lock();
         if processes.is_game_running(&game_id) { return Err("Close the game before uninstalling".into()); }
@@ -771,7 +782,7 @@ pub async fn uninstall_cas_game(app_handle: AppHandle, game_id: String) -> Resul
         emit_cas_transient_status(&app_handle, &game_id, ApplicationTransientStatus::Uninstalling {});
     }
     let _operation = UninstallGuard(game_id.clone());
-    let result: Result<()> = async {
+    let result: Result<CasUninstallOutcome> = async {
         let completion = {
             let active = CAS_ACTIVE_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
             active.get(&game_id).map(|download| {
@@ -780,22 +791,23 @@ pub async fn uninstall_cas_game(app_handle: AppHandle, game_id: String) -> Resul
             })
         };
         wait_for_cas_cleanup(completion).await?;
-        let destination = {
+        let (destination, install_dir) = {
             let processes = process::PROCESS_MANAGER.lock();
             if processes.is_game_running(&game_id) { bail!("Close the game before uninstalling"); }
             emit_cas_transient_status(&app_handle, &game_id, ApplicationTransientStatus::Uninstalling {});
             let installs = load_cas_installs()?;
             if let Some(record) = installs.get(&game_id) {
                 let path = Path::new(&record.install_dir);
-                if path.exists() { Some(reserve_cas_destination(&game_id, path)?) } else { None }
-            } else { None }
+                let lease = if path.exists() { Some(reserve_cas_destination(&game_id, path)?) } else { None };
+                (lease, Some(record.install_dir.clone()))
+            } else { (None, None) }
         };
         let id = game_id.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let _removal_lease = destination.map(|destination| destination.remove()).transpose()?;
+        let outcome = tokio::task::spawn_blocking(move || -> Result<Option<cas_install::UninstallOutcome>> {
+            let outcome = destination.map(|destination| destination.uninstall()).transpose()?;
             update_cas_installs(|installs| { installs.remove(&id); Ok(()) })?;
             remove_cas_pending(&id)?;
-            Ok(())
+            Ok(outcome)
         }).await.context("Uninstallation worker failed")??;
         {
             let mut db = borrow_db_mut_checked();
@@ -803,7 +815,29 @@ pub async fn uninstall_cas_game(app_handle: AppHandle, game_id: String) -> Resul
             db.applications.game_versions.remove(&cas_version_id(&game_id));
         }
         sync_cas_game_status(&app_handle, &game_id, GameDownloadStatus::Remote {}, None);
-        Ok(())
+        if let Some(outcome) = outcome {
+            if !outcome.remaining_entries.is_empty() {
+                log::info!(
+                    "Uninstalled CAS game {game_id}: removed {} tracked file(s), preserved {} user entry/entries in {:?}",
+                    outcome.removed_files,
+                    outcome.remaining_entries.len(),
+                    install_dir
+                );
+            }
+            Ok(CasUninstallOutcome {
+                install_dir,
+                removed_files: outcome.removed_files,
+                directory_removed: outcome.directory_removed,
+                remaining_entries: outcome.remaining_entries,
+            })
+        } else {
+            Ok(CasUninstallOutcome {
+                install_dir,
+                removed_files: 0,
+                directory_removed: true,
+                remaining_entries: Vec::new(),
+            })
+        }
     }.await;
     clear_cas_transient(&game_id, true);
     if result.is_err() { restore_persisted_cas_status(&app_handle, &game_id); }
