@@ -340,15 +340,19 @@ export async function resolveCasObjectPath(
   return casObjectPath(await resolveGameCasDir(gameId), objectHash);
 }
 
-export function casObjectPath(dir: string, objectHash: string): string {
+export function buildCasObjectPath(dir: string, objectHash: string): string {
   validateCasHash(objectHash);
-  const p = path.join(
+  return path.join(
     dir,
     "objects",
     objectHash.slice(0, 2),
     objectHash.slice(2, 4),
     objectHash,
   );
+}
+
+export function casObjectPath(dir: string, objectHash: string): string {
+  const p = buildCasObjectPath(dir, objectHash);
   if (!fs.existsSync(p)) {
     throw createError({ statusCode: 404, message: "CAS object not found" });
   }

@@ -4,7 +4,7 @@ import {
 } from "~/server/internal/cas/client-access";
 import { prepareCasObjectBatch } from "~/server/internal/cas/object-batch";
 import {
-  casObjectPath,
+  buildCasObjectPath,
   resolveGameCasDir,
   validateCasHash,
   validateGameId,
@@ -42,7 +42,7 @@ export default defineClientEventHandler(async (h3, { fetchUser }) => {
   const validated = hashes.map((h) => validateCasHash(h));
   await authorizeCasResources(gameId, "objects", validated);
   const dir = await resolveGameCasDir(gameId);
-  const paths = validated.map((hash) => casObjectPath(dir, hash));
+  const paths = validated.map((hash) => buildCasObjectPath(dir, hash));
 
   const { stream, length } = await prepareCasObjectBatch(paths);
   setResponseHeader(h3, "Content-Type", "application/octet-stream");
