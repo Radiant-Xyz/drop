@@ -59,3 +59,34 @@ test("shared stage contexts map measured child progress into overall progress an
   assert.equal(latestTaskStageProgress(logs).overall, 100);
   assert.equal(latestTaskStageProgress(["invalid"]), undefined);
 });
+test("taskStages clamps float overshoot and warns without failing on invalid progress", () => {
+  const progress = [];
+  const warnings = [];
+  const context = {
+    progress: (value) => progress.push(value),
+    logger: {
+      info: () => {},
+      warn: (meta, message) => warnings.push({ meta, message }),
+    },
+    addAction: () => {},
+  };
+  const stages = taskStages(context, ["Downloading", "Saving"]);
+  stages.start("Downloading");
+  const child = stages.context("Downloading");
+  // Simulate IEEE-754 accumulation across 11 items: 100.00000000000001
+  child.progress((100 / 11) * 11 + 1e-14);
+  assert.equal(progress.at(-1), 50);
+  assert.equal(warnings.length, 0);
+
+  // Invalid progress updates must warn rather than throw.
+  assert.doesNotThrow(() => {
+    child.progress(NaN);
+    child.progress(-5);
+    child.progress(150);
+    stages.report("Downloading", 11, 10);
+    stages.report("Nonexistent", 1, 2);
+    stages.complete("Nonexistent");
+  });
+  assert.equal(warnings.length, 6);
+  assert.equal(progress.at(-1), 50);
+});
