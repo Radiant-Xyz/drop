@@ -669,7 +669,7 @@ async function handleCasGameCreated(payload: {
   withMetadata: boolean;
 }) {
   if (payload.withMetadata) {
-    await navigateTo(`/admin/tasks/${payload.taskId}`);
+    await navigateTo(`/admin/task/${payload.taskId}`);
     return;
   }
   // Manual game creation finishes almost immediately; refresh the list so the new card appears.
