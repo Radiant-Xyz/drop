@@ -38,6 +38,9 @@ export type ModalDatas = {
   [ModalType.Notification]: {
     title: string;
     description: string;
+    items?: string[];
+    detail?: string | { label: string; value: string };
+    footerNote?: string;
     buttonText?: string;
   };
   [ModalType.TextInput]: {

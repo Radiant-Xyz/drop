@@ -7,16 +7,16 @@
         class="flex min-h-full items-start justify-center p-4 text-center sm:items-center sm:p-0"
       >
         <div
-          class="relative transform rounded-lg bg-zinc-900 text-left shadow-xl transition-all sm:my-8 sm:w-full sm:max-w-lg"
+          class="relative w-full max-w-lg transform rounded-lg bg-zinc-900 text-left shadow-xl transition-all sm:my-8"
         >
           <div class="px-4 pb-4 pt-5 space-y-4 sm:p-6 sm:pb-4">
             <div class="sm:flex sm:items-start">
-              <div class="mt-3 text-center sm:mt-0 sm:text-left">
-                <h3 class="text-base font-semibold text-zinc-100">
+              <div class="mt-3 w-full min-w-0 flex-1 text-center sm:mt-0 sm:text-left">
+                <h3 class="text-base font-semibold text-zinc-100 break-words [overflow-wrap:anywhere]">
                   {{ props.data.title }}
                 </h3>
                 <div class="mt-2">
-                  <p class="text-sm text-zinc-400">
+                  <p class="text-sm text-zinc-400 break-words [overflow-wrap:anywhere]">
                     {{ props.data.description }}
                   </p>
                 </div>
