@@ -79,16 +79,29 @@ filesystem supports advisory locking across every host accessing the pool.
 
 ## Client transfers
 
+Drop's Node server acts as the control plane: it enforces user authentication,
+age restrictions and snapshot membership, serves tree manifests
+(`/api/v1/cas/client/games/<id>/trees/<hash>`), verifies pool readability, and
+mints short-lived HMAC-SHA256 download grants
+(`/api/v1/cas/client/games/<id>/grant`).
+
+Bulk recipe and object transfers run exclusively through Torrential under
+`/api/v1/depot/cas/*`, authenticated by the bearer grant and authorized against
+the cached reachable closure for the granted tree hash. Set `DROP_CAS_GRANT_SECRET`
+(minimum 32 characters) when running Torrential separately; otherwise the server
+generates a per-process secret automatically and injects it into the managed
+Torrential child process.
+
 The [transfer limits](../../../../libraries/cas_install/transfer-limits.json)
-bound decoded metadata, batch sizes and the server's exact resource index.
-The desktop client splits oversized object batches and can fetch a single large
-object separately. A large individual file or delta base can still require
-substantial memory. Existing stores with metadata above the limits may need a
-larger configured limit and a rebuild of both the client and the server.
+bound decoded metadata, batch sizes and wire responses. The desktop client
+splits oversized object batches and can fetch a single large object separately.
+A large individual file or delta base can still require substantial memory.
+Existing stores with metadata above the limits may need a larger configured limit
+and a rebuild of both the client and the server.
 
 Ingest keeps existing recipes intact so clients can continue reading published
-snapshots during the upload. A generation change during indexing can require
-a retry. Other active operations prevent reuse of the resource index.
+snapshots during the upload, while maintenance operations mark the pool
+unreadable for new grants until publication finishes.
 
 ## Library size on disk
 

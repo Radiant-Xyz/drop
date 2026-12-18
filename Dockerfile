@@ -43,7 +43,8 @@ RUN cargo build --locked --release --manifest-path ./torrential/Cargo.toml \
 FROM rust-build AS cas-tests
 RUN cargo test --locked --manifest-path ./libraries/cas_install/Cargo.toml \
     && cargo test --locked --manifest-path ./libraries/droplet/Cargo.toml --all-features --lib \
-    && cargo test --locked --manifest-path ./cli/Cargo.toml
+    && cargo test --locked --manifest-path ./cli/Cargo.toml \
+    && cargo test --locked --manifest-path ./torrential/Cargo.toml --lib
 
 ### BUILD APP
 FROM deps AS build-system
