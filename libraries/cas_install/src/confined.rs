@@ -23,6 +23,12 @@ impl Root {
             path: path.into(),
         })
     }
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            directory: self.directory.try_clone()?,
+            path: self.path.clone(),
+        })
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }

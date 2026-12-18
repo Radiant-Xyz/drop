@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1242,7 +1242,10 @@ async fn fetch_recipe(
 
 const OBJECT_BATCH_SIZE: usize = 256;
 const RECIPE_BATCH_SIZE: usize = 64;
-const BATCH_PIPELINE_DEPTH: usize = 4;
+const BATCH_PIPELINE_DEPTH: usize = 8;
+const CHUNKED_FILE_CONCURRENCY: usize = 4;
+const PER_FILE_PIPELINE_DEPTH: usize = 6;
+const WRITER_CHANNEL_DEPTH: usize = 2;
 const DEPOT_HEADER: &str = "x-drop-cas-depot";
 const DEPOT_HEADER_VALUE: &str = "torrential";
 const GRANT_REFRESH_LEEWAY_SECS: u64 = 60;
@@ -1507,6 +1510,47 @@ async fn fetch_recipes_batch(
     Ok(parsed.recipes)
 }
 
+fn decode_object_batch_frames(
+    body: Vec<u8>,
+    hashes: Vec<String>,
+    limits: Vec<u64>,
+) -> Result<Vec<Vec<u8>>> {
+    use rayon::prelude::*;
+
+    if hashes.len() != limits.len() {
+        bail!("CAS object limits do not match request");
+    }
+    let mut frames: Vec<(usize, usize)> = Vec::with_capacity(hashes.len());
+    let mut offset = 0usize;
+    for (expected_hash, maximum) in hashes.iter().zip(&limits) {
+        if offset + 4 > body.len() {
+            bail!("truncated CAS object batch length prefix for {expected_hash}");
+        }
+        let len = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if offset + len > body.len() {
+            bail!("truncated CAS object batch payload for {expected_hash}");
+        }
+        if len as u64 > object_frame_limit(*maximum)? {
+            bail!("CAS frame exceeds recipe limit");
+        }
+        frames.push((offset, offset + len));
+        offset += len;
+    }
+    if offset != body.len() {
+        bail!("Trailing bytes in CAS object batch");
+    }
+
+    frames
+        .into_par_iter()
+        .zip(hashes.into_par_iter())
+        .zip(limits.into_par_iter())
+        .map(|(((start, end), expected_hash), maximum)| {
+            decode_framed_object(&body[start..end], &expected_hash, maximum)
+        })
+        .collect()
+}
+
 async fn fetch_verified_objects_batch(
     depot: &CasDepotClient,
     hashes: &[String],
@@ -1545,24 +1589,13 @@ async fn fetch_verified_objects_batch(
         }
     };
     let wire_len = body.len() as u64;
-
-    let mut out = Vec::with_capacity(hashes.len());
-    let mut offset = 0usize;
-    for (expected_hash, maximum) in hashes.iter().zip(limits) {
-        if offset + 4 > body.len() {
-            bail!("truncated CAS object batch length prefix for {expected_hash}");
-        }
-        let len = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap()) as usize;
-        offset += 4;
-        if offset + len > body.len() {
-            bail!("truncated CAS object batch payload for {expected_hash}");
-        }
-        if len as u64 > object_frame_limit(*maximum)? { bail!("CAS frame exceeds recipe limit"); }
-        let raw = decode_framed_object(&body[offset..offset + len], expected_hash, *maximum)?;
-        offset += len;
-        out.push(raw);
-    }
-    if offset != body.len() { bail!("Trailing bytes in CAS object batch"); }
+    let hashes_owned = hashes.to_vec();
+    let limits_owned = limits.to_vec();
+    let out = tokio::task::spawn_blocking(move || {
+        decode_object_batch_frames(body, hashes_owned, limits_owned)
+    })
+    .await
+    .map_err(|e| anyhow!("{e}"))??;
     Ok((out, wire_len))
 }
 
@@ -1670,6 +1703,121 @@ async fn reconstruct_remote_file(
     Ok((bytes, transferred, reused))
 }
 
+fn staging_part_path(staged_path: &Path) -> PathBuf {
+    staged_path.with_file_name(format!(
+        ".{}.drop-part",
+        staged_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+    ))
+}
+
+struct CasProgressTracker {
+    app_handle: AppHandle,
+    game_id: String,
+    total_files: usize,
+    total_raw_bytes: u64,
+    processed_bytes: AtomicU64,
+    transferred_bytes: AtomicU64,
+    reused_bytes: AtomicU64,
+    done_files: AtomicUsize,
+    files_written: AtomicUsize,
+}
+
+impl CasProgressTracker {
+    fn new(app_handle: AppHandle, game_id: String, total_files: usize, total_raw_bytes: u64) -> Self {
+        Self {
+            app_handle,
+            game_id,
+            total_files,
+            total_raw_bytes,
+            processed_bytes: AtomicU64::new(0),
+            transferred_bytes: AtomicU64::new(0),
+            reused_bytes: AtomicU64::new(0),
+            done_files: AtomicUsize::new(0),
+            files_written: AtomicUsize::new(0),
+        }
+    }
+
+    fn report(&self, current_file: &str, force_queue: bool) {
+        let done = self.done_files.load(Ordering::Relaxed);
+        let proc_bytes = self.processed_bytes.load(Ordering::Relaxed);
+        let trans_bytes = self.transferred_bytes.load(Ordering::Relaxed);
+        let reused_bytes = self.reused_bytes.load(Ordering::Relaxed);
+
+        let mut should_emit = false;
+        let mut speed = 0.0;
+        let mut eta = 0.0;
+        {
+            let mut guard = CAS_ACTIVE_DOWNLOADS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = guard.get_mut(&self.game_id) {
+                let disk_progress = if self.total_raw_bytes > 0 {
+                    (proc_bytes as f64 / self.total_raw_bytes as f64).min(0.99)
+                } else if self.total_files > 0 {
+                    (done as f64 / self.total_files as f64).min(0.99)
+                } else {
+                    0.99
+                };
+                if active.is_checking {
+                    active.entry.dl_progress = Some(disk_progress);
+                    active.entry.dl_current = proc_bytes;
+                    active.entry.dl_max = self.total_raw_bytes;
+                    active.entry.disk_progress = Some(disk_progress);
+                    active.entry.disk_current = proc_bytes;
+                    active.entry.disk_max = self.total_raw_bytes;
+                } else {
+                    let dl_max = active.entry.dl_max.max(trans_bytes);
+                    let dl_progress = if dl_max > 0 {
+                        (trans_bytes as f64 / dl_max as f64).min(0.99)
+                    } else {
+                        disk_progress
+                    };
+                    active.entry.dl_progress = Some(dl_progress);
+                    active.entry.dl_current = trans_bytes;
+                    active.entry.dl_max = dl_max;
+                    active.entry.disk_progress = Some(disk_progress);
+                    active.entry.disk_current = proc_bytes;
+                    active.entry.disk_max = self.total_raw_bytes;
+                }
+                let now = Instant::now();
+                let phase_bytes = proc_bytes.saturating_sub(active.phase_base_bytes);
+                let phase_started = active.started_at;
+                let bytes_per_sec = compute_rolling_speed(
+                    &mut active.speed_samples,
+                    now,
+                    phase_bytes,
+                    phase_started,
+                );
+                let remaining = self.total_raw_bytes.saturating_sub(proc_bytes) as f64;
+                eta = if bytes_per_sec > 1.0 { remaining / bytes_per_sec } else { 0.0 };
+                // queue.vue formats `stats.speed` with `formatKilobytes(stats.speed)` (KB/s)
+                speed = bytes_per_sec / 1000.0;
+                if force_queue || active.last_emit.elapsed() >= Duration::from_millis(250) {
+                    active.last_emit = Instant::now();
+                    should_emit = true;
+                }
+            }
+        }
+        if should_emit {
+            emit_cas_queue(&self.app_handle, speed, eta);
+            let _ = self.app_handle.emit(
+                "cas/progress",
+                CasProgressEvent {
+                    game_id: self.game_id.clone(),
+                    done,
+                    total: self.total_files,
+                    current_file: current_file.to_string(),
+                    transferred_bytes: trans_bytes,
+                    reused_bytes,
+                },
+            );
+        }
+    }
+}
+
 async fn cas_patch_game_inner(
     app_handle: &AppHandle,
     game_id: &str,
@@ -1735,80 +1883,12 @@ async fn cas_patch_game_inner(
         ..Default::default()
     };
     let mut staged_swaps: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
-    let mut processed_bytes: u64 = 0;
-    let mut done_files: usize = 0;
-
-    let report_progress = |done: usize, current_file: &str, proc_bytes: u64, trans_bytes: u64, reused_bytes: u64, force_queue: bool| {
-        let mut should_emit_queue = false;
-        let mut speed = 0.0;
-        let mut eta = 0.0;
-        {
-            let mut guard = CAS_ACTIVE_DOWNLOADS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(active) = guard.get_mut(game_id) {
-                let disk_progress = if total_raw_bytes > 0 {
-                    (proc_bytes as f64 / total_raw_bytes as f64).min(0.99)
-                } else if total > 0 {
-                    (done as f64 / total as f64).min(0.99)
-                } else {
-                    0.99
-                };
-                if active.is_checking {
-                    active.entry.dl_progress = Some(disk_progress);
-                    active.entry.dl_current = proc_bytes;
-                    active.entry.dl_max = total_raw_bytes;
-                    active.entry.disk_progress = Some(disk_progress);
-                    active.entry.disk_current = proc_bytes;
-                    active.entry.disk_max = total_raw_bytes;
-                } else {
-                    let dl_max = active.entry.dl_max.max(trans_bytes);
-                    let dl_progress = if dl_max > 0 {
-                        (trans_bytes as f64 / dl_max as f64).min(0.99)
-                    } else {
-                        disk_progress
-                    };
-                    active.entry.dl_progress = Some(dl_progress);
-                    active.entry.dl_current = trans_bytes;
-                    active.entry.dl_max = dl_max;
-                    active.entry.disk_progress = Some(disk_progress);
-                    active.entry.disk_current = proc_bytes;
-                    active.entry.disk_max = total_raw_bytes;
-                }
-                let now = Instant::now();
-                let phase_bytes = proc_bytes.saturating_sub(active.phase_base_bytes);
-                let phase_started = active.started_at;
-                let bytes_per_sec = compute_rolling_speed(
-                    &mut active.speed_samples,
-                    now,
-                    phase_bytes,
-                    phase_started,
-                );
-                let remaining = total_raw_bytes.saturating_sub(proc_bytes) as f64;
-                eta = if bytes_per_sec > 1.0 { remaining / bytes_per_sec } else { 0.0 };
-                // queue.vue formats `stats.speed` with `formatKilobytes(stats.speed)` (KB/s)
-                speed = bytes_per_sec / 1000.0;
-                if force_queue || active.last_emit.elapsed() >= Duration::from_millis(250) {
-                    active.last_emit = Instant::now();
-                    should_emit_queue = true;
-                }
-            }
-        }
-        if should_emit_queue {
-            emit_cas_queue(app_handle, speed, eta);
-        }
-        let _ = app_handle.emit(
-            "cas/progress",
-            CasProgressEvent {
-                game_id: game_id.to_string(),
-                done,
-                total,
-                current_file: current_file.to_string(),
-                transferred_bytes: trans_bytes,
-                reused_bytes,
-            },
-        );
-    };
+    let tracker = Arc::new(CasProgressTracker::new(
+        app_handle.clone(),
+        game_id.to_string(),
+        total,
+        total_raw_bytes,
+    ));
 
     // Pass 1: handle unchanged & locally reusable files, collect remote files needing recipes
     struct RemoteFileWork {
@@ -1839,16 +1919,10 @@ async fn cas_patch_game_inner(
         {
             stats.files_unchanged += 1;
             stats.unchanged_bytes += file.size;
-            processed_bytes = processed_bytes.saturating_add(file.size);
-            done_files += 1;
-            report_progress(
-                done_files,
-                &norm_path,
-                processed_bytes,
-                stats.transferred_bytes,
-                stats.unchanged_bytes + stats.reused_local_bytes,
-                false,
-            );
+            tracker.processed_bytes.fetch_add(file.size, Ordering::Relaxed);
+            tracker.reused_bytes.fetch_add(file.size, Ordering::Relaxed);
+            tracker.done_files.fetch_add(1, Ordering::Relaxed);
+            tracker.report(&norm_path, false);
             continue;
         }
 
@@ -1865,16 +1939,10 @@ async fn cas_patch_game_inner(
             stats.files_reused_locally += 1;
             stats.reused_local_bytes += file.size;
             staged_swaps.push((staged_path, target_path, file.executable));
-            processed_bytes = processed_bytes.saturating_add(file.size);
-            done_files += 1;
-            report_progress(
-                done_files,
-                &norm_path,
-                processed_bytes,
-                stats.transferred_bytes,
-                stats.unchanged_bytes + stats.reused_local_bytes,
-                false,
-            );
+            tracker.processed_bytes.fetch_add(file.size, Ordering::Relaxed);
+            tracker.reused_bytes.fetch_add(file.size, Ordering::Relaxed);
+            tracker.done_files.fetch_add(1, Ordering::Relaxed);
+            tracker.report(&norm_path, false);
             continue;
         }
 
@@ -1886,16 +1954,10 @@ async fn cas_patch_game_inner(
             stats.files_reused_locally += 1;
             stats.reused_local_bytes += file.size;
             staged_swaps.push((staged_path, target_path, file.executable));
-            processed_bytes = processed_bytes.saturating_add(file.size);
-            done_files += 1;
-            report_progress(
-                done_files,
-                &norm_path,
-                processed_bytes,
-                stats.transferred_bytes,
-                stats.unchanged_bytes + stats.reused_local_bytes,
-                false,
-            );
+            tracker.processed_bytes.fetch_add(file.size, Ordering::Relaxed);
+            tracker.reused_bytes.fetch_add(file.size, Ordering::Relaxed);
+            tracker.done_files.fetch_add(1, Ordering::Relaxed);
+            tracker.report(&norm_path, false);
         } else {
             remote_work.push(RemoteFileWork {
                 norm_path,
@@ -1909,6 +1971,7 @@ async fn cas_patch_game_inner(
     }
 
     // Transition from Checking -> Downloading with exact remaining network byte total
+    let processed_after_check = tracker.processed_bytes.load(Ordering::Relaxed);
     let remote_total_bytes: u64 = remote_work.iter().map(|w| w.size).sum();
     if let Some(active) = CAS_ACTIVE_DOWNLOADS
         .lock()
@@ -1918,15 +1981,15 @@ async fn cas_patch_game_inner(
         active.entry.status = "Downloading".to_string();
         active.is_checking = false;
         active.started_at = Instant::now();
-        active.phase_base_bytes = processed_bytes;
+        active.phase_base_bytes = processed_after_check;
         active.speed_samples.clear();
         active.entry.dl_current = 0;
         active.entry.dl_max = remote_total_bytes;
         active.entry.dl_progress = Some(if remote_total_bytes > 0 { 0.0 } else { 0.99 });
-        active.entry.disk_current = processed_bytes;
+        active.entry.disk_current = processed_after_check;
         active.entry.disk_max = total_raw_bytes;
         active.entry.disk_progress = Some(if total_raw_bytes > 0 {
-            (processed_bytes as f64 / total_raw_bytes as f64).min(0.99)
+            (processed_after_check as f64 / total_raw_bytes as f64).min(0.99)
         } else {
             0.99
         });
@@ -1989,32 +2052,46 @@ async fn cas_patch_game_inner(
     }
 
     // Reset speed window cleanly before actual object transfers start
+    let processed_before_objects = tracker.processed_bytes.load(Ordering::Relaxed);
     if let Some(active) = CAS_ACTIVE_DOWNLOADS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(game_id)
     {
         active.started_at = Instant::now();
-        active.phase_base_bytes = processed_bytes;
+        active.phase_base_bytes = processed_before_objects;
         active.speed_samples.clear();
     }
 
-    // Pass 3: batch-fetch all Whole files together (pipelined), stream-pipeline Chunked files, decode Deltas
+    let filesys_arc = Arc::new(filesys.try_clone()?);
+
+    // Pass 3: batch-fetch Whole files (8x256 pipelined + parallel staging writes),
+    // fetch Chunked files with up to 4 concurrent file workers sharing 8 batch permits,
+    // and reconstruct any Delta files.
     let mut whole_queue: Vec<&RemoteFileWork> = Vec::new();
-    let mut other_queue: Vec<&RemoteFileWork> = Vec::new();
+    let mut chunked_queue: Vec<(&RemoteFileWork, Vec<droplet_types::ChunkRef>)> = Vec::new();
+    let mut delta_queue: Vec<(&RemoteFileWork, &FileRecipeRecord)> = Vec::new();
     for w in &remote_work {
         let rec = recipes
             .get(&w.file_hash)
             .ok_or_else(|| anyhow!("missing recipe for {}", w.file_hash))?;
         cas_install::validate_recipe(rec, w.size)?;
-        if matches!(rec.recipe, FileRecipe::Whole { .. }) {
-            whole_queue.push(w);
-        } else {
-            other_queue.push(w);
+        match &rec.recipe {
+            FileRecipe::Whole { .. } => whole_queue.push(w),
+            FileRecipe::Chunked { chunks } => chunked_queue.push((w, chunks.clone())),
+            FileRecipe::Delta { .. } => delta_queue.push((w, rec)),
         }
     }
 
-    // 3a: Whole files pipelined (4x256 bounded batches in flight)
+    // 3a: Whole files pipelined (8x256 bounded batches in flight) + parallel disk writes
+    struct WholeWriteItem {
+        target_path: PathBuf,
+        staged_path: PathBuf,
+        file_hash: String,
+        object_hash: String,
+        size: u64,
+        executable: bool,
+    }
     let mut whole_batches = cas_install::byte_batches(
         &whole_queue,
         OBJECT_BATCH_SIZE,
@@ -2022,7 +2099,9 @@ async fn cas_patch_game_inner(
         |work| work.size,
     );
     let mut whole_pipeline: VecDeque<(
-        &[&RemoteFileWork],
+        Vec<WholeWriteItem>,
+        String,
+        u64,
         AbortOnDropTask<Result<(Vec<Vec<u8>>, u64)>>,
     )> = VecDeque::new();
     loop {
@@ -2034,19 +2113,37 @@ async fn cas_patch_game_inner(
                 break;
             };
             let gid = game_id.to_string();
-            let hashes: Vec<String> = batch
-                .iter()
-                .map(|w| match &recipes[&w.file_hash].recipe {
+            let mut hashes = Vec::with_capacity(batch.len());
+            let mut limits = Vec::with_capacity(batch.len());
+            let mut write_meta = Vec::with_capacity(batch.len());
+            for w in batch {
+                let object_hash = match &recipes[&w.file_hash].recipe {
                     FileRecipe::Whole { object, .. } => object.clone(),
                     _ => unreachable!(),
-                })
-                .collect();
-            let limits: Vec<_> = batch.iter().map(|work| work.size).collect();
+                };
+                hashes.push(object_hash.clone());
+                limits.push(w.size);
+                write_meta.push(WholeWriteItem {
+                    target_path: w.target_path.clone(),
+                    staged_path: w.staged_path.clone(),
+                    file_hash: w.file_hash.clone(),
+                    object_hash,
+                    size: w.size,
+                    executable: w.executable,
+                });
+            }
+            let batch_raw_bytes: u64 = batch.iter().map(|w| w.size).sum();
+            let last_path = batch
+                .last()
+                .map(|w| w.norm_path.clone())
+                .unwrap_or_default();
             let app = app_handle.clone();
             let cancel_cl = cancel.clone();
             let depot_cl = Arc::clone(&depot);
             whole_pipeline.push_back((
-                batch,
+                write_meta,
+                last_path,
+                batch_raw_bytes,
                 AbortOnDropTask(tokio::spawn(async move {
                     retry_cas_request(&app, &gid, cancel_cl.as_ref(), || {
                         fetch_verified_objects_batch(&depot_cl, &hashes, &limits)
@@ -2055,189 +2152,331 @@ async fn cas_patch_game_inner(
                 })),
             ));
         }
-        let Some((batch, handle)) = whole_pipeline.pop_front() else {
+        let Some((write_meta, last_path, batch_raw_bytes, handle)) = whole_pipeline.pop_front()
+        else {
             break;
         };
         let (objs, wire) = handle.join().await.map_err(|e| anyhow!("{e}"))??;
-        stats.transferred_bytes += wire;
-        for (w, bytes) in batch.iter().zip(objs.into_iter()) {
-            if bytes.len() as u64 != w.size || blake3_hex(&bytes) != w.file_hash {
-                bail!("reconstructed file verification failed for {}", w.file_hash);
-            }
-            let part_path = w.staged_path.with_file_name(format!(
-                ".{}.drop-part",
-                w.staged_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file")
-            ));
-            filesys.write(&part_path, &bytes)?;
-            filesys.rename(&part_path, &w.staged_path)?;
-            stats.files_written += 1;
-            staged_swaps.push((w.staged_path.clone(), w.target_path.clone(), w.executable));
-            processed_bytes = processed_bytes.saturating_add(w.size);
-            done_files += 1;
-        }
-        if let Some(last) = batch.last() {
-            report_progress(
-                done_files,
-                &last.norm_path,
-                processed_bytes,
-                stats.transferred_bytes,
-                stats.unchanged_bytes + stats.reused_local_bytes,
-                false,
-            );
+        let written_count = write_meta.len();
+        let fs_write = Arc::clone(&filesys_arc);
+        let new_swaps = tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, PathBuf, bool)>> {
+            use rayon::prelude::*;
+            let pairs: Vec<(WholeWriteItem, Vec<u8>)> = write_meta.into_iter().zip(objs).collect();
+            pairs
+                .into_par_iter()
+                .map(|(item, bytes)| {
+                    if bytes.len() as u64 != item.size
+                        || (item.object_hash != item.file_hash
+                            && blake3_hex(&bytes) != item.file_hash)
+                    {
+                        bail!("reconstructed file verification failed for {}", item.file_hash);
+                    }
+                    let part_path = staging_part_path(&item.staged_path);
+                    fs_write.write(&part_path, &bytes)?;
+                    fs_write.rename(&part_path, &item.staged_path)?;
+                    Ok((item.staged_path, item.target_path, item.executable))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| anyhow!("{e}"))??;
+
+        staged_swaps.extend(new_swaps);
+        tracker.files_written.fetch_add(written_count, Ordering::Relaxed);
+        tracker.done_files.fetch_add(written_count, Ordering::Relaxed);
+        tracker.transferred_bytes.fetch_add(wire, Ordering::Relaxed);
+        tracker.processed_bytes.fetch_add(batch_raw_bytes, Ordering::Relaxed);
+        if !last_path.is_empty() {
+            tracker.report(&last_path, false);
         }
     }
 
-    // 3b: Chunked (streamed + pipelined 4x256 chunks in flight) and Delta files
-    for w in other_queue {
+    // 3b: Chunked files — up to 4 concurrent file workers sharing 8 global batch permits
+    struct ChunkedFileTask {
+        norm_path: String,
+        target_path: PathBuf,
+        staged_path: PathBuf,
+        file_hash: String,
+        size: u64,
+        executable: bool,
+        chunks: Vec<droplet_types::ChunkRef>,
+    }
+    let mut chunked_tasks: Vec<ChunkedFileTask> = chunked_queue
+        .into_iter()
+        .map(|(w, chunks)| ChunkedFileTask {
+            norm_path: w.norm_path.clone(),
+            target_path: w.target_path.clone(),
+            staged_path: w.staged_path.clone(),
+            file_hash: w.file_hash.clone(),
+            size: w.size,
+            executable: w.executable,
+            chunks,
+        })
+        .collect();
+    chunked_tasks.sort_by(|a, b| b.size.cmp(&a.size));
+
+    let worker_count = chunked_tasks.len().min(CHUNKED_FILE_CONCURRENCY);
+    if worker_count > 0 {
+        let work_queue = Arc::new(Mutex::new(VecDeque::from(chunked_tasks)));
+        let batch_sem = Arc::new(tokio::sync::Semaphore::new(BATCH_PIPELINE_DEPTH));
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let mut join_set: tokio::task::JoinSet<Result<Vec<(PathBuf, PathBuf, bool)>>> =
+            tokio::task::JoinSet::new();
+
+        for _ in 0..worker_count {
+            let queue_cl = Arc::clone(&work_queue);
+            let batch_sem_cl = Arc::clone(&batch_sem);
+            let abort_cl = Arc::clone(&abort_flag);
+            let fs_worker = Arc::clone(&filesys_arc);
+            let depot_worker = Arc::clone(&depot);
+            let tracker_worker = Arc::clone(&tracker);
+            let app_worker = app_handle.clone();
+            let cancel_worker = cancel.clone();
+            let gid_worker = game_id.to_string();
+
+            join_set.spawn(async move {
+                let mut worker_swaps = Vec::new();
+                loop {
+                    if abort_cl.load(Ordering::Relaxed)
+                        || cancel_worker.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        bail!("Download cancelled");
+                    }
+                    let next_file = {
+                        queue_cl
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front()
+                    };
+                    let Some(work) = next_file else {
+                        break;
+                    };
+
+                    let part_path = staging_part_path(&work.staged_path);
+                    let out_file = fs_worker.create_file(&part_path)?;
+                    let (writer_tx, mut writer_rx) =
+                        tokio::sync::mpsc::channel::<Vec<Vec<u8>>>(WRITER_CHANNEL_DEPTH);
+                    let fetcher_ok = Arc::new(AtomicBool::new(false));
+
+                    let fs_writer = Arc::clone(&fs_worker);
+                    let part_writer = part_path.clone();
+                    let staged_writer = work.staged_path.clone();
+                    let expected_size = work.size;
+                    let expected_hash = work.file_hash.clone();
+                    let abort_writer = Arc::clone(&abort_cl);
+                    let cancel_writer = cancel_worker.clone();
+                    let fetcher_ok_writer = Arc::clone(&fetcher_ok);
+
+                    let writer_handle = tokio::task::spawn_blocking(move || -> Result<()> {
+                        let write_res = (|| -> Result<()> {
+                            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+                            let mut hasher = blake3::Hasher::new();
+                            let mut written_len = 0u64;
+
+                            while let Some(objs) = writer_rx.blocking_recv() {
+                                for raw in objs {
+                                    if abort_writer.load(Ordering::Relaxed)
+                                        || cancel_writer
+                                            .as_ref()
+                                            .is_some_and(|c| c.load(Ordering::Relaxed))
+                                    {
+                                        bail!("Download cancelled");
+                                    }
+                                    hasher.update(&raw);
+                                    writer.write_all(&raw)?;
+                                    written_len = written_len.saturating_add(raw.len() as u64);
+                                }
+                            }
+                            if !fetcher_ok_writer.load(Ordering::Acquire)
+                                || abort_writer.load(Ordering::Relaxed)
+                                || cancel_writer
+                                    .as_ref()
+                                    .is_some_and(|c| c.load(Ordering::Relaxed))
+                            {
+                                bail!("Download aborted");
+                            }
+                            writer.flush()?;
+                            drop(writer);
+                            let actual_hash = hasher.finalize().to_hex().to_string();
+                            if written_len != expected_size || actual_hash != expected_hash {
+                                bail!("reconstructed file verification failed for {expected_hash}");
+                            }
+                            fs_writer.rename(&part_writer, &staged_writer)?;
+                            Ok(())
+                        })();
+                        if write_res.is_err() {
+                            let _ = fs_writer.remove_file(&part_path);
+                        }
+                        write_res
+                    });
+
+                    let mut batch_iter = cas_install::byte_batches(
+                        &work.chunks,
+                        OBJECT_BATCH_SIZE,
+                        cas_install::TRANSFER_LIMITS.client_batch_raw_bytes,
+                        |chunk| u64::from(chunk.raw_size),
+                    )
+                    .peekable();
+                    let mut pipeline: VecDeque<AbortOnDropTask<Result<(Vec<Vec<u8>>, u64)>>> =
+                        VecDeque::new();
+
+                    let fetch_res: Result<()> = (async {
+                        loop {
+                            if abort_cl.load(Ordering::Relaxed)
+                                || cancel_worker.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+                            {
+                                bail!("Download cancelled");
+                            }
+                            while pipeline.len() < PER_FILE_PIPELINE_DEPTH {
+                                if batch_iter.peek().is_none() {
+                                    break;
+                                }
+                                // Deadlock-free permit acquisition: block only when this worker's
+                                // local pipeline is empty; top up opportunistically otherwise.
+                                let permit = if pipeline.is_empty() {
+                                    Arc::clone(&batch_sem_cl)
+                                        .acquire_owned()
+                                        .await
+                                        .map_err(|_| anyhow!("CAS batch semaphore closed"))?
+                                } else {
+                                    match Arc::clone(&batch_sem_cl).try_acquire_owned() {
+                                        Ok(p) => p,
+                                        Err(_) => break,
+                                    }
+                                };
+                                let batch = batch_iter.next().expect("peeked non-empty batch");
+                                let gid = gid_worker.clone();
+                                let hashes: Vec<String> =
+                                    batch.iter().map(|c| c.object.clone()).collect();
+                                let limits: Vec<u64> =
+                                    batch.iter().map(|chunk| u64::from(chunk.raw_size)).collect();
+                                let app = app_worker.clone();
+                                let cancel_cl = cancel_worker.clone();
+                                let depot_cl = Arc::clone(&depot_worker);
+                                pipeline.push_back(AbortOnDropTask(tokio::spawn(async move {
+                                    let res = retry_cas_request(
+                                        &app,
+                                        &gid,
+                                        cancel_cl.as_ref(),
+                                        || fetch_verified_objects_batch(&depot_cl, &hashes, &limits),
+                                    )
+                                    .await;
+                                    drop(permit);
+                                    res
+                                })));
+                            }
+                            let Some(handle) = pipeline.pop_front() else {
+                                break;
+                            };
+                            let (objs, wire) = handle.join().await.map_err(|e| anyhow!("{e}"))??;
+                            let raw_len: u64 = objs.iter().map(|v| v.len() as u64).sum();
+                            tracker_worker
+                                .transferred_bytes
+                                .fetch_add(wire, Ordering::Relaxed);
+                            tracker_worker
+                                .processed_bytes
+                                .fetch_add(raw_len, Ordering::Relaxed);
+                            tracker_worker.report(&work.norm_path, false);
+                            writer_tx
+                                .send(objs)
+                                .await
+                                .map_err(|_| anyhow!("CAS chunked file writer stopped unexpectedly"))?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+
+                    if let Err(err) = fetch_res {
+                        drop(pipeline);
+                        drop(writer_tx);
+                        let _ = writer_handle.await;
+                        return Err(err);
+                    }
+
+                    fetcher_ok.store(true, Ordering::Release);
+                    drop(writer_tx);
+                    writer_handle.await.map_err(|e| anyhow!("{e}"))??;
+
+                    tracker_worker.files_written.fetch_add(1, Ordering::Relaxed);
+                    tracker_worker.done_files.fetch_add(1, Ordering::Relaxed);
+                    tracker_worker.report(&work.norm_path, false);
+                    worker_swaps.push((work.staged_path, work.target_path, work.executable));
+                }
+                Ok(worker_swaps)
+            });
+        }
+
+        let mut first_err: Option<anyhow::Error> = None;
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(swaps)) => staged_swaps.extend(swaps),
+                Ok(Err(err)) => {
+                    abort_flag.store(true, Ordering::Relaxed);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    join_set.abort_all();
+                }
+                Err(join_err) if !join_err.is_cancelled() => {
+                    abort_flag.store(true, Ordering::Relaxed);
+                    if first_err.is_none() {
+                        first_err = Some(anyhow!("{join_err}"));
+                    }
+                    join_set.abort_all();
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+
+    // 3c: Delta files (reconstructed cleanly with base lookup)
+    for (w, rec) in delta_queue {
         if is_cancelled() {
             bail!("Download cancelled");
         }
-        let rec = &recipes[&w.file_hash];
-        match &rec.recipe {
-            FileRecipe::Chunked { chunks } => {
-                let part_path = w.staged_path.with_file_name(format!(
-                    ".{}.drop-part",
-                    w.staged_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("file")
-                ));
-                let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, filesys.create_file(&part_path)?);
-                let mut hasher = blake3::Hasher::new();
-                let mut written_len = 0u64;
-
-                let mut batch_iter = cas_install::byte_batches(chunks, OBJECT_BATCH_SIZE, cas_install::TRANSFER_LIMITS.client_batch_raw_bytes, |chunk| u64::from(chunk.raw_size));
-                let mut pipeline: VecDeque<AbortOnDropTask<Result<(Vec<Vec<u8>>, u64)>>> =
-                    VecDeque::new();
-
-                loop {
-                    if is_cancelled() {
-                        drop(writer);
-                        let _ = filesys.remove_file(&part_path);
-                        bail!("Download cancelled");
-                    }
-                    while pipeline.len() < BATCH_PIPELINE_DEPTH {
-                        let Some(batch) = batch_iter.next() else {
-                            break;
-                        };
-                        let gid = game_id.to_string();
-                        let hashes: Vec<String> = batch.iter().map(|c| c.object.clone()).collect();
-                        let limits: Vec<_> = batch.iter().map(|chunk| u64::from(chunk.raw_size)).collect();
-                        let app = app_handle.clone();
-                        let cancel_cl = cancel.clone();
-                        let depot_cl = Arc::clone(&depot);
-                        pipeline.push_back(AbortOnDropTask(tokio::spawn(async move {
-                            retry_cas_request(&app, &gid, cancel_cl.as_ref(), || {
-                                fetch_verified_objects_batch(&depot_cl, &hashes, &limits)
-                            })
-                            .await
-                        })));
-                    }
-                    let Some(handle) = pipeline.pop_front() else {
-                        break;
-                    };
-                    let (objs, wire) = handle.join().await.map_err(|e| anyhow!("{e}"))??;
-                    stats.transferred_bytes += wire;
-                    for raw in objs {
-                        hasher.update(&raw);
-                        writer.write_all(&raw)?;
-                        let len = raw.len() as u64;
-                        written_len += len;
-                        processed_bytes = processed_bytes.saturating_add(len);
-                    }
-                    report_progress(
-                        done_files,
-                        &w.norm_path,
-                        processed_bytes,
-                        stats.transferred_bytes,
-                        stats.unchanged_bytes + stats.reused_local_bytes,
-                        false,
-                    );
+        let local_ref = &local_by_hash;
+        let filesys_ref = &filesys;
+        let (bytes, wire, reused) = retry_cas_request(
+            app_handle,
+            game_id,
+            cancel.as_ref(),
+            || {
+                let mut visited = HashSet::new();
+                let depot_ref = depot.as_ref();
+                async move {
+                    reconstruct_remote_file(
+                        depot_ref,
+                        filesys_ref,
+                        rec,
+                        local_ref,
+                        0,
+                        &mut visited,
+                    )
+                    .await
                 }
-
-                writer.flush()?;
-                drop(writer);
-                let actual_hash = hasher.finalize().to_hex().to_string();
-                if written_len != w.size || actual_hash != w.file_hash {
-                    let _ = filesys.remove_file(&part_path);
-                    bail!("reconstructed file verification failed for {}", w.file_hash);
-                }
-                filesys.rename(&part_path, &w.staged_path)?;
-                stats.files_written += 1;
-                staged_swaps.push((w.staged_path.clone(), w.target_path.clone(), w.executable));
-                done_files += 1;
-                report_progress(
-                    done_files,
-                    &w.norm_path,
-                    processed_bytes,
-                    stats.transferred_bytes,
-                    stats.unchanged_bytes + stats.reused_local_bytes,
-                    false,
-                );
-            }
-            FileRecipe::Delta { .. } => {
-                let local_ref = &local_by_hash;
-                let filesys_ref = &filesys;
-                let (bytes, wire, reused) = retry_cas_request(
-                    app_handle,
-                    game_id,
-                    cancel.as_ref(),
-                    || {
-                        let mut visited = HashSet::new();
-                        let depot_ref = depot.as_ref();
-                        async move {
-                            reconstruct_remote_file(
-                                depot_ref,
-                                filesys_ref,
-                                rec,
-                                local_ref,
-                                0,
-                                &mut visited,
-                            )
-                            .await
-                        }
-                    },
-                )
-                .await?;
-                let part_path = w.staged_path.with_file_name(format!(
-                ".{}.drop-part",
-                w.staged_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file")
-            ));
-            filesys.write(&part_path, &bytes)?;
-            filesys.rename(&part_path, &w.staged_path)?;
-                stats.files_written += 1;
-                stats.transferred_bytes += wire;
-                stats.reused_local_bytes += reused;
-                staged_swaps.push((w.staged_path.clone(), w.target_path.clone(), w.executable));
-                processed_bytes = processed_bytes.saturating_add(w.size);
-                done_files += 1;
-                report_progress(
-                    done_files,
-                    &w.norm_path,
-                    processed_bytes,
-                    stats.transferred_bytes,
-                    stats.unchanged_bytes + stats.reused_local_bytes,
-                    false,
-                );
-            }
-            FileRecipe::Whole { .. } => unreachable!(),
-        }
+            },
+        )
+        .await?;
+        let part_path = staging_part_path(&w.staged_path);
+        filesys.write(&part_path, &bytes)?;
+        filesys.rename(&part_path, &w.staged_path)?;
+        tracker.files_written.fetch_add(1, Ordering::Relaxed);
+        tracker.transferred_bytes.fetch_add(wire, Ordering::Relaxed);
+        tracker.reused_bytes.fetch_add(reused, Ordering::Relaxed);
+        stats.reused_local_bytes += reused;
+        staged_swaps.push((w.staged_path.clone(), w.target_path.clone(), w.executable));
+        tracker.processed_bytes.fetch_add(w.size, Ordering::Relaxed);
+        tracker.done_files.fetch_add(1, Ordering::Relaxed);
+        tracker.report(&w.norm_path, false);
     }
 
-    report_progress(
-        done_files,
-        "Finalizing",
-        processed_bytes,
-        stats.transferred_bytes,
-        stats.unchanged_bytes + stats.reused_local_bytes,
-        true,
-    );
+    stats.files_written = tracker.files_written.load(Ordering::Relaxed);
+    stats.transferred_bytes = tracker.transferred_bytes.load(Ordering::Relaxed);
+
+    tracker.report("Finalizing", true);
 
     if is_cancelled() {
         bail!("Download cancelled");
@@ -2434,5 +2673,43 @@ mod lifecycle_tests {
             speed > 90_000_000.0 && speed < 110_000_000.0,
             "unexpected rolling speed: {speed}"
         );
+    }
+
+    #[test]
+    fn parallel_batch_decode_preserves_order_and_rejects_corruption() {
+        let raw_items: Vec<Vec<u8>> = vec![
+            b"first raw object payload".to_vec(),
+            vec![b'z'; 65_536],
+            b"third small payload".to_vec(),
+        ];
+        let mut hashes = Vec::new();
+        let mut limits = Vec::new();
+        let mut body = Vec::new();
+
+        for (idx, raw) in raw_items.iter().enumerate() {
+            hashes.push(blake3_hex(raw));
+            limits.push(raw.len() as u64);
+            let mut frame = Vec::new();
+            if idx == 1 {
+                frame.extend_from_slice(b"DCAS\x01\x01\x00\x00");
+                frame.extend_from_slice(&zstd::bulk::compress(raw, 3).unwrap());
+            } else {
+                frame.extend_from_slice(b"DCAS\x01\x00\x00\x00");
+                frame.extend_from_slice(raw);
+            }
+            body.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            body.extend_from_slice(&frame);
+        }
+
+        let decoded = decode_object_batch_frames(body.clone(), hashes.clone(), limits.clone()).unwrap();
+        assert_eq!(decoded, raw_items);
+
+        let mut bad_hashes = hashes.clone();
+        bad_hashes[1] = "0".repeat(64);
+        assert!(decode_object_batch_frames(body.clone(), bad_hashes, limits.clone()).is_err());
+
+        let mut too_small_limits = limits;
+        too_small_limits[0] = 4;
+        assert!(decode_object_batch_frames(body, hashes, too_small_limits).is_err());
     }
 }

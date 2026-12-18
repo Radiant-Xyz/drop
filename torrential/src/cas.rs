@@ -45,8 +45,129 @@ const MAX_BATCH: usize = 512;
 const MAX_DELTA_DEPTH: u8 = 32;
 const CLOSURE_CACHE_TTL: Duration = Duration::from_mins(10);
 const CLOSURE_CACHE_MAX_ENTRIES: usize = 64;
-const MAX_CONCURRENT_BATCHES: usize = 8;
-const MAX_IO_WORKERS: usize = 8;
+const MAX_CONCURRENT_BATCHES: usize = 12;
+const MAX_IO_WORKERS: usize = 16;
+const BATCH_WORKER_CAP: usize = 8;
+
+type IoJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct IoWorkerGuard {
+    remaining: Arc<AtomicUsize>,
+    done_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+impl Drop for IoWorkerGuard {
+    fn drop(&mut self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(sender) = self
+                .done_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            let _ = sender.send(());
+        }
+    }
+}
+
+struct IoPool {
+    tx: Option<std::sync::mpsc::Sender<IoJob>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    size: usize,
+}
+
+impl IoPool {
+    fn new() -> Self {
+        let target = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZero::get)
+            .clamp(4, MAX_IO_WORKERS);
+        let (tx, rx) = std::sync::mpsc::channel::<IoJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(target);
+        for idx in 0..target {
+            let rx_cl = Arc::clone(&rx);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("cas-io-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = rx_cl
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(task) => task(),
+                            Err(_) => break,
+                        }
+                    }
+                })
+            {
+                workers.push(handle);
+            }
+        }
+        let size = workers.len();
+        Self {
+            tx: Some(tx),
+            workers,
+            size,
+        }
+    }
+
+    async fn run_workers<F>(&self, requested: usize, work: F) -> Result<(), StatusCode>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if self.size == 0 {
+            let work = Arc::new(work);
+            tokio::task::spawn_blocking(move || work())
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            return Ok(());
+        }
+        let Some(tx) = &self.tx else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        let count = requested.clamp(1, self.size);
+        let work = Arc::new(work);
+        let remaining = Arc::new(AtomicUsize::new(count));
+        let panicked = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+
+        for _ in 0..count {
+            let work_cl = Arc::clone(&work);
+            let panicked_cl = Arc::clone(&panicked);
+            let guard = IoWorkerGuard {
+                remaining: Arc::clone(&remaining),
+                done_tx: Arc::clone(&done_tx),
+            };
+            let job: IoJob = Box::new(move || {
+                let _guard = guard;
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work_cl())).is_err() {
+                    panicked_cl.store(true, Ordering::Relaxed);
+                }
+            });
+            if tx.send(job).is_err() {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+
+        if done_rx.await.is_err() || panicked.load(Ordering::Relaxed) {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for IoPool {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
 
 #[allow(clippy::struct_field_names)]
 #[derive(Deserialize)]
@@ -107,6 +228,7 @@ pub struct CasDepotState {
     hmac_key: Option<hmac::Key>,
     closures: DashMap<(PathBuf, String), Arc<ClosureSlot>>,
     batch_semaphore: Arc<Semaphore>,
+    io_pool: Arc<IoPool>,
 }
 
 impl CasDepotState {
@@ -124,6 +246,7 @@ impl CasDepotState {
             hmac_key,
             closures: DashMap::new(),
             batch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BATCHES)),
+            io_pool: Arc::new(IoPool::new()),
         })
     }
 
@@ -133,6 +256,7 @@ impl CasDepotState {
             hmac_key: Some(hmac::Key::new(hmac::HMAC_SHA256, secret)),
             closures: DashMap::new(),
             batch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BATCHES)),
+            io_pool: Arc::new(IoPool::new()),
         })
     }
 
@@ -241,14 +365,12 @@ impl CasDepotState {
 
         let cas_dir_owned = cas_dir.to_path_buf();
         let tree_hash_owned = tree_hash.to_owned();
+        let io_pool = Arc::clone(&self.io_pool);
         let loaded = slot
             .cell
             .get_or_try_init(|| async move {
-                let (objects, recipes) = tokio::task::spawn_blocking(move || {
-                    load_tree_closure(&cas_dir_owned, &tree_hash_owned)
-                })
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+                let (objects, recipes) =
+                    load_tree_closure(&io_pool, &cas_dir_owned, &tree_hash_owned).await?;
                 Ok(Arc::new(CachedClosure {
                     objects,
                     recipes,
@@ -388,117 +510,126 @@ fn read_bounded_zstd_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Status
     Ok(buf)
 }
 
-fn io_worker_count(task_len: usize) -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(MAX_IO_WORKERS)
-        .min(task_len)
-        .max(1)
+fn io_worker_count(io_pool: &IoPool, task_len: usize) -> usize {
+    task_len.min(BATCH_WORKER_CAP).min(io_pool.size.max(1)).max(1)
 }
 
-fn parse_recipe_wave(
-    cas_dir: &Path,
-    wave: &[(String, [u8; 32])],
+async fn parse_recipe_wave(
+    io_pool: &IoPool,
+    cas_dir: PathBuf,
+    wave: Vec<(String, [u8; 32])>,
 ) -> Result<(Vec<[u8; 32]>, Vec<String>), StatusCode> {
-    let workers = io_worker_count(wave.len());
-    let next_idx = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let first_err: Mutex<Option<StatusCode>> = Mutex::new(None);
+    let workers = io_worker_count(io_pool, wave.len());
+    let cas_dir = Arc::new(cas_dir);
+    let wave = Arc::new(wave);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+    let first_err: Arc<Mutex<Option<StatusCode>>> = Arc::new(Mutex::new(None));
+    let objects: Arc<Mutex<Vec<[u8; 32]>>> = Arc::new(Mutex::new(Vec::new()));
+    let next_bases: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let recipe_max = TRANSFER_LIMITS.recipe_json_max;
 
-    let mut objects = Vec::new();
-    let mut next_bases = Vec::new();
+    let work_cas_dir = Arc::clone(&cas_dir);
+    let work_wave = Arc::clone(&wave);
+    let work_next_idx = Arc::clone(&next_idx);
+    let work_failed = Arc::clone(&failed);
+    let work_first_err = Arc::clone(&first_err);
+    let work_objects = Arc::clone(&objects);
+    let work_next_bases = Arc::clone(&next_bases);
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local_objs = Vec::new();
-                let mut local_bases = Vec::new();
-                while !failed.load(Ordering::Relaxed) {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some((file_hash, _)) = wave.get(idx) else {
-                        break;
-                    };
-                    let res = (|| -> Result<(), StatusCode> {
-                        let recipe_bytes =
-                            read_bounded_zstd_file(&recipe_path(cas_dir, file_hash), recipe_max)?;
-                        let record: FileRecipeRecord = serde_json::from_slice(&recipe_bytes)
-                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                        if record.file_hash != *file_hash {
-                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                        }
-                        match record.recipe {
-                            FileRecipe::Whole { object, .. } => {
-                                let raw = parse_cas_hash(&object)
-                                    .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-                                local_objs.push(raw);
-                            }
-                            FileRecipe::Chunked { chunks } => {
-                                for chunk in chunks {
-                                    let raw = parse_cas_hash(&chunk.object)
-                                        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-                                    local_objs.push(raw);
-                                }
-                            }
-                            FileRecipe::Delta {
-                                base_file_hash,
-                                delta_object,
-                                ..
-                            } => {
-                                let raw = parse_cas_hash(&delta_object)
-                                    .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-                                local_objs.push(raw);
-                                local_bases.push(base_file_hash);
-                            }
-                        }
-                        Ok(())
-                    })();
-                    if let Err(code) = res {
-                        failed.store(true, Ordering::Relaxed);
-                        if let Ok(mut guard) = first_err.lock()
-                            && guard.is_none()
-                        {
-                            *guard = Some(code);
-                        }
-                        break;
+    io_pool
+        .run_workers(workers, move || {
+            let mut local_objs = Vec::new();
+            let mut local_bases = Vec::new();
+            while !work_failed.load(Ordering::Relaxed) {
+                let idx = work_next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some((file_hash, _)) = work_wave.get(idx) else {
+                    break;
+                };
+                let res = (|| -> Result<(), StatusCode> {
+                    let recipe_bytes =
+                        read_bounded_zstd_file(&recipe_path(&work_cas_dir, file_hash), recipe_max)?;
+                    let record: FileRecipeRecord = serde_json::from_slice(&recipe_bytes)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    if record.file_hash != *file_hash {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
                     }
-                }
-                (local_objs, local_bases)
-            }));
-        }
-
-        for handle in handles {
-            if let Ok((local_objs, local_bases)) = handle.join() {
-                objects.extend(local_objs);
-                next_bases.extend(local_bases);
-            } else {
-                failed.store(true, Ordering::Relaxed);
-                if let Ok(mut guard) = first_err.lock()
-                    && guard.is_none()
-                {
-                    *guard = Some(StatusCode::INTERNAL_SERVER_ERROR);
+                    match record.recipe {
+                        FileRecipe::Whole { object, .. } => {
+                            let raw = parse_cas_hash(&object)
+                                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                            local_objs.push(raw);
+                        }
+                        FileRecipe::Chunked { chunks } => {
+                            for chunk in chunks {
+                                let raw = parse_cas_hash(&chunk.object)
+                                    .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                                local_objs.push(raw);
+                            }
+                        }
+                        FileRecipe::Delta {
+                            base_file_hash,
+                            delta_object,
+                            ..
+                        } => {
+                            let raw = parse_cas_hash(&delta_object)
+                                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                            local_objs.push(raw);
+                            local_bases.push(base_file_hash);
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(code) = res {
+                    work_failed.store(true, Ordering::Relaxed);
+                    if let Ok(mut guard) = work_first_err.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(code);
+                    }
+                    break;
                 }
             }
-        }
-    });
+            if !local_objs.is_empty()
+                && let Ok(mut guard) = work_objects.lock()
+            {
+                guard.extend(local_objs);
+            }
+            if !local_bases.is_empty()
+                && let Ok(mut guard) = work_next_bases.lock()
+            {
+                guard.extend(local_bases);
+            }
+        })
+        .await?;
 
     if let Ok(guard) = first_err.lock()
         && let Some(err) = *guard
     {
         return Err(err);
     }
-    Ok((objects, next_bases))
+
+    let collected_objects = objects
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard));
+    let collected_bases = next_bases
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard));
+    Ok((collected_objects, collected_bases))
 }
 
 type ClosureSets = (HashSet<[u8; 32]>, HashSet<[u8; 32]>);
 
-fn load_tree_closure(
+async fn load_tree_closure(
+    io_pool: &IoPool,
     cas_dir: &Path,
     tree_hash: &str,
 ) -> Result<ClosureSets, StatusCode> {
-    let tree_bytes =
-        read_bounded_zstd_file(&tree_path(cas_dir, tree_hash), TRANSFER_LIMITS.tree_json_max)?;
+    let manifest_path = tree_path(cas_dir, tree_hash);
+    let tree_max = TRANSFER_LIMITS.tree_json_max;
+    let tree_bytes = tokio::task::spawn_blocking(move || read_bounded_zstd_file(&manifest_path, tree_max))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     let tree: TreeManifest =
         serde_json::from_slice(&tree_bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if tree.format != CAS_TREE_FORMAT {
@@ -521,7 +652,8 @@ fn load_tree_closure(
         if wave.is_empty() {
             break;
         }
-        let (wave_objects, next_bases) = parse_recipe_wave(cas_dir, &wave)?;
+        let (wave_objects, next_bases) =
+            parse_recipe_wave(io_pool, cas_dir.to_path_buf(), wave).await?;
         objects.extend(wave_objects);
         if next_bases.is_empty() {
             break;
@@ -571,75 +703,73 @@ where
     }
 }
 
-fn read_object_batch_parallel(
-    paths: &[PathBuf],
+async fn read_object_batch_parallel(
+    io_pool: &IoPool,
+    paths: Vec<PathBuf>,
     max_wire_bytes: u64,
 ) -> Result<(Vec<Bytes>, u64), StatusCode> {
-    let workers = io_worker_count(paths.len());
-    let next_idx = AtomicUsize::new(0);
-    let wire_len = AtomicU64::new(0);
-    let failed = AtomicBool::new(false);
-    let first_err: Mutex<Option<StatusCode>> = Mutex::new(None);
-    let mut results: Vec<(usize, Bytes)> = Vec::with_capacity(paths.len());
+    let batch_len = paths.len();
+    let workers = io_worker_count(io_pool, batch_len);
+    let paths = Arc::new(paths);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let wire_len = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+    let first_err: Arc<Mutex<Option<StatusCode>>> = Arc::new(Mutex::new(None));
+    let results: Arc<Mutex<Vec<(usize, Bytes)>>> = Arc::new(Mutex::new(Vec::with_capacity(batch_len)));
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                while !failed.load(Ordering::Relaxed) {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(path) = paths.get(idx) else {
+    let work_paths = Arc::clone(&paths);
+    let work_next_idx = Arc::clone(&next_idx);
+    let work_wire_len = Arc::clone(&wire_len);
+    let work_failed = Arc::clone(&failed);
+    let work_first_err = Arc::clone(&first_err);
+    let work_results = Arc::clone(&results);
+
+    io_pool
+        .run_workers(workers, move || {
+            let mut local = Vec::new();
+            while !work_failed.load(Ordering::Relaxed) {
+                let idx = work_next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = work_paths.get(idx) else {
+                    break;
+                };
+                let res = (|| -> Result<Bytes, StatusCode> {
+                    let (mut file, file_len) = open_regular_nofollow(path)?;
+                    let len_u32 =
+                        u32::try_from(file_len).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+                    let frame_len = 4u64.saturating_add(u64::from(len_u32));
+                    let prev = work_wire_len.fetch_add(frame_len, Ordering::Relaxed);
+                    if prev.saturating_add(frame_len) > max_wire_bytes {
+                        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    let expected_usize =
+                        usize::try_from(len_u32).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+                    let mut out = BytesMut::with_capacity(4 + expected_usize);
+                    out.put_u32_le(len_u32);
+                    out.resize(4 + expected_usize, 0);
+                    file.read_exact(&mut out[4..4 + expected_usize])
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    Ok(out.freeze())
+                })();
+                match res {
+                    Ok(bytes) => local.push((idx, bytes)),
+                    Err(code) => {
+                        work_failed.store(true, Ordering::Relaxed);
+                        if let Ok(mut guard) = work_first_err.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some(code);
+                        }
                         break;
-                    };
-                    let res = (|| -> Result<Bytes, StatusCode> {
-                        let (mut file, file_len) = open_regular_nofollow(path)?;
-                        let len_u32 =
-                            u32::try_from(file_len).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-                        let frame_len = 4u64.saturating_add(u64::from(len_u32));
-                        let prev = wire_len.fetch_add(frame_len, Ordering::Relaxed);
-                        if prev.saturating_add(frame_len) > max_wire_bytes {
-                            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-                        }
-                        let expected_usize =
-                            usize::try_from(len_u32).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-                        let mut out = BytesMut::with_capacity(4 + expected_usize);
-                        out.put_u32_le(len_u32);
-                        out.resize(4 + expected_usize, 0);
-                        file.read_exact(&mut out[4..4 + expected_usize])
-                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                        Ok(out.freeze())
-                    })();
-                    match res {
-                        Ok(bytes) => local.push((idx, bytes)),
-                        Err(code) => {
-                            failed.store(true, Ordering::Relaxed);
-                            if let Ok(mut guard) = first_err.lock()
-                                && guard.is_none()
-                            {
-                                *guard = Some(code);
-                            }
-                            break;
-                        }
                     }
                 }
-                local
-            }));
-        }
-
-        for handle in handles {
-            if let Ok(local) = handle.join() {
-                results.extend(local);
-            } else {
-                failed.store(true, Ordering::Relaxed);
-                if let Ok(mut guard) = first_err.lock()
-                    && guard.is_none()
-                {
-                    *guard = Some(StatusCode::INTERNAL_SERVER_ERROR);
-                }
             }
-        }
-    });
+            if !local.is_empty()
+                && let Ok(mut guard) = work_results.lock()
+            {
+                guard.extend(local);
+            }
+        })
+        .await?;
 
     if let Ok(guard) = first_err.lock()
         && let Some(err) = *guard
@@ -647,10 +777,12 @@ fn read_object_batch_parallel(
         return Err(err);
     }
 
-    let mut ordered = vec![Bytes::new(); paths.len()];
-    for (idx, chunk) in results {
-        if let Some(slot) = ordered.get_mut(idx) {
-            *slot = chunk;
+    let mut ordered = vec![Bytes::new(); batch_len];
+    if let Ok(mut collected) = results.lock() {
+        for (idx, chunk) in collected.drain(..) {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = chunk;
+            }
         }
     }
     Ok((ordered, wire_len.load(Ordering::Relaxed)))
@@ -704,9 +836,7 @@ async fn serve_object_batch(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
     let (chunks, total_wire_len) =
-        tokio::task::spawn_blocking(move || read_object_batch_parallel(&paths, max_wire_bytes))
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        read_object_batch_parallel(&state.io_pool, paths, max_wire_bytes).await?;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
@@ -759,62 +889,59 @@ async fn serve_single_object(
     Ok((resp_headers, Body::from_stream(ReaderStream::new(file))).into_response())
 }
 
-fn read_recipe_batch_parallel(
-    cas_dir: &Path,
-    hashes: &[String],
+async fn read_recipe_batch_parallel(
+    io_pool: &IoPool,
+    cas_dir: PathBuf,
+    hashes: Vec<String>,
     max_batch_bytes: u64,
 ) -> Result<Bytes, StatusCode> {
-    let workers = io_worker_count(hashes.len());
-    let next_idx = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let first_err: Mutex<Option<StatusCode>> = Mutex::new(None);
-    let mut decoded: Vec<Vec<u8>> = vec![Vec::new(); hashes.len()];
-    let results: Mutex<HashMap<usize, Vec<u8>>> = Mutex::new(HashMap::with_capacity(hashes.len()));
+    let workers = io_worker_count(io_pool, hashes.len());
+    let cas_dir = Arc::new(cas_dir);
+    let hashes = Arc::new(hashes);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+    let first_err: Arc<Mutex<Option<StatusCode>>> = Arc::new(Mutex::new(None));
+    let results: Arc<Mutex<HashMap<usize, Vec<u8>>>> =
+        Arc::new(Mutex::new(HashMap::with_capacity(hashes.len())));
     let recipe_max = TRANSFER_LIMITS.recipe_json_max;
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                while !failed.load(Ordering::Relaxed) {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(hash) = hashes.get(idx) else {
-                        break;
-                    };
-                    match read_bounded_zstd_file(&recipe_path(cas_dir, hash), recipe_max) {
-                        Ok(json) => local.push((idx, json)),
-                        Err(code) => {
-                            failed.store(true, Ordering::Relaxed);
-                            if let Ok(mut guard) = first_err.lock()
-                                && guard.is_none()
-                            {
-                                *guard = Some(code);
-                            }
-                            break;
+    let work_cas_dir = Arc::clone(&cas_dir);
+    let work_hashes = Arc::clone(&hashes);
+    let work_next_idx = Arc::clone(&next_idx);
+    let work_failed = Arc::clone(&failed);
+    let work_first_err = Arc::clone(&first_err);
+    let work_results = Arc::clone(&results);
+
+    io_pool
+        .run_workers(workers, move || {
+            let mut local = Vec::new();
+            while !work_failed.load(Ordering::Relaxed) {
+                let idx = work_next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(hash) = work_hashes.get(idx) else {
+                    break;
+                };
+                match read_bounded_zstd_file(&recipe_path(&work_cas_dir, hash), recipe_max) {
+                    Ok(json) => local.push((idx, json)),
+                    Err(code) => {
+                        work_failed.store(true, Ordering::Relaxed);
+                        if let Ok(mut guard) = work_first_err.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some(code);
                         }
+                        break;
                     }
-                }
-                if !local.is_empty()
-                    && let Ok(mut guard) = results.lock()
-                {
-                    for (idx, json) in local {
-                        guard.insert(idx, json);
-                    }
-                }
-            }));
-        }
-        for handle in handles {
-            if handle.join().is_err() {
-                failed.store(true, Ordering::Relaxed);
-                if let Ok(mut guard) = first_err.lock()
-                    && guard.is_none()
-                {
-                    *guard = Some(StatusCode::INTERNAL_SERVER_ERROR);
                 }
             }
-        }
-    });
+            if !local.is_empty()
+                && let Ok(mut guard) = work_results.lock()
+            {
+                for (idx, json) in local {
+                    guard.insert(idx, json);
+                }
+            }
+        })
+        .await?;
 
     if let Ok(guard) = first_err.lock()
         && let Some(err) = *guard
@@ -822,6 +949,7 @@ fn read_recipe_batch_parallel(
         return Err(err);
     }
 
+    let mut decoded: Vec<Vec<u8>> = vec![Vec::new(); hashes.len()];
     if let Ok(mut map) = results.lock() {
         for (idx, slot) in decoded.iter_mut().enumerate() {
             let Some(json) = map.remove(&idx) else {
@@ -905,11 +1033,8 @@ async fn serve_recipe_batch(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let max_batch_bytes = TRANSFER_LIMITS.recipe_batch_json_max;
-    let body_bytes = tokio::task::spawn_blocking(move || {
-        read_recipe_batch_parallel(&cas_dir, &unique_hashes, max_batch_bytes)
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    let body_bytes =
+        read_recipe_batch_parallel(&state.io_pool, cas_dir, unique_hashes, max_batch_bytes).await?;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
@@ -1077,6 +1202,7 @@ mod tests {
             hmac_key: None,
             closures: DashMap::new(),
             batch_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BATCHES)),
+            io_pool: Arc::new(IoPool::new()),
         };
         headers.insert(
             header::AUTHORIZATION,
@@ -1406,5 +1532,30 @@ mod tests {
                 .unwrap();
             assert_eq!(sym_batch_resp.status(), StatusCode::NOT_FOUND);
         }
+    }
+
+    #[tokio::test]
+    async fn io_pool_runs_concurrent_jobs_and_shuts_down_cleanly() {
+        let pool = Arc::new(IoPool::new());
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut join_set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let pool_cl = Arc::clone(&pool);
+            let done_cl = Arc::clone(&completed);
+            join_set.spawn(async move {
+                pool_cl
+                    .run_workers(4, move || {
+                        done_cl.fetch_add(1, Ordering::Relaxed);
+                    })
+                    .await
+                    .unwrap();
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            res.unwrap();
+        }
+        let expected = 8 * 4usize.clamp(1, pool.size.max(1));
+        assert_eq!(completed.load(Ordering::Relaxed), expected);
+        drop(pool);
     }
 }
