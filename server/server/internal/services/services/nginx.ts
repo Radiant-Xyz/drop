@@ -1,8 +1,7 @@
 import { spawn } from "child_process";
 import { Service } from "..";
-import { systemConfig } from "../../config/sys-conf";
 import path from "path";
-import fs from "fs";
+import { createNginxRuntimePrefix } from "./nginx-runtime";
 
 export const NGINX_SERVICE = new Service(
   "nginx",
@@ -10,10 +9,17 @@ export const NGINX_SERVICE = new Service(
     const nginxConfig = path.resolve(
       process.env.NGINX_CONFIG ?? "./build/nginx.conf",
     );
-    const nginxPrefix = path.join(systemConfig.getDataFolder(), "nginx");
-    fs.mkdirSync(nginxPrefix, { recursive: true });
+    const { prefix, cleanup } = createNginxRuntimePrefix();
 
-    return spawn("nginx", ["-c", nginxConfig, "-p", nginxPrefix]);
+    try {
+      const child = spawn("nginx", ["-c", nginxConfig, "-p", prefix]);
+      child.once("close", cleanup);
+      child.once("error", cleanup);
+      return child;
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
   },
   undefined,
   // eslint-disable-next-line @typescript-eslint/ban-ts-comment
