@@ -2,7 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { withUploadLock } from "../utils/upload-lock.ts";
 import { casUploadErrorMessage } from "../utils/cas-upload-error.ts";
-import { CasTaskRefresh } from "../utils/cas-task-refresh.ts";
+import {
+  CasTaskRefresh,
+  resolveUnavailableTaskAction,
+} from "../utils/cas-task-refresh.ts";
 import {
   orderArchiveFiles,
   archiveTrackKind,
@@ -53,6 +56,37 @@ test("track classification follows refreshed state and never assumes an unavaila
     password: "",
     advanceTrackHead: false,
   });
+});
+
+test("unavailable task action dismisses only stale restored IDs that were never live", () => {
+  assert.equal(
+    resolveUnavailableTaskAction({
+      restoredFromStorage: true,
+      hadLiveTask: false,
+    }),
+    "dismiss",
+  );
+  assert.equal(
+    resolveUnavailableTaskAction({
+      restoredFromStorage: false,
+      hadLiveTask: false,
+    }),
+    "warn",
+  );
+  assert.equal(
+    resolveUnavailableTaskAction({
+      restoredFromStorage: false,
+      hadLiveTask: true,
+    }),
+    "warn",
+  );
+  assert.equal(
+    resolveUnavailableTaskAction({
+      restoredFromStorage: true,
+      hadLiveTask: true,
+    }),
+    "warn",
+  );
 });
 
 test("failed ingestion invalidates staged-upload state immediately and only once", () => {

@@ -78,6 +78,7 @@
     <p v-if="error" role="alert" class="text-sm text-red-300">{{ error }}</p>
     <div v-if="taskId" class="space-y-2">
       <NuxtLink
+        v-if="monitor?.state.value !== 'unavailable'"
         :to="`/admin/task/${taskId}`"
         class="text-sm text-blue-400 hover:text-blue-300"
         >{{ $t("casMaintenance.viewMaintenanceTask") }}</NuxtLink
@@ -92,6 +93,8 @@
   </div>
 </template>
 <script setup lang="ts">
+import { resolveUnavailableTaskAction } from "~/utils/cas-task-refresh";
+
 const props = defineProps<{
   library: { id: string; name: string };
   disabled?: boolean;
@@ -109,9 +112,47 @@ const running = computed(
       (!!task.value && !task.value.success && !task.value.error)),
 );
 const key = () => `drop.cas.library-maintenance.${props.library.id}`;
+const legacyKey = () => `drop.cas.library-cleanup.${props.library.id}`;
 let mounted = false;
-function attach(id: string) {
+let restoredFromStorage = false;
+let hadLiveTask = false;
+function clearStoredTask() {
+  try {
+    sessionStorage.removeItem(key());
+    sessionStorage.removeItem(legacyKey());
+  } catch {
+    /* Storage may be disabled. */
+  }
+}
+watch(
+  () => monitor.value?.task.value,
+  (value) => {
+    if (value) hadLiveTask = true;
+  },
+);
+watch(
+  () => monitor.value?.state.value,
+  (state) => {
+    if (state !== "unavailable") return;
+    clearStoredTask();
+    monitor.value?.stop();
+    if (
+      resolveUnavailableTaskAction({
+        restoredFromStorage,
+        hadLiveTask,
+      }) === "dismiss"
+    ) {
+      restoredFromStorage = false;
+      hadLiveTask = false;
+      taskId.value = undefined;
+      monitor.value = undefined;
+    }
+  },
+);
+function attach(id: string, options?: { restored?: boolean }) {
   monitor.value?.stop();
+  restoredFromStorage = options?.restored ?? false;
+  hadLiveTask = false;
   taskId.value = id;
   monitor.value = useTaskMonitor(id);
 }
@@ -119,9 +160,8 @@ onMounted(() => {
   mounted = true;
   try {
     const id =
-      sessionStorage.getItem(key()) ??
-      sessionStorage.getItem(`drop.cas.library-cleanup.${props.library.id}`);
-    if (id && /^[0-9a-f-]{36}$/i.test(id)) attach(id);
+      sessionStorage.getItem(key()) ?? sessionStorage.getItem(legacyKey());
+    if (id && /^[0-9a-f-]{36}$/i.test(id)) attach(id, { restored: true });
   } catch {
     /* Storage may be disabled. */
   }

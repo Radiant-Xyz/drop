@@ -223,7 +223,9 @@
           ? 'border-red-700 bg-red-950/40'
           : activeTask?.success
             ? 'border-emerald-700/80 bg-emerald-950/30'
-            : 'border-blue-700/80 bg-blue-950/30',
+            : taskViewState === 'unavailable'
+              ? 'border-amber-700/80 bg-amber-950/30'
+              : 'border-blue-700/80 bg-blue-950/30',
       ]"
     >
       <div class="flex flex-wrap items-center justify-between gap-3">
@@ -263,6 +265,7 @@
             {{ cancellingTask ? "Cancelling…" : "Cancel Task" }}
           </button>
           <NuxtLink
+            v-if="taskViewState !== 'unavailable'"
             :to="`/admin/task/${lastTaskId}`"
             class="rounded bg-zinc-800 px-2.5 py-1 text-xs font-semibold text-zinc-200 hover:bg-zinc-700"
           >
@@ -1048,7 +1051,10 @@
 
 <script setup lang="ts">
 import { libraryManagementLink as sharedLibraryManagementLink } from "~/utils/library-management";
-import { CasTaskRefresh } from "~/utils/cas-task-refresh";
+import {
+  CasTaskRefresh,
+  resolveUnavailableTaskAction,
+} from "~/utils/cas-task-refresh";
 import { casUploadErrorMessage } from "~/utils/cas-upload-error";
 import {
   orderArchiveFiles,
@@ -1153,9 +1159,42 @@ const recentTaskLogs = computed(() => {
 });
 const taskRefresh = new CasTaskRefresh();
 let recoveringTaskStatus = false;
+let taskRestoredFromStorage = false;
+let taskHadLiveSnapshot = false;
+
+function clearStoredTask() {
+  if (import.meta.client) {
+    try {
+      sessionStorage.removeItem(taskStorageKey());
+    } catch {
+      // sessionStorage unavailable
+    }
+  }
+}
+
+watch(activeTask, (task) => {
+  if (task) taskHadLiveSnapshot = true;
+});
+
 watch(taskSyncState, (state) => {
   if (state === "disconnected") recoveringTaskStatus = true;
-  if (recoveringTaskStatus && (state === "ready" || state === "unavailable")) {
+  if (state === "unavailable") {
+    clearStoredTask();
+    activeTaskHolder.value?.stop();
+    const shouldRefresh = recoveringTaskStatus;
+    recoveringTaskStatus = false;
+    if (
+      resolveUnavailableTaskAction({
+        restoredFromStorage: taskRestoredFromStorage,
+        hadLiveTask: taskHadLiveSnapshot,
+      }) === "dismiss"
+    ) {
+      dismissTask();
+    }
+    if (shouldRefresh) void refreshState();
+    return;
+  }
+  if (recoveringTaskStatus && state === "ready") {
     recoveringTaskStatus = false;
     void refreshState();
   }
@@ -1170,12 +1209,18 @@ const libraryMaintenanceLink = computed(() =>
   sharedLibraryManagementLink(casState.value?.storage.libraryId ?? ""),
 );
 
-function attachTask(taskId: string, label: string) {
+function attachTask(
+  taskId: string,
+  label: string,
+  options?: { restored?: boolean },
+) {
   activeTaskHolder.value?.stop();
+  taskRestoredFromStorage = options?.restored ?? false;
+  taskHadLiveSnapshot = false;
   lastTaskId.value = taskId;
   lastTaskLabel.value = label;
   activeTaskHolder.value = taskPanelMounted ? useTaskMonitor(taskId) : null;
-  if (import.meta.client) {
+  if (import.meta.client && !taskRestoredFromStorage) {
     try {
       sessionStorage.setItem(
         taskStorageKey(),
@@ -1189,16 +1234,12 @@ function attachTask(taskId: string, label: string) {
 
 function dismissTask() {
   activeTaskHolder.value?.stop();
+  taskRestoredFromStorage = false;
+  taskHadLiveSnapshot = false;
   lastTaskId.value = null;
   lastTaskLabel.value = "";
   activeTaskHolder.value = null;
-  if (import.meta.client) {
-    try {
-      sessionStorage.removeItem(taskStorageKey());
-    } catch {
-      // sessionStorage unavailable
-    }
-  }
+  clearStoredTask();
 }
 
 const { jobs: casUploadJobs, startArchiveUpload } = useCasUploads();
@@ -2006,7 +2047,7 @@ onMounted(() => {
     if (raw) {
       const saved = JSON.parse(raw) as { taskId?: string; label?: string };
       if (saved.taskId) {
-        attachTask(saved.taskId, saved.label ?? "CAS task");
+        attachTask(saved.taskId, saved.label ?? "CAS task", { restored: true });
       }
     }
   } catch {
