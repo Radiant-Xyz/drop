@@ -449,12 +449,23 @@
               : $t("casMaintenance.storedOnDisk")
           }}
         </div>
-        <div class="text-2xl font-bold mt-1 text-emerald-400">
+        <div
+          :class="[
+            'text-2xl font-bold mt-1 text-emerald-400',
+            casState.statsRefreshing ? 'animate-pulse' : '',
+          ]"
+        >
           {{ formatBytes(casState.stats.storedBytes) }}
         </div>
         <div class="text-xs text-zinc-500 mt-1">
           {{ dedupPercent }} of logical raw
         </div>
+        <p
+          v-if="casState.statsRefreshing"
+          class="text-xs text-emerald-300/90 animate-pulse mt-1"
+        >
+          {{ statsProgressText }}
+        </p>
         <p
           v-if="casState.stats.storageScope === 'referenced'"
           class="text-xs text-zinc-500 mt-1"
@@ -464,7 +475,12 @@
       </div>
       <div class="rounded-lg bg-zinc-950 border border-zinc-800 p-4">
         <div class="text-xs uppercase text-zinc-400">Recipes</div>
-        <div class="text-sm font-semibold mt-2 space-y-0.5 text-zinc-300">
+        <div
+          :class="[
+            'text-sm font-semibold mt-2 space-y-0.5 text-zinc-300',
+            casState.statsRefreshing ? 'animate-pulse' : '',
+          ]"
+        >
           <div>Whole: {{ casState.stats.recipeCounts.whole }}</div>
           <div>FastCDC: {{ casState.stats.recipeCounts.chunked }}</div>
           <div>Delta: {{ casState.stats.recipeCounts.delta }}</div>
@@ -1049,6 +1065,7 @@ import {
   taskDisplayState,
   type TaskSyncState,
 } from "~/utils/task-subscriptions";
+import type { CasMaintenanceProgress } from "~/utils/cas-maintenance-progress";
 
 interface CasGameResponse {
   storage: { scope: "shared" | "per-game"; libraryId: string | null };
@@ -1079,6 +1096,8 @@ interface CasGameResponse {
     logicalBytes: number;
     recipeCounts: { whole: number; chunked: number; delta: number };
   };
+  statsRefreshing?: boolean;
+  statsProgress?: CasMaintenanceProgress | null;
   stagedUploads: Array<{
     uploadId: string;
     filename: string;
@@ -1099,9 +1118,11 @@ const trackNames = computed(() =>
   casState.value?.tracks.map((track) => track.name),
 );
 const { labels: taskLabels } = useTaskStatusText();
+const { t: translate } = useI18n();
 const loading = ref(true);
 const busy = ref(false);
 const errorMessage = ref<string | null>(null);
+let statsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 const lastTaskId = ref<string | null>(null);
 const lastTaskLabel = ref<string>("");
 let taskPanelMounted = false;
@@ -1613,6 +1634,31 @@ const dedupPercent = computed(() => {
   ).toFixed(1)}%`;
 });
 
+const statsProgressText = computed(() => {
+  if (!casState.value?.statsRefreshing) return "";
+  const progress = casState.value.statsProgress;
+  if (!progress) return translate("casStorage.measuring");
+  const labelMap: Record<string, string> = {
+    "stats.refs": translate("casMaintenance.statsRefs"),
+    "stats.recipes": translate("casMaintenance.statsRecipes"),
+    "stats.objects": translate("casMaintenance.statsObjects"),
+    "stats.save": translate("casMaintenance.statsSave"),
+  };
+  const label = labelMap[progress.phase] ?? translate("casStorage.measuring");
+  if (progress.total !== null && progress.total > 0) {
+    return `${label} · ${translate("casMaintenance.countOfTotal", {
+      done: progress.completed.toLocaleString(),
+      total: progress.total.toLocaleString(),
+    })}`;
+  }
+  if (progress.completed > 0) {
+    return `${label} · ${translate("casMaintenance.countProcessed", {
+      count: progress.completed.toLocaleString(),
+    })}`;
+  }
+  return label;
+});
+
 function formatBytes(bytes: number): string {
   const gib = 1024 ** 3;
   const mib = 1024 ** 2;
@@ -1623,21 +1669,41 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-async function refreshState() {
-  loading.value = true;
-  errorMessage.value = null;
+function clearStatsRefreshTimer() {
+  if (statsRefreshTimer !== null) {
+    clearTimeout(statsRefreshTimer);
+    statsRefreshTimer = null;
+  }
+}
+
+async function refreshState(options?: { silent?: boolean }) {
+  const silent = options?.silent ?? false;
+  clearStatsRefreshTimer();
+  if (!silent) {
+    loading.value = true;
+    errorMessage.value = null;
+  }
   try {
     const data = await $fetch<CasGameResponse>(
-      `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}`,
+      `/api/v1/cas/admin/games/${encodeURIComponent(game.value.id)}?stats=async`,
     );
     casState.value = data;
     if (data.snapshots.length > 0 && !newTrackHash.value) {
       newTrackHash.value = data.snapshots[0].treeHash;
     }
+    if (data.statsRefreshing && taskPanelMounted) {
+      statsRefreshTimer = setTimeout(() => {
+        void refreshState({ silent: true });
+      }, 1000);
+    }
   } catch (err: unknown) {
-    errorMessage.value = String(err);
+    if (!silent) {
+      errorMessage.value = String(err);
+    }
   } finally {
-    loading.value = false;
+    if (!silent) {
+      loading.value = false;
+    }
   }
 }
 
@@ -1949,6 +2015,7 @@ onMounted(() => {
 });
 onUnmounted(() => {
   taskPanelMounted = false;
+  clearStatsRefreshTimer();
   activeTaskHolder.value?.stop();
 });
 </script>

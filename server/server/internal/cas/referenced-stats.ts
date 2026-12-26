@@ -2,6 +2,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import zlib from "node:zlib";
 import type { CasDiskStats } from "./disk-stats.ts";
+import { runBounded } from "./run-bounded.ts";
 import type { CasMaintenanceProgress } from "../../../utils/cas-maintenance-progress.ts";
 
 export interface StatsSnapshot {
@@ -29,7 +30,7 @@ export async function readReferencedCasStats(
     storedBytes: 0,
     recipeCounts: { whole: 0, chunked: 0, delta: 0 },
   };
-  const files = new Set<string>();
+  const visitedFiles = new Set<string>();
   const objects = new Set<string>();
   const read = async (kind: string, key: string) =>
     JSON.parse(
@@ -49,7 +50,7 @@ export async function readReferencedCasStats(
     const tree = await read("trees", hash(snapshot.treeHash));
     if (!Array.isArray(tree.files))
       throw new Error("Invalid CAS tree in statistics");
-    for (const file of tree.files) files.add(hash(file.file_hash));
+    for (const file of tree.files) visitedFiles.add(hash(file.file_hash));
     report?.({
       phase: "stats.refs",
       completed: index + 1,
@@ -57,37 +58,46 @@ export async function readReferencedCasStats(
     });
   }
   report?.({ phase: "stats.recipes", completed: 0, total: null });
-  // Set iteration visits newly added delta bases, and visits each recipe only once.
   let completed = 0;
-  for (const key of files) {
-    const record = await read("recipes", key);
-    if (record.file_hash !== key)
-      throw new Error("CAS recipe hash mismatch in statistics");
-    const recipe = record.recipe;
-    switch (recipe?.type) {
-      case "whole":
-        objects.add(hash(recipe.object));
-        stats.recipeCounts.whole++;
-        break;
-      case "chunked":
-        if (!Array.isArray(recipe.chunks))
-          throw new Error("Invalid chunked CAS recipe in statistics");
-        for (const chunk of recipe.chunks) objects.add(hash(chunk.object));
-        stats.recipeCounts.chunked++;
-        break;
-      case "delta":
-        objects.add(hash(recipe.delta_object));
-        files.add(hash(recipe.base_file_hash));
-        stats.recipeCounts.delta++;
-        break;
-      default:
-        throw new Error("Unknown CAS recipe type in statistics");
-    }
-    report?.({ phase: "stats.recipes", completed: ++completed, total: null });
+  let wave = [...visitedFiles];
+  while (wave.length > 0) {
+    const nextWave: string[] = [];
+    await runBounded(wave, 16, async (key) => {
+      const record = await read("recipes", key);
+      if (record.file_hash !== key)
+        throw new Error("CAS recipe hash mismatch in statistics");
+      const recipe = record.recipe;
+      switch (recipe?.type) {
+        case "whole":
+          objects.add(hash(recipe.object));
+          stats.recipeCounts.whole++;
+          break;
+        case "chunked":
+          if (!Array.isArray(recipe.chunks))
+            throw new Error("Invalid chunked CAS recipe in statistics");
+          for (const chunk of recipe.chunks) objects.add(hash(chunk.object));
+          stats.recipeCounts.chunked++;
+          break;
+        case "delta": {
+          objects.add(hash(recipe.delta_object));
+          const base = hash(recipe.base_file_hash);
+          if (!visitedFiles.has(base)) {
+            visitedFiles.add(base);
+            nextWave.push(base);
+          }
+          stats.recipeCounts.delta++;
+          break;
+        }
+        default:
+          throw new Error("Unknown CAS recipe type in statistics");
+      }
+      report?.({ phase: "stats.recipes", completed: ++completed, total: null });
+    });
+    wave = nextWave;
   }
   report?.({ phase: "stats.recipes", completed, total: completed });
   report?.({ phase: "stats.objects", completed: 0, total: objects.size });
-  for (const key of objects) {
+  await runBounded([...objects], 32, async (key) => {
     const entry = await fsp.stat(
       path.join(dir, "objects", key.slice(0, 2), key.slice(2, 4), key),
     );
@@ -99,6 +109,6 @@ export async function readReferencedCasStats(
       completed: stats.objectCount,
       total: objects.size,
     });
-  }
+  });
   return stats;
 }

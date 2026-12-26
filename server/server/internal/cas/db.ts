@@ -1002,30 +1002,19 @@ export interface CachedCasStats {
   recipeCounts: { whole: number; chunked: number; delta: number };
 }
 
-export async function getCachedCasStats(
-  gameId: string,
-  basis: string,
-): Promise<CachedCasStats | null> {
-  await ensureCasSchema();
-  const rows = await prisma.$queryRawUnsafe<
-    Array<{
-      snapshot_count: number;
-      object_count: number;
-      stored_bytes: string;
-      logical_bytes: string;
-      whole_recipes: number;
-      chunked_recipes: number;
-      delta_recipes: number;
-    }>
-  >(
-    `SELECT snapshot_count, object_count, stored_bytes::text AS stored_bytes, logical_bytes::text AS logical_bytes,
-            whole_recipes, chunked_recipes, delta_recipes
-     FROM drop_cas.game_stats
-     WHERE game_id = $1 AND stats_basis = $2`,
-    gameId,
-    basis,
-  );
-  const r = rows[0];
+type CachedCasStatsRow = {
+  snapshot_count: number;
+  object_count: number;
+  stored_bytes: string;
+  logical_bytes: string;
+  whole_recipes: number;
+  chunked_recipes: number;
+  delta_recipes: number;
+};
+
+function mapCachedCasStatsRow(
+  r: CachedCasStatsRow | undefined,
+): CachedCasStats | null {
   if (!r) return null;
   return {
     snapshotCount: r.snapshot_count,
@@ -1038,6 +1027,37 @@ export async function getCachedCasStats(
       delta: r.delta_recipes,
     },
   };
+}
+
+export async function getCachedCasStats(
+  gameId: string,
+  basis: string,
+): Promise<CachedCasStats | null> {
+  await ensureCasSchema();
+  const rows = await prisma.$queryRawUnsafe<CachedCasStatsRow[]>(
+    `SELECT snapshot_count, object_count, stored_bytes::text AS stored_bytes, logical_bytes::text AS logical_bytes,
+            whole_recipes, chunked_recipes, delta_recipes
+     FROM drop_cas.game_stats
+     WHERE game_id = $1 AND stats_basis = $2`,
+    gameId,
+    basis,
+  );
+  return mapCachedCasStatsRow(rows[0]);
+}
+
+export async function getLatestCachedCasStats(
+  gameId: string,
+): Promise<CachedCasStats | null> {
+  await ensureCasSchema();
+  const rows = await prisma.$queryRawUnsafe<CachedCasStatsRow[]>(
+    `SELECT snapshot_count, object_count, stored_bytes::text AS stored_bytes, logical_bytes::text AS logical_bytes,
+            whole_recipes, chunked_recipes, delta_recipes
+     FROM drop_cas.game_stats
+     WHERE game_id = $1
+     LIMIT 1`,
+    gameId,
+  );
+  return mapCachedCasStatsRow(rows[0]);
 }
 
 export async function upsertCachedCasStats(

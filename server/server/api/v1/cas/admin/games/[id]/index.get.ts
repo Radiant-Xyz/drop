@@ -5,6 +5,7 @@ import {
 } from "~/server/internal/cas/db";
 import {
   detectCasExecutables,
+  getGameCasStatsNonBlocking,
   getOrComputeGameCasStats,
   syncGameRefsToDb,
   resolveGameCasLocation,
@@ -17,10 +18,17 @@ export default defineEventHandler(async (h3) => {
 
   const gameId = validateGameId(getRouterParam(h3, "id") ?? "");
   await syncGameRefsToDb(gameId);
+  const statsMode = getQuery(h3).stats;
 
-  const [state, stats, stagedUploads] = await Promise.all([
+  const [state, statsResult, stagedUploads] = await Promise.all([
     listCasGameState(gameId),
-    getOrComputeGameCasStats(gameId),
+    statsMode === "async"
+      ? getGameCasStatsNonBlocking(gameId)
+      : getOrComputeGameCasStats(gameId).then((stats) => ({
+          stats,
+          refreshing: false,
+          progress: null,
+        })),
     listStagedUploadsForGame(gameId),
   ]);
 
@@ -34,7 +42,9 @@ export default defineEventHandler(async (h3) => {
     storage: await resolveGameCasLocation(gameId).then(
       ({ scope, libraryId }) => ({ scope, libraryId }),
     ),
-    stats,
+    stats: statsResult.stats,
+    statsRefreshing: statsResult.refreshing,
+    statsProgress: statsResult.progress,
     stagedUploads,
     detectedExecutables,
   };

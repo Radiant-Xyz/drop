@@ -13,7 +13,11 @@ import { createHash } from "node:crypto";
 import { readReferencedCasStats } from "./referenced-stats";
 import { readCasDiskStats, type CasDiskStats } from "./disk-stats";
 import { readCasProcessLines } from "./process-lines";
-import type { CasMaintenanceProgress } from "~/utils/cas-maintenance-progress";
+import {
+  casMaintenanceReporter,
+  statsProgressStages,
+  type CasMaintenanceProgress,
+} from "~/utils/cas-maintenance-progress";
 import { isCasRefName } from "~/utils/archive-parts";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -34,6 +38,7 @@ import {
   deleteAllCasDbRowsForGame,
   deleteStagedUploadRow,
   getCachedCasStats,
+  getLatestCachedCasStats,
   casStoreRevision,
   listCasGameState,
   listExpiredStagedUploads,
@@ -270,6 +275,50 @@ async function computeAndCacheGameStats(
   report?.({ phase: "stats.save", completed: 1, total: 1 });
   return stats;
 }
+type InFlightGameStats = {
+  promise: Promise<GameCasStats>;
+  progress: CasMaintenanceProgress | null;
+};
+
+const inFlightGameStats = new Map<string, InFlightGameStats>();
+
+function computeAndCacheGameStatsCoalesced(
+  gameId: string,
+  context: Awaited<ReturnType<typeof statsContext>>,
+): InFlightGameStats {
+  const key = `${gameId}:${context.basis}`;
+  const existing = inFlightGameStats.get(key);
+  if (existing) return existing;
+
+  const entry: InFlightGameStats = {
+    promise: Promise.resolve({
+      snapshotCount: 0,
+      objectCount: 0,
+      storedBytes: 0,
+      logicalBytes: 0,
+      recipeCounts: { whole: 0, chunked: 0, delta: 0 },
+      storageScope: context.scope === "shared" ? "referenced" : "store",
+    }),
+    progress: null,
+  };
+  const report = casMaintenanceReporter(
+    (update) => {
+      entry.progress = update;
+    },
+    undefined,
+    statsProgressStages,
+  );
+  entry.promise = computeAndCacheGameStats(gameId, context, report).finally(
+    () => {
+      if (inFlightGameStats.get(key) === entry) {
+        inFlightGameStats.delete(key);
+      }
+    },
+  );
+  inFlightGameStats.set(key, entry);
+  return entry;
+}
+
 export async function refreshGameCasStats(
   gameId: string,
   report?: (update: CasMaintenanceProgress) => void,
@@ -287,7 +336,47 @@ export async function getOrComputeGameCasStats(
       ...cached,
       storageScope: context.scope === "shared" ? "referenced" : "store",
     };
-  return computeAndCacheGameStats(gameId, context);
+  return computeAndCacheGameStatsCoalesced(gameId, context).promise;
+}
+export async function getGameCasStatsNonBlocking(gameId: string): Promise<{
+  stats: GameCasStats;
+  refreshing: boolean;
+  progress: CasMaintenanceProgress | null;
+}> {
+  const context = await statsContext(gameId);
+  const storageScope =
+    context.scope === "shared" ? ("referenced" as const) : ("store" as const);
+  const cached = await getCachedCasStats(gameId, context.basis);
+  if (cached && context.stable) {
+    return {
+      stats: { ...cached, storageScope },
+      refreshing: false,
+      progress: null,
+    };
+  }
+
+  const entry = computeAndCacheGameStatsCoalesced(gameId, context);
+  void entry.promise.catch((error) => {
+    logger.warn(`[CAS] background stats scan failed for ${gameId}: ${error}`);
+  });
+
+  const latest = await getLatestCachedCasStats(gameId);
+  const logicalBytes = context.snapshots.reduce(
+    (sum, snapshot) => sum + snapshot.totalSize,
+    0,
+  );
+  return {
+    stats: {
+      snapshotCount: context.snapshots.length,
+      objectCount: latest?.objectCount ?? 0,
+      storedBytes: latest?.storedBytes ?? 0,
+      logicalBytes,
+      recipeCounts: latest?.recipeCounts ?? { whole: 0, chunked: 0, delta: 0 },
+      storageScope,
+    },
+    refreshing: true,
+    progress: entry.progress,
+  };
 }
 export async function readGameCasStats(
   gameId: string,
