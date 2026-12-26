@@ -1932,7 +1932,10 @@ fn checkout_writes_mtimes_sidecar_and_patch_preserves_same_size_user_edit() {
 
     assert_eq!(report.files_unchanged, 1);
     assert_eq!(report.files_backed_up, 1);
-    assert_eq!(fs::read(install.join("config.ini")).unwrap(), b"default-cfg2");
+    assert_eq!(
+        fs::read(install.join("config.ini")).unwrap(),
+        b"default-cfg2"
+    );
     let backup = install
         .join(cas_install::BACKUPS)
         .join(blake3::hash(player_edit).to_hex().as_str())

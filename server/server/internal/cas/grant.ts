@@ -42,8 +42,7 @@ export function signCasDownloadGrant(input: {
   nowSeconds?: number;
   secret?: string;
 }): SignedCasDownloadGrant {
-  const nowSeconds =
-    input.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const nowSeconds = input.nowSeconds ?? Math.floor(Date.now() / 1000);
   const ttlSeconds = input.ttlSeconds ?? DEFAULT_GRANT_TTL_SECONDS;
   const expiresAt = nowSeconds + ttlSeconds;
   const secret = input.secret ?? getCasGrantSecret();

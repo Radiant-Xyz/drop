@@ -495,10 +495,16 @@ mod tests {
         let dirty_outcome = dirty_lease.uninstall().unwrap();
         assert!(!dirty_outcome.directory_removed);
         assert_eq!(dirty_outcome.removed_files, 1);
-        assert_eq!(dirty_outcome.remaining_entries, vec!["config.bin".to_string()]);
+        assert_eq!(
+            dirty_outcome.remaining_entries,
+            vec!["config.bin".to_string()]
+        );
         assert!(!dirty_path.join(super::super::INSTALLED_MTIMES).exists());
         assert!(!dirty_path.join("untouched.bin").exists());
-        assert_eq!(fs::read(dirty_path.join("config.bin")).unwrap(), edited_player);
+        assert_eq!(
+            fs::read(dirty_path.join("config.bin")).unwrap(),
+            edited_player
+        );
         drop(dirty_outcome.lock);
     }
 
@@ -541,7 +547,10 @@ mod tests {
         assert!(!outcome.directory_removed);
         assert_eq!(outcome.removed_files, 15);
         assert_eq!(outcome.remaining_entries, vec!["dir0".to_string()]);
-        assert_eq!(fs::read(path.join("dir0/file0.bin")).unwrap(), b"MODIFIED--");
+        assert_eq!(
+            fs::read(path.join("dir0/file0.bin")).unwrap(),
+            b"MODIFIED--"
+        );
         assert!(!path.join("dir1").exists());
         drop(outcome.lock);
     }

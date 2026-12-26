@@ -416,10 +416,9 @@ pub fn replace_file_with_policy(
                                 1..=999 => {
                                     format!("{file_name}.modified.{stamp}.{}", attempt + 1)
                                 }
-                                _ => format!(
-                                    "{file_name}.modified.{stamp}.{}",
-                                    uuid::Uuid::new_v4()
-                                ),
+                                _ => {
+                                    format!("{file_name}.modified.{stamp}.{}", uuid::Uuid::new_v4())
+                                }
                             };
                             let sibling = parent.join(candidate_name);
                             match root.symlink_metadata(&sibling) {
@@ -433,31 +432,29 @@ pub fn replace_file_with_policy(
                                     }
                                     continue;
                                 }
-                                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                                    match root.hard_link(&target, &sibling) {
-                                        Ok(()) => {
-                                            chosen = Some(sibling);
-                                            break;
-                                        }
-                                        Err(error)
-                                            if error.kind() == io::ErrorKind::AlreadyExists =>
-                                        {
-                                            continue;
-                                        }
-                                        Err(_) => {
-                                            copy_verified_atomic(
-                                                root,
-                                                &target,
-                                                &sibling,
-                                                metadata.permissions(),
-                                                &current,
-                                                relative,
-                                            )?;
-                                            chosen = Some(sibling);
-                                            break;
-                                        }
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => match root
+                                    .hard_link(&target, &sibling)
+                                {
+                                    Ok(()) => {
+                                        chosen = Some(sibling);
+                                        break;
                                     }
-                                }
+                                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                                        continue;
+                                    }
+                                    Err(_) => {
+                                        copy_verified_atomic(
+                                            root,
+                                            &target,
+                                            &sibling,
+                                            metadata.permissions(),
+                                            &current,
+                                            relative,
+                                        )?;
+                                        chosen = Some(sibling);
+                                        break;
+                                    }
+                                },
                                 Err(error) => return Err(error.into()),
                             }
                         }
@@ -493,15 +490,19 @@ pub fn replace_file(
     previous: Option<&TreeManifest>,
 ) -> Result<bool> {
     Ok(matches!(
-        replace_file_with_policy(root, relative, staged, previous, ConflictPolicy::Backup, None)?,
+        replace_file_with_policy(
+            root,
+            relative,
+            staged,
+            previous,
+            ConflictPolicy::Backup,
+            None
+        )?,
         ReplaceOutcome::BackedUp(_)
     ))
 }
 
-pub(crate) fn prune_empty_ancestors(
-    root: &Root,
-    directories: &HashSet<PathBuf>,
-) -> Result<()> {
+pub(crate) fn prune_empty_ancestors(root: &Root, directories: &HashSet<PathBuf>) -> Result<()> {
     let mut sorted: Vec<&PathBuf> = directories
         .iter()
         .filter(|dir| *dir != root.path() && dir.starts_with(root.path()))
@@ -797,10 +798,7 @@ mod tests {
             remove_obsolete(&Root::open(root.path()).unwrap(), Some(&previous), &target).unwrap();
         assert_eq!(removed, 2);
         assert!(!root.path().join("empty_sub").exists());
-        assert_eq!(
-            fs::read(user_dir.join("player_save.dat")).unwrap(),
-            b"save"
-        );
+        assert_eq!(fs::read(user_dir.join("player_save.dat")).unwrap(), b"save");
     }
 
     #[test]
@@ -927,7 +925,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out2, ReplaceOutcome::Renamed(first_sibling.clone()));
-        assert!(!dir.path().join("sub/config.ini.modified.20261217.2").exists());
+        assert!(
+            !dir.path()
+                .join("sub/config.ini.modified.20261217.2")
+                .exists()
+        );
 
         // Different edit on the same day -> sub/config.ini.modified.20261217.2
         fs::write(dir.path().join("sub/config.ini"), b"player-edit-2").unwrap();

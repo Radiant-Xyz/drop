@@ -61,5 +61,7 @@ test("signed CAS download grant roundtrips and enforces expiry and HMAC", () => 
     /signature/,
   );
 
-  assert.throws(() => verifyCasDownloadGrant("not-a-token", { secret: SECRET }));
+  assert.throws(() =>
+    verifyCasDownloadGrant("not-a-token", { secret: SECRET }),
+  );
 });
