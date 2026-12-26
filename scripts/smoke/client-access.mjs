@@ -22,7 +22,11 @@ async function apiRequest(
       signal: AbortSignal.timeout(15000),
     },
   );
-  assert.equal(response.status, status, `${method} ${path || "client catalog"}`);
+  assert.equal(
+    response.status,
+    status,
+    `${method} ${path || "client catalog"}`,
+  );
   return response;
 }
 
@@ -144,6 +148,20 @@ for (const kind of ["recipes", "objects"]) {
   await (
     await depotRequest(own.grant.depotPath, `/${kind}/batch`, {
       hashes: own[kind],
+      token: own.grant.token,
+    })
+  ).arrayBuffer();
+  const largeBatch = Array.from(
+    { length: 256 },
+    (_, index) => own[kind][index % own[kind].length],
+  );
+  assert.ok(
+    Buffer.byteLength(JSON.stringify({ hashes: largeBatch })) > 16 * 1024,
+    `expected ${kind} large batch body to exceed 16 KiB`,
+  );
+  await (
+    await depotRequest(own.grant.depotPath, `/${kind}/batch`, {
+      hashes: largeBatch,
       token: own.grant.token,
     })
   ).arrayBuffer();
