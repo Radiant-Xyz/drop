@@ -53,6 +53,7 @@ export class TaskSubscriptions {
     transport.listenState((state) => {
       this.connection = state;
       for (const entry of this.entries.values()) {
+        if (entry.view.state === "unavailable") continue;
         entry.view.state = this.initialState();
         entry.view.message = undefined;
         this.notify(entry);
@@ -112,6 +113,7 @@ export class TaskSubscriptions {
       const [, id, title, ...description] = message.split("/");
       const entry = this.entries.get(id);
       if (!entry) return;
+      this.transport.unsubscribe(id);
       entry.view = {
         task: undefined,
         state: "unavailable",
