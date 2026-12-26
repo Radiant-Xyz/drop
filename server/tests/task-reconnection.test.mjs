@@ -259,6 +259,26 @@ test("unknown or forbidden tasks show unavailable instead of running or failed i
   assert.match(view.message, /Not found or not permitted/);
 });
 
+test("unavailable tasks stop replaying on reconnect and stay unavailable across disconnects", () => {
+  const h = harness();
+  const tasks = new TaskSubscriptions(h.transport);
+  const views = [];
+  tasks.watch("stale-task", (v) => views.push(v));
+  h.sockets[0].open();
+  assert.deepEqual(h.sockets[0].sent, ["connect/stale-task"]);
+  h.sockets[0].receive(
+    "error/stale-task/Unknown task/Drop couldn't find the task you're looking for.",
+  );
+  assert.equal(views.at(-1).state, "unavailable");
+
+  h.sockets[0].fail();
+  assert.equal(views.at(-1).state, "unavailable");
+  const next = h.retry();
+  next.open();
+  assert.equal(views.at(-1).state, "unavailable");
+  assert.deepEqual(next.sent, []);
+});
+
 test("missing data is never running, and actual task failures remain failures", () => {
   assert.equal(taskDisplayState(undefined, "ready"), "loading");
   assert.equal(taskDisplayState(undefined, "disconnected"), "disconnected");
