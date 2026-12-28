@@ -2009,6 +2009,7 @@ async function resumeStagedUpload(uploadId: string) {
       },
     );
     attachTask(taskId, "Resumed CAS ingest task");
+    void refreshState({ silent: true });
   } catch (err: unknown) {
     errorMessage.value = String(err);
   } finally {
